@@ -1641,8 +1641,26 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	d = r.dev;
 	chn = r.chn;
-	if (d > PIP_DEV || chn >= N_CHN)
+	if (d > PIP_DEV)
 		return -EINVAL;
+	/*
+	 * Only the channel commands carry a channel: the library leaves the
+	 * field uninitialised in the device ones (set_pub_attr, the image
+	 * layer, the cursor), so it is checked here, not for every command.
+	 */
+	switch (cmd) {
+	case VO_IOC(0x02):
+	case VO_IOC(0x03):
+	case VO_IOC(0x04):
+	case VO_IOC(0x0d):
+	case VO_IOC(0x0e):
+	case VO_IOC(0x18):
+	case VO_IOC(0x1b):
+	case VO_IOC(0x1c):
+		if (chn >= N_CHN)
+			return -EINVAL;
+		break;
+	}
 	switch (cmd) {
 	case VO_IOC(0x02):
 		mutex_lock(&vo_config);
