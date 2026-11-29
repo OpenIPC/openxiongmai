@@ -1041,9 +1041,13 @@ static int __init hx280_video_enc_init(void)
 	hx280enc_data.iobaseaddr = base_port;
 	hx280enc_data.irq = irq;
 
-#ifdef H264_V200
+#if defined(H264_V200) || !defined(CONFIG_ARCH_XM510)
 	{
-		/* the encoder's clock, which the V200 series' h264.ko turns on */
+		/*
+		 * The encoder's clock, which the XM530's and the V200 series'
+		 * h264.ko turn on (the XM510's does not). Off after a cold
+		 * boot: the ID then reads 0 and the probe fails (#105).
+		 */
 		void __iomem *crg = ioremap(0x20000120, 4);
 
 		if (crg) {
