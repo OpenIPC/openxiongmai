@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * The V200 series' DDR bandwidth monitor (/proc/umap/ddr): a drop-in for
- * the vendor ddr.ko. Timer 7 (0x100D2020, IRQ 86) fires every second
- * (12 MHz); then the DDR controller's byte counters (0x2015C010: read,
- * write for each of 4 ports) are taken and restarted (+0x0).
+ * the vendor ddr.ko. Timer 7 (0x100D2020, IRQ 86) fires every 12000000
+ * counts, half a second on the V200 series' 24 MHz timer clock (hence the
+ * MB/s shift of 19); then the DDR controller's byte counters (0x2005C010: read,
+ * write for each of 4 ports) are taken and restarted (+0x0). The vendor
+ * module reaches them at 0xFE15C000 in its kernel's static I/O map, where
+ * 0xFE100000 is 0x20000000.
  * /proc/umap/ddr shows each port's MB/s and the DDR's peak, from its PLL.
  */
 
@@ -19,7 +22,7 @@
 #define T_INTCLR 0x0c
 #define T_MIS 0x14
 #define T_BGLOAD 0x18
-#define DDRC_BASE 0x2015c000
+#define DDRC_BASE 0x2005c000
 #define SYS_BASE 0x20000000
 #define TIMER_IRQ 86
 #define PORTS 4
