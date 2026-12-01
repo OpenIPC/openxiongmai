@@ -85,6 +85,10 @@ struct xmv200_layout_sensor {
   /* two-lane frame sync (the XM535D2's): this sensor the master (1), else a
    * slave; efsync the slaves' EFSYNC timing, 1 on, -1 off, 0 the tuning's */
   int sync_master, efsync;
+  /* on the XM530V200, a sensor on the parallel (DVP) input rather than
+   * MIPI: its driver's DVP mode, beside a MIPI sensor whose tuning was
+   * captured with it (the X2-WQ2's second lens) */
+  int dvp;
 };
 
 struct xmv200_layout_stream {

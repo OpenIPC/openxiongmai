@@ -24,6 +24,16 @@ static const struct xmv200_reg xm530v200_mclk_pads[] = {
     {0x100203b0, 0x88},
 };
 
+/* the DVP input, as the X2-WQ2's vendor ISP muxes it for its second lens'
+ * SC2336 (its MCLK is GPIO236, a probe pad above): GPIO33 and 36, the data
+ * and sync pads GPIO224-227, 232-235 and 237, and GPIO240 */
+static const struct xmv200_reg xm530v200_dvp_pads[] = {
+    {0x10020084, 0x82}, {0x10020090, 0x82}, {0x10020380, 0x88},
+    {0x10020384, 0x88}, {0x10020388, 0x88}, {0x1002038c, 0x88},
+    {0x100203a0, 0x88}, {0x100203a4, 0x88}, {0x100203a8, 0x88},
+    {0x100203ac, 0x88}, {0x100203b4, 0x88}, {0x100203c0, 0x02},
+};
+
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 static const struct xmv200_chip chips[] = {
@@ -44,6 +54,8 @@ static const struct xmv200_chip chips[] = {
         .n_probe_pll = N(xm530v200_probe_pll),
         .mclk_pads = xm530v200_mclk_pads,
         .n_mclk_pads = N(xm530v200_mclk_pads),
+        .dvp_pads = xm530v200_dvp_pads,
+        .n_dvp_pads = N(xm530v200_dvp_pads),
     },
     {
         /* XM535D1/D2: the PLL through sys.ko; isp.ko's offline BPU wants

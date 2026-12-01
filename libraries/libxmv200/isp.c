@@ -265,7 +265,18 @@ static void sns_run(const struct xmv200_isp_cfg *cfg,
   struct xmv200_sns_ctx ctx = {cfg->mode, cfg->attr, cfg->tuning->exp_lines,
                                &sns_ae[c->chn < 3 ? c->chn : 0]};
 
-  xmv200_sns_run(cfg->drv, &d, n, &ctx);
+  /* a channel in a mode of its own (DVP beside MIPI): that mode's
+   * registers and interface, the rest of the tuning's attributes */
+  if (c->mode) {
+    ctx.mode = c->mode;
+    ctx.attr.dvp = c->mode->attr.dvp;
+    ctx.attr.one_lane = c->mode->attr.one_lane;
+    ctx.attr.p720 = c->mode->attr.p720;
+    if (c->fps)
+      ctx.attr.fps = c->fps;
+  }
+
+  xmv200_sns_run(c->drv ? c->drv : cfg->drv, &d, n, &ctx);
 }
 
 static int run_program(const struct xmv200_isp_cfg *cfg,
@@ -314,7 +325,8 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
     if (op & 0x2000) {
       if ((op & 0xff) >= t->n_runs)
         return -1;
-      if (cfg->drv && t->n_runs == xmv200_sns_n_runs(cfg->drv, cfg->mode))
+      if (c->drv || (cfg->drv && t->n_runs == xmv200_sns_n_runs(
+                                                 cfg->drv, cfg->mode)))
         sns_run(cfg, c, s, op & 0xff);
       else
         sns_table(s, t->runs[op & 0xff].regs, t->runs[op & 0xff].n);
