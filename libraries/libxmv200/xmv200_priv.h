@@ -29,6 +29,11 @@ struct xmv200_isp_chn {
    * channel is on with its index there (the X6E-WEQ's two sensors: phy 0
    * and 1, both on device 0) */
   uint32_t phy, vi_dev, vi_idx;
+  /* the channel's own sensor driver and mode, where they are not the
+   * tuning's (a DVP sensor beside a MIPI one) */
+  const struct xmv200_sns_mode *mode;
+  const struct xmv200_sns_drv *drv;
+  uint32_t fps; /* ... and the frame rate the tuning's program is for */
 };
 
 struct xmv200_isp_cfg {
@@ -79,6 +84,16 @@ struct xmv200_chip {
   int vi_mu;
   uint32_t vicu_step;
   int n_chn_enable;
+  /* the sensors' clock before a probe, where nothing before the ISP starts
+   * it: a PLL program (SYS offsets, as a tuning's) and the MCLK pads
+   * (absolute addresses), each sensor's */
+  const struct xmv200_reg *probe_pll;
+  int n_probe_pll;
+  const struct xmv200_reg *mclk_pads;
+  int n_mclk_pads;
+  /* the parallel (DVP) input's pads, for a sensor on it */
+  const struct xmv200_reg *dvp_pads;
+  int n_dvp_pads;
 };
 const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t);
 

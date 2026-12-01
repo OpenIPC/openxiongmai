@@ -102,6 +102,22 @@ static const struct {
          .fps = 12},
     },
     {
+        /* XM530V200 (XM550V200) X2-WQ2, both lenses: the wide lens' SC2336
+         * on MIPI, two lanes, and the zoom lens' on the DVP input (VI
+         * input 1), as its vendor ISP sets them up (firmware V5.00.R02,
+         * Isp.json DrvCapability 0x10); spliced into 1920x2160 and
+         * 640x720 */
+        "x2-wq2-dual",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"SC2336", 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {"SC2336", 0, 0x32, 0x00, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 2,
+         .stream = {{1920, 1080, 3}, {640, 360, 3}},
+         .fps = 12},
+    },
+    {
         /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720 */
         "x6e-weq",
@@ -284,6 +300,23 @@ static const char *family_of(const char *chip) {
   return chip && strcmp(m->name, chip) ? chip : m->family;
 }
 
+/* Tunings captured with a DVP sensor beside the MIPI one: the MIPI
+ * receiver is set up for it (0x30004000), so a layout takes one only with a
+ * sensor marked dvp, and nothing else does (they are not in the registry
+ * the probe and the named sensors look in). */
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_x2wq2;
+static const struct xmv200_sns dvp_pairs[] = {
+    {0xcb3a, "SC2336", &xmv200_tuning_sc2336_x2wq2},
+};
+
+static const struct xmv200_sns *dvp_pair(const char *name, const char *family) {
+  for (unsigned i = 0; i < sizeof(dvp_pairs) / sizeof(dvp_pairs[0]); i++)
+    if (!strcasecmp(dvp_pairs[i].name, name) &&
+        !strcmp(dvp_pairs[i].tuning->chip, family))
+      return &dvp_pairs[i];
+  return NULL;
+}
+
 static const struct xmv200_sns *sensor_named(const char *name,
                                              const char *family) {
   for (int i = 0; i < xmv200_n_sensors; i++)
@@ -442,6 +475,36 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
   return NULL;
 }
 
+/* What sensor_clocks_on() changed of the chip's probe clock (its PLL
+ * program and MCLK pads), as found, for sensor_clocks_off(). */
+static struct {
+  uint32_t addr, val;
+} clk_saved[16];
+static int n_clk_saved;
+
+static int clk_save(uint32_t addr) {
+  for (int i = 0; i < n_clk_saved; i++)
+    if (clk_saved[i].addr == addr)
+      return 0;
+  if (n_clk_saved >= (int)(sizeof(clk_saved) / sizeof(clk_saved[0])) ||
+      xmv200_reg_read(addr, &clk_saved[n_clk_saved].val))
+    return -1;
+  clk_saved[n_clk_saved++].addr = addr;
+  return 0;
+}
+
+/* the probe clock back as sensor_clocks_on() found it: after a probe that
+ * only asked (auto_layout), a failed start and a stop */
+static void sensor_clocks_off(void) {
+  if (!n_clk_saved)
+    return;
+  xmv200_reg_write(SYS, 1);
+  while (n_clk_saved--)
+    xmv200_reg_write(clk_saved[n_clk_saved].addr, clk_saved[n_clk_saved].val);
+  xmv200_reg_write(SYS, 0);
+  n_clk_saved = 0;
+}
+
 /* the sensors answer only once they are clocked */
 static void sensor_clocks_on(const char *family) {
   const struct xmv200_chip *chip = NULL;
@@ -462,6 +525,22 @@ static void sensor_clocks_on(const char *family) {
   xmv200_reg_write(SYS, 1);
   xmv200_reg_write(SYS + 0x74, c74);
   xmv200_reg_write(SYS + 0x78, c78);
+  /* the clock those select, where nothing before the ISP starts it (the
+   * chip's probe_pll and mclk_pads, chip.c); the tuning's own program
+   * follows at start. What it changes is saved first: a register that
+   * cannot be read is left alone. */
+  for (int i = 0; i < chip->n_probe_pll; i++) {
+    uint32_t a = SYS + chip->probe_pll[i].addr;
+
+    if (clk_save(a))
+      continue;
+    xmv200_reg_write(a, chip->probe_pll[i].val);
+    if (chip->probe_pll[i].addr == 0x10)
+      usleep(10000);
+  }
+  for (int i = 0; i < chip->n_mclk_pads; i++)
+    if (!clk_save(chip->mclk_pads[i].addr))
+      xmv200_reg_write(chip->mclk_pads[i].addr, chip->mclk_pads[i].val);
   xmv200_reg_write(SYS, 0);
   usleep(10000);
 }
@@ -486,6 +565,8 @@ static int auto_layout(struct xmv200_layout *l) {
           .model = s[n]->name, .bus = 0, .addr = addrs[i], .x0 = 1};
       n++;
     }
+  /* a query: the start clocks them again (layout_board) */
+  sensor_clocks_off();
   if (!n || (n == 2 && s[0] != s[1]))
     return -1;
   cp = xmv200_chip_of(s[0]->tuning);
@@ -534,6 +615,7 @@ int xmv200_board_layout(const char *name, struct xmv200_layout *l) {
 static int layout_board(const struct xmv200_layout *l, struct board *b) {
   const char *family = family_of(l->chip ? l->chip : xmv200_chip_name());
   const struct xmv200_sns_tuning *t = NULL;
+  const char *dvp_model[XMV200_MAX_SENSORS] = {NULL};
   const char *model = NULL;
 
   memset(b, 0, sizeof(*b));
@@ -541,6 +623,10 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
       l->n_streams < 1 || l->n_streams > XMV200_MAX_STREAMS)
     return -1;
   sensor_clocks_on(family);
+  int n_dvp = 0;
+
+  for (int c = 0; c < l->n_sensors; c++)
+    n_dvp += !!l->sensor[c].dvp;
   for (int c = 0; c < l->n_sensors; c++) {
     const struct xmv200_layout_sensor *ls = &l->sensor[c];
     const struct xmv200_sns *sn = ls->model ? sensor_named(ls->model, family)
@@ -549,6 +635,28 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     if (!sn) {
       fprintf(stderr, "libxmv200: sensor %d (%s): no %s tuning\n", c,
               ls->model ? ls->model : "probed", family);
+      return -1;
+    }
+    /* a DVP sensor: its driver's DVP mode, after the loop (the tuning is
+     * the MIPI sensor's) */
+    if (ls->dvp) {
+      dvp_model[c] = sn->name;
+      b->isp.sensor[c] =
+          (struct xmv200_isp_sensor){ls->bus, ls->addr, ls->flip};
+      b->isp.chn[c] = (struct xmv200_isp_chn){
+          .chn = c,
+          .mipi = ls->mipi,
+          .x0 = ls->x0,
+          .y0 = ls->y0,
+          .out_width = ls->width,
+          .out_height = ls->height,
+          .vi_idx = ls->vi_idx};
+      continue;
+    }
+    /* a MIPI sensor beside a DVP one: the tuning captured that way */
+    if (n_dvp && !(sn = dvp_pair(sn->name, family))) {
+      fprintf(stderr, "libxmv200: sensor %d: no %s tuning beside DVP\n", c,
+              family);
       return -1;
     }
     /* a sensor whose mode the layout leaves open: with several, the chip's
@@ -560,14 +668,14 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
 
     const struct xmv200_model *mdl = xmv200_model_of(chip);
 
-    if (!ls->hdr && !ls->sync && !ls->lanes) {
+    if (!n_dvp && !ls->hdr && !ls->sync && !ls->lanes) {
       if (mdl->multi_sync && l->n_sensors > 1)
         pref.sync = mdl->multi_sync, pref.lanes = mdl->multi_lanes;
       else if (l->n_sensors == 1)
         pref.sync = -1;
       found = in_mode(sn, &pref);
     }
-    if (!(sn = found ? found : in_mode(sn, ls))) {
+    if (!(sn = found ? found : n_dvp ? sn : in_mode(sn, ls))) {
       fprintf(stderr,
               "libxmv200: sensor %d: no %s tuning with hdr %d sync %d lanes "
               "%d\n",
@@ -593,6 +701,10 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
         .phy = ls->phy,
         .vi_dev = ls->vi_dev,
         .vi_idx = ls->vi_idx};
+  }
+  if (!t) {
+    fprintf(stderr, "libxmv200: a layout needs a MIPI sensor\n");
+    return -1;
   }
   b->name = "layout";
   b->isp.tuning = t;
@@ -651,6 +763,41 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     b->isp.attr.fps = xmv200_sns_capture_fps(b->isp.drv, b->isp.mode, t, &d,
                                              b->fps);
   }
+  /* the DVP sensors: their driver in its DVP mode, the tuning's picture,
+   * and the DVP input's pads (put back at stop, with the probe clock) */
+  for (int c = 0; c < l->n_sensors; c++) {
+    const struct xmv200_sns_drv *d;
+    struct xmv200_isp_chn *ch = &b->isp.chn[c];
+    const struct xmv200_chip *cp = xmv200_chip_of(t);
+
+    if (!dvp_model[c])
+      continue;
+    d = xmv200_sns_driver(dvp_model[c], family);
+    for (int i = 0; d && i < d->n_modes; i++)
+      if (d->modes[i].attr.dvp && !d->modes[i].attr.p720) {
+        ch->mode = &d->modes[i];
+        ch->drv = d;
+        break;
+      }
+    if (!ch->mode || !cp->n_dvp_pads) {
+      fprintf(stderr, "libxmv200: sensor %d (%s): no DVP mode on %s\n", c,
+              dvp_model[c], family);
+      return -1;
+    }
+    struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
+                                c};
+
+    ch->fps = xmv200_sns_capture_fps(ch->drv, ch->mode, t, &dv, b->fps);
+    if (!ch->out_width)
+      ch->out_width = t->width & ~0xfu;
+    if (!ch->out_height)
+      ch->out_height = t->height & ~0x7u;
+    xmv200_reg_write(SYS, 1);
+    for (int i = 0; i < cp->n_dvp_pads; i++)
+      if (!clk_save(cp->dvp_pads[i].addr))
+        xmv200_reg_write(cp->dvp_pads[i].addr, cp->dvp_pads[i].val);
+    xmv200_reg_write(SYS, 0);
+  }
   for (int s = 0; s < l->n_streams; s++) {
     uint32_t w = l->stream[s].width, h = l->stream[s].height;
     uint32_t g = l->stream[s].sensors & ((1u << l->n_sensors) - 1);
@@ -693,8 +840,10 @@ static void close_fd(int *fd) {
 
 void xmv200_layout_stop(void) {
   xmv200_isp_stop();
-  if (!run.started)
+  if (!run.started) {
+    sensor_clocks_off();
     return;
+  }
   for (int c = 0; run.sensor_standby && c < run.n_sensors; c++)
     xmv200_i2c_write(run.sensor[c].bus, run.sensor[c].addr, 0x0100, 2, 0, 1);
   for (int s = 0; run.fd_vi >= 0 && s < run.vi_chns; s++) {
@@ -725,6 +874,8 @@ void xmv200_layout_stop(void) {
   run = (__typeof__(run)){.fd_vpss = -1, .fd_sys = -1, .fd_venc = -1,
                           .fd_rgn = -1, .fd_hevc = -1, .fd_vb = -1,
                           .fd_vi = -1};
+  /* last: the sensors' standby above went over I2C, which needs them clocked */
+  sensor_clocks_off();
 }
 
 static struct xmv200_geom geom; /* the running layout's */

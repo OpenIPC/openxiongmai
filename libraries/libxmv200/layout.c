@@ -72,6 +72,8 @@ static int sensor_key(struct xmv200_layout_sensor *s, const char *k,
     s->sync_master = !!v;
   else if (!strcmp(k, "efsync"))
     s->efsync = v ? 1 : -1;
+  else if (!strcmp(k, "dvp"))
+    s->dvp = !!v;
   else {
     for (unsigned i = 0; i < sizeof(u32) / sizeof(u32[0]); i++)
       if (!strcmp(k, u32[i].k)) {
@@ -200,6 +202,8 @@ int xmv200_layout_format(const struct xmv200_layout *l, char *out, int cap) {
       PUT(" efsync=%d", s->efsync > 0);
     if (s->lanes)
       PUT(" lanes=%d", s->lanes);
+    if (s->dvp)
+      PUT(" dvp=1");
     PUT("\n");
   }
   for (int i = 0; i < l->n_streams; i++) {
