@@ -502,12 +502,16 @@ static void in_job(struct grp *g, void *in, u32 mid_w, u32 mid_h, u32 in_w,
 	u32 *r = job.in, s = WORD(in, W_STRIDE), o = WORD(in, W_PHYS) - DDR_BASE;
 
 	r[0] = 1;
+	/* the stage's totals: 0x40 past the picture each way, and its
+	 * blanking 0x20 columns and 0x20 lines, as vpss.ko sets them. With
+	 * 0x10 and 8 lines the stage stopped about 35 lines early: the last
+	 * ~35 of a 1080-line picture were never written, the rest stale */
 	r[3] = mid_w + 0x40;
-	r[4] = mid_h + 0x10;
+	r[4] = mid_h + 0x40;
 	r[5] = 0;
 	r[6] = mid_w;
 	r[7] = 0x20;
-	r[8] = mid_h + 8;
+	r[8] = mid_h + 0x20;
 	r[9] = 1;
 	r[10] = 1;
 	r[11] = 1;
