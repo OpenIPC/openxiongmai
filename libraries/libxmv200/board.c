@@ -23,7 +23,6 @@
 
 #define SYS 0x20000000
 #define VI 0x30000000
-#define GPIO37 0x10020094 /* 0x82: the sensor's MCLK out */
 /* a VB buffer this big (an 8 MP picture, 12 MB; 5 MP is 7 MB) is one of two:
  * three of each, for the stream and the ISP output, would not fit MMZ */
 #define VB_BIG 0x800000
@@ -443,6 +442,36 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
   return NULL;
 }
 
+/* What sensor_clocks_on() changed of the chip's probe clock (its PLL
+ * program and MCLK pads), as found, for sensor_clocks_off(). */
+static struct {
+  uint32_t addr, val;
+} clk_saved[16];
+static int n_clk_saved;
+
+static int clk_save(uint32_t addr) {
+  for (int i = 0; i < n_clk_saved; i++)
+    if (clk_saved[i].addr == addr)
+      return 0;
+  if (n_clk_saved >= (int)(sizeof(clk_saved) / sizeof(clk_saved[0])) ||
+      xmv200_reg_read(addr, &clk_saved[n_clk_saved].val))
+    return -1;
+  clk_saved[n_clk_saved++].addr = addr;
+  return 0;
+}
+
+/* the probe clock back as sensor_clocks_on() found it: after a probe that
+ * only asked (auto_layout), a failed start and a stop */
+static void sensor_clocks_off(void) {
+  if (!n_clk_saved)
+    return;
+  xmv200_reg_write(SYS, 1);
+  while (n_clk_saved--)
+    xmv200_reg_write(clk_saved[n_clk_saved].addr, clk_saved[n_clk_saved].val);
+  xmv200_reg_write(SYS, 0);
+  n_clk_saved = 0;
+}
+
 /* the sensors answer only once they are clocked */
 static void sensor_clocks_on(const char *family) {
   const struct xmv200_chip *chip = NULL;
@@ -463,25 +492,22 @@ static void sensor_clocks_on(const char *family) {
   xmv200_reg_write(SYS, 1);
   xmv200_reg_write(SYS + 0x74, c74);
   xmv200_reg_write(SYS + 0x78, c78);
-  /* XM530V200: the clock those select comes from the sensor PLL, which
-   * nothing has started before the ISP (OpenIPC's U-Boot leaves it off), and
-   * reaches the sensor through GPIO37, which is not muxed to MCLK until then
-   * either. The vendor's ISP daemon does both just before its probe, with
-   * these values (the first PLL program of its tunings); each was needed on
-   * a real XM550V200 board. The tuning's own program follows at start. */
-  if (!strcmp(family, "xm530v200")) {
-    static const struct xmv200_reg probe_pll[] = {
-        {0x10, 0x010a8000}, {0x14, 0x20b60000}, {0x44, 0x0d620d62},
-        {0x10, 0x800a8000}, {0x10, 0x810a8000},
-    };
+  /* the clock those select, where nothing before the ISP starts it (the
+   * chip's probe_pll and mclk_pads, chip.c); the tuning's own program
+   * follows at start. What it changes is saved first: a register that
+   * cannot be read is left alone. */
+  for (int i = 0; i < chip->n_probe_pll; i++) {
+    uint32_t a = SYS + chip->probe_pll[i].addr;
 
-    for (unsigned i = 0; i < sizeof(probe_pll) / sizeof(probe_pll[0]); i++) {
-      xmv200_reg_write(SYS + probe_pll[i].addr, probe_pll[i].val);
-      if (probe_pll[i].addr == 0x10)
-        usleep(10000);
-    }
-    xmv200_reg_write(GPIO37, 0x82);
+    if (clk_save(a))
+      continue;
+    xmv200_reg_write(a, chip->probe_pll[i].val);
+    if (chip->probe_pll[i].addr == 0x10)
+      usleep(10000);
   }
+  for (int i = 0; i < chip->n_mclk_pads; i++)
+    if (!clk_save(chip->mclk_pads[i].addr))
+      xmv200_reg_write(chip->mclk_pads[i].addr, chip->mclk_pads[i].val);
   xmv200_reg_write(SYS, 0);
   usleep(10000);
 }
@@ -506,6 +532,8 @@ static int auto_layout(struct xmv200_layout *l) {
           .model = s[n]->name, .bus = 0, .addr = addrs[i], .x0 = 1};
       n++;
     }
+  /* a query: the start clocks them again (layout_board) */
+  sensor_clocks_off();
   if (!n || (n == 2 && s[0] != s[1]))
     return -1;
   cp = xmv200_chip_of(s[0]->tuning);
@@ -713,8 +741,10 @@ static void close_fd(int *fd) {
 
 void xmv200_layout_stop(void) {
   xmv200_isp_stop();
-  if (!run.started)
+  if (!run.started) {
+    sensor_clocks_off();
     return;
+  }
   for (int c = 0; run.sensor_standby && c < run.n_sensors; c++)
     xmv200_i2c_write(run.sensor[c].bus, run.sensor[c].addr, 0x0100, 2, 0, 1);
   for (int s = 0; run.fd_vi >= 0 && s < run.vi_chns; s++) {
@@ -745,6 +775,8 @@ void xmv200_layout_stop(void) {
   run = (__typeof__(run)){.fd_vpss = -1, .fd_sys = -1, .fd_venc = -1,
                           .fd_rgn = -1, .fd_hevc = -1, .fd_vb = -1,
                           .fd_vi = -1};
+  /* last: the sensors' standby above went over I2C, which needs them clocked */
+  sensor_clocks_off();
 }
 
 static struct xmv200_geom geom; /* the running layout's */

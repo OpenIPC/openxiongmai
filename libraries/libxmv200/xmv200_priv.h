@@ -79,6 +79,13 @@ struct xmv200_chip {
   int vi_mu;
   uint32_t vicu_step;
   int n_chn_enable;
+  /* the sensors' clock before a probe, where nothing before the ISP starts
+   * it: a PLL program (SYS offsets, as a tuning's) and the MCLK pads
+   * (absolute addresses), each sensor's */
+  const struct xmv200_reg *probe_pll;
+  int n_probe_pll;
+  const struct xmv200_reg *mclk_pads;
+  int n_mclk_pads;
 };
 const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t);
 

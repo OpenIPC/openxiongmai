@@ -9,6 +9,23 @@
 #include "sns_tuning.h"
 #include "xmv200_priv.h"
 
+/* XM530V200 (and XM550V200, its die): OpenIPC's U-Boot leaves the sensor PLL
+ * off and the MCLK pads unmuxed, and the vendor's ISP daemon sets both just
+ * before its probe, with these values (the first PLL program of its
+ * tunings). Each was needed on an XM550V200 board: GPIO37 is the first
+ * sensor's MCLK, GPIO236 the second's, and 0x44's low and high halves
+ * their dividers. */
+static const struct xmv200_reg xm530v200_probe_pll[] = {
+    {0x10, 0x010a8000}, {0x14, 0x20b60000}, {0x44, 0x0d620d62},
+    {0x10, 0x800a8000}, {0x10, 0x810a8000},
+};
+static const struct xmv200_reg xm530v200_mclk_pads[] = {
+    {0x10020094, 0x82},
+    {0x100203b0, 0x88},
+};
+
+#define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
 static const struct xmv200_chip chips[] = {
     {
         .name = "xm530v200",
@@ -23,6 +40,10 @@ static const struct xmv200_chip chips[] = {
         .vi_ctrl_chn = 1,
         .comm_n = 9,
         .ib_per_vicu = 1,
+        .probe_pll = xm530v200_probe_pll,
+        .n_probe_pll = N(xm530v200_probe_pll),
+        .mclk_pads = xm530v200_mclk_pads,
+        .n_mclk_pads = N(xm530v200_mclk_pads),
     },
     {
         /* XM535D1/D2: the PLL through sys.ko; isp.ko's offline BPU wants
