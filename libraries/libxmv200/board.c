@@ -23,6 +23,7 @@
 
 #define SYS 0x20000000
 #define VI 0x30000000
+#define GPIO37 0x10020094 /* 0x82: the sensor's MCLK out */
 /* a VB buffer this big (an 8 MP picture, 12 MB; 5 MP is 7 MB) is one of two:
  * three of each, for the stream and the ISP output, would not fit MMZ */
 #define VB_BIG 0x800000
@@ -462,6 +463,25 @@ static void sensor_clocks_on(const char *family) {
   xmv200_reg_write(SYS, 1);
   xmv200_reg_write(SYS + 0x74, c74);
   xmv200_reg_write(SYS + 0x78, c78);
+  /* XM530V200: the clock those select comes from the sensor PLL, which
+   * nothing has started before the ISP (OpenIPC's U-Boot leaves it off), and
+   * reaches the sensor through GPIO37, which is not muxed to MCLK until then
+   * either. The vendor's ISP daemon does both just before its probe, with
+   * these values (the first PLL program of its tunings); each was needed on
+   * a real XM550V200 board. The tuning's own program follows at start. */
+  if (!strcmp(family, "xm530v200")) {
+    static const struct xmv200_reg probe_pll[] = {
+        {0x10, 0x010a8000}, {0x14, 0x20b60000}, {0x44, 0x0d620d62},
+        {0x10, 0x800a8000}, {0x10, 0x810a8000},
+    };
+
+    for (unsigned i = 0; i < sizeof(probe_pll) / sizeof(probe_pll[0]); i++) {
+      xmv200_reg_write(SYS + probe_pll[i].addr, probe_pll[i].val);
+      if (probe_pll[i].addr == 0x10)
+        usleep(10000);
+    }
+    xmv200_reg_write(GPIO37, 0x82);
+  }
   xmv200_reg_write(SYS, 0);
   usleep(10000);
 }
