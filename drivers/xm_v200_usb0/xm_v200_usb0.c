@@ -16,6 +16,12 @@
  * 45), each PHY set up the XM530V200's way (+0x6c bit 15 kept with its
  * low half, then 0x11 to +0x108 or +0x10c, 1 ms each; then 0 and 0xf to
  * 0x100e0000 or 0x100e1000).
+ *
+ * USB0_CHIP=xm8520d is the XM8520D DVR's xm_usb.ko (which registers its
+ * controllers for dwc_otg.ko): "dwc2" 0 at 0x50300000 (IRQ 76) and 1 at
+ * 0x50400000 (IRQ 91), each PHY's control (+0x114, +0x140) stepped 0, 2,
+ * 6, 7, 10 ms apart. Its usb0_hub and usb1_hub parameters are taken and
+ * not used: they set a flag in dwc_otg.ko's platform data.
  */
 
 #include <linux/delay.h>
@@ -71,7 +77,12 @@ static struct platform_device xm_usb0_dev = {
 	},
 };
 
-#ifdef USB0_XM8521DV200
+#if defined(USB0_XM8521DV200) || defined(USB0_XM8520D)
+#ifdef USB0_XM8520D
+#define DWC2_IRQ1 91
+#else
+#define DWC2_IRQ1 45
+#endif
 static struct resource xm_usb1_resource[] = {
 	{
 		.start = 0x50400000,
@@ -80,8 +91,8 @@ static struct resource xm_usb1_resource[] = {
 		.flags = IORESOURCE_MEM,
 	},
 	{
-		.start = 45,
-		.end = 45,
+		.start = DWC2_IRQ1,
+		.end = DWC2_IRQ1,
 		.name = "usb_irq",
 		.flags = IORESOURCE_IRQ,
 	},
@@ -97,6 +108,33 @@ static struct platform_device xm_usb1_dev = {
 	},
 };
 
+#ifdef USB0_XM8520D
+static int usb0_hub, usb1_hub;
+module_param(usb0_hub, int, 0);
+MODULE_PARM_DESC(usb0_hub, "support hub (not used)");
+module_param(usb1_hub, int, 0);
+MODULE_PARM_DESC(usb1_hub, "support hub (not used)");
+
+/* a port's PHY: its control at sys + phy stepped out of reset */
+static int dvr_phy(u32 phy)
+{
+	static const u32 step[] = { 0, 2, 6, 7 };
+	void __iomem *sys;
+	int i;
+
+	sys = ioremap(SYS_BASE, 0x1000);
+	if (!sys)
+		return -ENOMEM;
+	writel(1, sys + SYS_LOCK);
+	for (i = 0; i < ARRAY_SIZE(step); i++) {
+		writel(step[i], sys + phy);
+		mdelay(10);
+	}
+	writel(0, sys + SYS_LOCK);
+	iounmap(sys);
+	return 0;
+}
+#else
 /* a port's PHY: its control at sys + phy, its block at ctrl_base */
 static int dvr_phy(u32 phy, u32 ctrl_base)
 {
@@ -120,14 +158,21 @@ static int dvr_phy(u32 phy, u32 ctrl_base)
 	iounmap(ctrl);
 	return 0;
 }
+#endif
 
 static int __init xm_usb0_load(void)
 {
 	int ret;
 
+#ifdef USB0_XM8520D
+	ret = dvr_phy(0x114);
+	if (!ret)
+		ret = dvr_phy(0x140);
+#else
 	ret = dvr_phy(0x108, 0x100e0000);
 	if (!ret)
 		ret = dvr_phy(0x10c, 0x100e1000);
+#endif
 	if (ret)
 		return ret;
 	ret = platform_device_register(&xm_usb0_dev);
