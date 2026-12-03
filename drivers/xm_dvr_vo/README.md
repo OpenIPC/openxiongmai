@@ -48,3 +48,32 @@ In qemu-bench's `xiongmai` DVR machine, with its `xm-vo2` model of the block, un
 - **Against the vendor module:** `/proc/umap/vo` and the display, HDMI, VGA, CVBS, WBC and routing registers matched `xm_vo.ko`'s. The only differences were the frame counters and which buffer each channel was showing.
 - **Stream:** the stream and the snapshot were fine.
 - **Not tested:** HDMI hot-plug and EDID (the model's sink stays unplugged), the WBC (the app does not start it) and picture-in-picture.
+
+## XM8520D (`VO_CHIP=xm8520d`)
+
+The XM8520D DVR's `xm_vo.ko` drives an older block. Its own source, `xm8520d_vo.c`, is this driver with these changes:
+- **Channels:** 32 channels per device, in windows at +0x1000 + 0x80·n. Each window has three Y/C address pairs at +0xc·b, strides at +0x30..+0x38, x0 x1 y0 y1 at +0x40..+0x4c, "shown" at +0x50 and "on" at +0x54, all written behind the latch at +4.
+- **Channel buffers:** a channel's stride is its width rounded up to 32. Its buffers are the XM8520D's 64-byte vb descriptors. There is no picture-in-picture "dev 2".
+- **Video layer:** its scaler is two steps at +0x5000 / +0x5004, on at +0x5040.
+- **Colour:** each device has its own block at 0x40000 + 0x10000·dev:
+  - hue at +0x18.., halved off its middle;
+  - luma at +0x1000;
+  - saturation at +0x1004, doubled while the hue is off its middle;
+  - a 64-point contrast curve at +0x2000.
+- **Timings:** `vo_timing_xm8520d.h` carries the vendor's set-device timing switch over statement for statement, labels and gotos included (generated from its register writes). It covers the XM8520D's 18 modes, among them three MIPI panels (`sync` 33..35) and USER, which is computed from words 7..18. Its clock dividers are at 0x20000044.
+- **Interfaces:** also the MIPI panel (0x80; `lcd=N` is its power GPIO, low while the timing changes) and the BT.1120 pins (0x40).
+- **`0x68044f1d`:** the panel's command list, up to 256 DSI packets with delays.
+- **Cursor:** pictures up to 4 KiB; in ARGB1555 a 0 pixel is made transparent.
+- **WBC:** its scaler takes two plain steps.
+- **HDMI:** its pins are mux 0x500..0x50c, and it uses IRQ 107.
+
+Where it differs from `xm_vo.ko`, besides the points above:
+- **Frame interrupt:** it compares the PTS of the two buffers it chooses between. `xm_vo.ko` compares buffers 1 and 2, whichever are next.
+- **Range checks:** device and channel numbers out of range are refused.
+
+Under the vendor DVR application in qemu-bench's xm8520d (its `xm-vo2` model, layout 1), with the other open modules:
+- **Settings:** the app set up device 0 for HDMI and VGA at 1280x1024_60, with the image layer and one full-screen channel.
+- **`/proc/umap/vo`:** the same as with `xm_vo.ko`, apart from the frame counters.
+- **Registers:** the device, window, timing, layer, colour, HDMI, VGA, CVBS and routing registers were the same. The exception was the shown-buffer indices of channels left over from the app's previous layout.
+- **Stream:** H.265 came over RTSP.
+- **Not tested:** HDMI hot-plug and EDID (the model's sink stays unplugged), the WBC, the MIPI panel and its command list, and the modes the app did not choose.
