@@ -121,15 +121,15 @@ static void codec_init(void)
 	int i;
 
 	wr(A_POWER, 0);
-	mdelay(25);
+	mdelay(1);
 	wr(A_POWER, 3);
-	mdelay(25);
+	mdelay(1);
 	wr(A_VOLUME, 0x40);
 	for (i = 0x81; i < 0x100; i++) {
 		wr(A_RAMP, i);
-		udelay(1250);
+		udelay(50);
 	}
-	msleep(500);
+	msleep(20);
 	wr(A_RAMP, 0x81);
 	wr(0x08, 0x10);
 	wr(0x0c, 2);

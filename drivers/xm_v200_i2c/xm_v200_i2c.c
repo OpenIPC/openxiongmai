@@ -30,9 +30,9 @@
  * The DVRs' xm_i2c.ko (I2C_CHIP=xm8520d, xm8521dv200) is the same with the
  * XM535's timing: /dev/xm_i2c, xm_i2c1, xm_i2c2 (and xm_i2c3: four buses on
  * the XM8520D). Buses 0 and 1 are reset as above, buses 2 and 3 by a bit
- * each of 0x20000098 (low for bus 2's 1, bus 3's 0); the resets hold 2.5 ms,
- * a FIFO reset 25 us, and the status is polled every 250 us (about a second
- * in all). They have no ioctl 4.
+ * each of 0x20000098 (low for bus 2's 1, bus 3's 0); the resets hold 100 us,
+ * a FIFO reset 1 us, and the status is polled every 10 us, as the
+ * XM530V200's. They have no ioctl 4.
  */
 
 #include <linux/delay.h>
@@ -105,9 +105,9 @@ static const struct reset resets_of[N_BUS] = {
 	{0x8, 1, 3},
 #endif
 };
-#define RESET_US 2500
-#define FIFO_US 25
-#define POLL_US 250
+#define RESET_US 100
+#define FIFO_US 1
+#define POLL_US 10
 #else
 #define I2C_DVR 0
 static const struct reset resets_of[N_BUS] = {

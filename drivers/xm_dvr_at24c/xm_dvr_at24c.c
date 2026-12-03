@@ -7,7 +7,7 @@
  * The bus is bit-banged on the pins given as SCL and SDA (default 166 and
  * 167; the loaders pass 78/64 on the XM8520D, 131/130 on the XM8521DV200).
  * A pin's register is 0x10020000 + 4 * pin: 0x1000 lets the line go (and
- * reads it, at bit 13), 0x400 pulls it low. Every edge waits 25 us; a byte
+ * reads it, at bit 13), 0x400 pulls it low. Every edge waits 1 us; a byte
  * goes out or comes in with interrupts off, as theirs. A byte sent without
  * an ACK, where one is wanted, resets the bus (nine clocks, then a start).
  * Writes wait for the EEPROM by polling its address, for up to 20 ms.
@@ -51,7 +51,7 @@ module_param(SDA, uint, 0444);
 #define PIN_RELEASE 0x1000
 #define PIN_LOW 0x400
 #define PIN_LEVEL BIT(13)
-#define EDGE_US 25
+#define EDGE_US 1
 #define MAX_LEN 1024
 #define PAGE 16
 

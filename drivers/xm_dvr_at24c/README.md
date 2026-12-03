@@ -4,7 +4,7 @@
 
 The I2C bus is bit-banged on the pins given as `SCL` and `SDA`. The defaults are 166 and 167; the vendor loaders pass 78/64 on the XM8520D and 131/130 on the XM8521DV200.
 - **Pins:** a pin's register is `0x10020000 + 4 * pin`. Writing 0x1000 releases the line (bit 13 reads its level), and 0x400 pulls it low.
-- **Timing:** every edge waits 25 us, and each byte goes with interrupts off.
+- **Timing:** every edge waits 1 us, and each byte goes with interrupts off.
 - **NACK:** an unacknowledged byte resets the bus.
 - **Writes:** a write waits for the EEPROM by polling its address, for up to 20 ms.
 - **Addresses:** 11 bits; the top three are the block bits in the device byte.

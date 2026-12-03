@@ -27,7 +27,7 @@ v1 jobs can also run in line mode (word 13 the line count, mode 1 in word 14: th
 
 The XM8521DV200 DVR's `hevc.ko` drives the v3 engine with these differences:
 - **Records:** jobs are 84 bytes (`0x40544805`, the list at word 20), and the wait gives back 80 bytes (`0xc0504802`).
-- **Reset:** a plain `0x4806`, no key, held 2.5 ms.
+- **Reset:** a plain `0x4806`, no key, held 100 us.
 - **The block at `0x21010000`:** each job sets it up. If word 16 is clear, it is switched off (`+0x00` 1). If word 16 is set, it is configured from the base address in word 13 and the picture size in words 14 and 15 (`+0x20..+0x48`).
 - **Failures:** a picture whose `+0x1000c` reads non-zero then fails, and is counted.
 - **Exports:** `query_8x8_dec_err_cnt()` and `clear_8x8_dec_err_cnt()` read and clear that count; its `venc.ko` imports them.

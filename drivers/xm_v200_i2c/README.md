@@ -50,7 +50,7 @@ The XM8520D's and XM8521DV200's `xm_i2c.ko` is this one, with the XM535's timing
 - **Buses:** `/dev/xm_i2c`, `xm_i2c1`, `xm_i2c2`, and `xm_i2c3` on the XM8520D, which has four.
 - **Pins:** on the XM8520D, `0x82` at mux offsets 0x80/0x88, 0x400/0x404, 0x480/0x488 and 0x500/0x508. On the XM8521DV200, `0x84` at 0x28/0x30, 0x2c/0x34 and 0x38/0x3c.
 - **Resets:** buses 0 and 1 as on the cameras (`0xa9b1000n`, then 1, at `0x20000090 + 4n`). Buses 2 and 3 have a bit each of `0x20000098`: bus 2 writes 2, bus 3 writes 1, then both write 3.
-- **Timing:** resets hold 2.5 ms, a FIFO reset 25 us, and the status is polled every 250 us, about a second in all.
+- **Timing:** resets hold 100 us, a FIFO reset 1 us, and the status is polled every 10 us.
 - **Interface:** there is no ioctl 4. Timeouts are reported as `i2c_write timeout` (a read's address phase too) and `i2c_read timeout`.
 
 In qemu-bench (xm8520d, xm8521dv200), against the AHB88X04R-LM-V3 and AHB88X08R-LM-V3 boards' `xm_i2c.ko`, the same device nodes, return codes, pin mux, reset and timing registers and kernel messages came out of reads, writes and unknown commands on every bus.

@@ -4,7 +4,7 @@
 
 The bus is bit-banged on the pins given as `scl` and `sda`, by default 86 and 88:
 - **Pins:** a pin's register is `0x10020000 + 4 * pin`. 0x1000 releases the line (bit 13 reads it), 0x400 drives it low and 0xc00 drives it high.
-- **Timing:** every step waits 25 us, and each byte goes with interrupts off.
+- **Timing:** every step waits 1 us, and each byte goes with interrupts off.
 
 The ioctls take a u32, `dev << 24 | reg << 8 | val`, with a 16-bit register:
 

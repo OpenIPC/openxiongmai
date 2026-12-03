@@ -592,9 +592,9 @@ static int vi_set_chn_attr(u32 c, const u32 *a)
 
 	spin_lock_irqsave(&vi_lock, flags);
 	wr(R_RESET, ~(1u << c) & 0x1ff);
-	udelay(25);
+	udelay(1);
 	wr(R_RESET, 0x1ff);
-	udelay(25);
+	udelay(1);
 	if (at->dstw > at->capw || at->dsth != at->caph) {
 		spin_unlock_irqrestore(&vi_lock, flags);
 		pr_err("vi: not support destsize [%d, %d]->[%d, %d]\n",

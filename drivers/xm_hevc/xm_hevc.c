@@ -29,7 +29,7 @@
  *    output buffer when one fills (mode 4, words 15 and 16).
  *  - xm8521dv200 (the XM8521DV200 DVR's hevc.ko): the v3 engine with an
  *    84-byte job (0x40544805, the list at word 20) and an 80-byte wait
- *    (0xc0504802), reset by a plain 0x4806 (no key, held 2.5 ms), and the
+ *    (0xc0504802), reset by a plain 0x4806 (no key, held 100 us), and the
  *    block at 0x21010000 set up with each job: with word 16 set, from words
  *    13..15 (a base address and a picture's size); a picture whose
  *    +0x1000c reads non-zero then fails, and is counted for
@@ -167,12 +167,7 @@ static void hevc_reset(void)
 			pr_warn("hevc: halt more than 100us\n");
 	}
 	writel(L->reset_pulse, reset_reg);
-	if (L->dvr) {
-		mdelay(2);
-		udelay(500);
-	} else {
-		udelay(100);
-	}
+	udelay(100);
 	writel(7, reset_reg);
 	memset(shadow, 0, sizeof(shadow));
 	memset(dirty, 0, sizeof(dirty));

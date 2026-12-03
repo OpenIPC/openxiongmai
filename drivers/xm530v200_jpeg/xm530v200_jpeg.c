@@ -18,7 +18,7 @@
  *
  * JPEG_CHIP=xm8521dv200: the XM8521DV200 DVR's jpeg.ko, the same with its
  * registers moved (+0x30 done, +0x34 the error bits, the picture's
- * registers from +0x20) and the reset held 2.5 ms.
+ * registers from +0x20) and the reset held 100 us.
  */
 
 #include <linux/delay.h>
@@ -47,7 +47,7 @@
 #define R_DONE 0x30
 #define R_ERR 0x34
 #define R_CLR 0x20 /* the registers cleared after a picture, from */
-#define RESET_US 2500
+#define RESET_US 100
 #else
 #define R_DONE 0x3c
 #define R_ERR 0x40

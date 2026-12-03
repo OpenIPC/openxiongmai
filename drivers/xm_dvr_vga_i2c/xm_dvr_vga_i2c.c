@@ -7,7 +7,7 @@
  * The bus is bit-banged on the pins given as scl and sda (default 86 and
  * 88). A pin's register is 0x10020000 + 4 * pin: 0x1000 lets the line go
  * (and reads it, at bit 13), 0x400 drives it low and 0xc00 high. Every
- * step waits 25 us; a byte goes with interrupts off.
+ * step waits 1 us; a byte goes with interrupts off.
  *
  * ioctls take a u32: dev << 24 | reg << 8 | val, the register 16 bits.
  *   1 read reg into the low byte (0xff if the device did not answer)
@@ -36,7 +36,7 @@ module_param(scl, uint, 0444);
 #define PIN_LOW 0x400
 #define PIN_HIGH 0xc00
 #define PIN_LEVEL BIT(13)
-#define STEP_US 25
+#define STEP_US 1
 
 static void __iomem *scl_reg, *sda_reg;
 static DEFINE_MUTEX(vga_lock);

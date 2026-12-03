@@ -14,7 +14,7 @@
  * USB0_CHIP=xm8521dv200 is the XM8521DV200 DVR's xm_usb.ko: two
  * controllers, "dwc2" 0 at 0x50300000 (IRQ 76) and 1 at 0x50400000 (IRQ
  * 45), each PHY set up the XM530V200's way (+0x6c bit 15 kept with its
- * low half, then 0x11 to +0x108 or +0x10c, 25 ms each; then 0 and 0xf to
+ * low half, then 0x11 to +0x108 or +0x10c, 1 ms each; then 0 and 0xf to
  * 0x100e0000 or 0x100e1000).
  */
 
@@ -107,9 +107,9 @@ static int dvr_phy(u32 phy, u32 ctrl_base)
 		return -ENOMEM;
 	writel(1, sys + SYS_LOCK);
 	writel((readl(sys + SYS_USB) & 0xffff) | 0x8000, sys + SYS_USB);
-	mdelay(25);
+	mdelay(1);
 	writel(0x11, sys + phy);
-	mdelay(25);
+	mdelay(1);
 	writel(0, sys + SYS_LOCK);
 	iounmap(sys);
 	ctrl = ioremap(ctrl_base, 0x1000);
