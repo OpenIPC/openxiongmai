@@ -74,7 +74,7 @@
 #define HAVE_LINES 1
 #define HAVE_COMP 1
 #define OSD_IRQ 89
-#define VPSS_CHNS 4
+#define VPSS_CHNS 5 /* as its table: 5 a group (its VPSS uses 4) */
 #define LINE_PER_CHN 12
 #elif defined(RGN_CHIP_XM8520D)
 /* the XM8520D DVR: the XM8521DV200's engine and tables without the

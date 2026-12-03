@@ -37,7 +37,7 @@ It needs `mmz_alloc`/`mmz_free`, plus the cover and line hooks: vpss.ko exports 
 
 `RGN_CHIP=xm8521dv200` builds the XM8521DV200 DVR's `xm_rgn.ko`. It is the XM535's, with these differences:
 - **Addresses:** the OSD engine is at 0x34000000 (IRQ 89), the same engine as the V200's. The encoder's OSD is the HEVC engine's second block at 0x21010000.
-- **Covers and lines:** on VPSS only (`vpss_set_chn_win`, `vpss_set_grp_line`), 32 groups. There are 16 covers on each of 4 channels and 12 lines a group. VI takes none.
+- **Covers and lines:** on VPSS only (`vpss_set_chn_win`, `vpss_set_grp_line`), 32 groups. There are 16 covers on each of 5 channels of a group, as the vendor module's table is sized (its VPSS has 4 and refuses the fifth), and 12 lines a group. VI takes none.
 - **Encoder overlays (formats 4 and 5):** `comp_osd_process()` draws them into encoded pictures. Slot n is at +0x100 + 0x40·n: format (0 for 1 bit, 1 for 2 bits), x, y, bitmap, w, h, row stride, the two scales and 4 colours. +0x84 is the slots − 1, +0x88 their order by x (a nibble each), +0x80 on. Bitmaps are kept as rows padded to a power of two, at least 128 bits; user space gives them packed. The OSD engine also draws format 5 (`osd_process()`).
 - **2-bit colours and scale:** colours in the V200's order, and the scale as given.
 - **`/proc/umap/rgn`:** the vendor's layout, with the engine's timeouts and last time, and the conversions'.
