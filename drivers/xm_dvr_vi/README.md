@@ -19,3 +19,24 @@ The ioctls, `/proc/umap/vi` and the register writes follow the vendor module. Th
 - Channel numbers are checked.
 - `0x5600` returns queued frames to their lists instead of losing them.
 - A dropped VO frame goes back to its own VO channel. The vendor module took the channel from the previous frame, which can be NULL.
+
+## XM8520D (`VI_CHIP=xm8520d`)
+
+The XM8520D DVR's `xm_vi.ko` drives an older capture block, so it has its own source, `xm8520d_vi.c`:
+- **Channels:** 20 channels on four BT.656 lanes, IRQs 101 and 102.
+- **Registers:** each channel's blocks sit at the vendor's offsets: covers, interrupts and scan mode, store, scaler, halving, window, a vertical pre-scaler on channels 8..15, and the capture window and test picture on channels 0..7. +0x08..+0x14 hold a 4-bit sampling delay per lane slot (`0x40505609`), and +0x18 the multiplexing for the device's mode.
+- **Buffers:** its `vb.ko`'s 64-byte descriptors (PTS at word 10, bind at 12, "came whole" kept at 15).
+- **Pixel formats:** SP420 (and the three-plane layouts the block also stores). There are no compressed formats and no minor stream.
+- **Exports for `xm_rgn.ko`:** `vi_set_chn_win()` (16 covers a channel) and `vi_set_chn_line()` (12 lines on each of channels 0..3, the line engine's).
+- **ioctls:** as above, without `0x4050560e`. `0x40505609` sets the sampling delay.
+
+Where `xm_vi.ko` differs, this keeps to safe ground:
+- a frame dropped when the next is armed goes back to its own VO channel (theirs uses the last frame's, which may be gone);
+- lines are taken only for the line engine's four channels (theirs writes past its table for the others);
+- a whole frame goes to VO with `show` = 1 (theirs passes whatever is left in the fourth argument's register).
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules:
+- **Stream:** the four cameras' H.265 came over RTSP.
+- **`/proc/umap/vi`:** channels 0..7 and 12..19 had the same settings as with the vendor module. In the open run the app was changing its preview channels (8..11) when they were read: three stopped, one at 960x1022.
+- **Registers:** the window, scaler, halving, interrupt and store registers of channels 0..4 matched, apart from the buffer addresses.
+
