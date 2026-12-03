@@ -24,10 +24,15 @@
 
 static char dir[256] = "/usr/share/xmv200";
 
-/* every loaded family's sensors, and their DVP pairs */
-const struct xmv200_sns *xmv200_sns_tab;
+/* every loaded family's sensors, and their DVP pairs: tables that never
+ * move, so a pointer into one stays good when another family loads (all
+ * five families are 96 sensors and one pair) */
+#define MAX_SENSORS 256
+#define MAX_PAIRS 16
+static struct xmv200_sns tab[MAX_SENSORS], pairs_tab[MAX_PAIRS];
+const struct xmv200_sns *xmv200_sns_tab = tab;
 int xmv200_sns_n;
-const struct xmv200_sns *xmv200_sns_pairs;
+const struct xmv200_sns *xmv200_sns_pairs = pairs_tab;
 int xmv200_sns_n_pairs;
 
 static struct {
@@ -253,22 +258,21 @@ static int load(const char *family) {
   }
 
   struct xmv200_sns_tuning *t = calloc(n, sizeof(*t));
-  struct xmv200_sns *tab =
-      realloc((void *)xmv200_sns_tab, (xmv200_sns_n + n) * sizeof(*tab));
-  struct xmv200_sns *pairs = NULL;
+  struct xmv200_sns *pairs = pairs_tab;
   int k = 0, kp = 0;
 
-  if (tab)
-    xmv200_sns_tab = tab;
-  if (!t || !tab)
+  if (!t)
     goto nomem;
   for (uint32_t i = 0; i < n; i++)
     kp += !!(ew[i * XMV200_TF_ENT + XMV200_TF_E_FLAGS] & XMV200_TF_DVP_PAIR);
-  if (kp && !(pairs = realloc((void *)xmv200_sns_pairs,
-                              (xmv200_sns_n_pairs + kp) * sizeof(*pairs))))
-    goto nomem;
-  if (pairs)
-    xmv200_sns_pairs = pairs;
+  if (xmv200_sns_n + (int)n - kp > MAX_SENSORS ||
+      xmv200_sns_n_pairs + kp > MAX_PAIRS) {
+    fprintf(stderr, "libxmv200: %s: more tunings than the tables hold\n",
+            path);
+    forget(t, 0);
+    munmap((void *)f.base, f.size);
+    return -1;
+  }
   kp = 0;
   for (uint32_t i = 0; i < n; i++) {
     const uint32_t *e = ew + i * XMV200_TF_ENT;
@@ -279,8 +283,8 @@ static int load(const char *family) {
     if (bad || !s.name || tuning(&f, e[XMV200_TF_E_TUNING], &t[i]) ||
         !t[i].chip) {
       fprintf(stderr, "libxmv200: %s: entry %u is damaged\n", path, i);
-      /* none of it is taken: the counts were not moved, and the tables
-       * only grew (their new slots unused) */
+      /* none of it is taken: the counts were not moved, so the slots it
+       * wrote are past them */
       forget(t, i + 1);
       munmap((void *)f.base, f.size);
       return -1;
