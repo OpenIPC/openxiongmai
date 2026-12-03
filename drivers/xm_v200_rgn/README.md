@@ -25,13 +25,22 @@ Every ioctl passes the same 15 words: the handle, the kind, then the arguments.
 
 Overlay formats: 0 ARGB1555, 1 ARGB8888, 2 1 bit, 3 2 bits (4 colours), and 4 and 5 for the XM535's encoder (1 and 2 bits, kept in 16x16 tiles). Each VENC channel takes 8 overlays, or 4 on the XM535. The engine draws up to four a run, and `/proc/umap/rgn` counts process calls, engine runs and timeouts.
 
-Build with `RGN_CHIP=v200` (default), `xm533`, `xm535` or `xm232`. The chips differ in:
+Build with `RGN_CHIP=v200` (default), `xm533`, `xm535`, `xm8521dv200` or `xm232`. The chips differ in:
 - the engine's address: 0x21300000 on the XM530V200, 0x21200000 on the others;
 - what draws covers: VI and VPSS on the V200, VI only on the XM533, and VI, VPSS and the encoder on the XM535;
 - the XM535's lines and encoder OSD;
 - the XM535's order for 2-bit colours 1 and 2, and its 4x scale code.
 
 It needs `mmz_alloc`/`mmz_free`, plus the cover and line hooks: vpss.ko exports them on the XM530V200 and XM535, vi.ko on the XM533.
+
+## XM8521DV200 (DVR)
+
+`RGN_CHIP=xm8521dv200` builds the XM8521DV200 DVR's `xm_rgn.ko`. It is the XM535's, with these differences:
+- **Addresses:** the OSD engine is at 0x34000000 (IRQ 89), the same engine as the V200's. The encoder's OSD is the HEVC engine's second block at 0x21010000.
+- **Covers and lines:** on VPSS only (`vpss_set_chn_win`, `vpss_set_grp_line`), 32 groups. There are 16 covers on each of 4 channels and 12 lines a group. VI takes none.
+- **Encoder overlays (formats 4 and 5):** `comp_osd_process()` draws them into encoded pictures. Slot n is at +0x100 + 0x40·n: format (0 for 1 bit, 1 for 2 bits), x, y, bitmap, w, h, row stride, the two scales and 4 colours. +0x84 is the slots − 1, +0x88 their order by x (a nibble each), +0x80 on. Bitmaps are kept as rows padded to a power of two, at least 128 bits; user space gives them packed. The OSD engine also draws format 5 (`osd_process()`).
+- **2-bit colours and scale:** colours in the V200's order, and the scale as given.
+- **`/proc/umap/rgn`:** the vendor's layout, with the engine's timeouts and last time, and the conversions'.
 
 ## XM232
 

@@ -60,22 +60,46 @@
 #define OSD_PER_CHN 4
 #define HAVE_VPSS 1
 #define HAVE_LINES 1
+#define HAVE_VI 1
+#define HAVE_COMP 1
+#elif defined(RGN_CHIP_XM8521DV200)
+/* the XM8521DV200 DVR: the engine moved, the HEVC encoder's OSD at its
+ * second block; covers and lines on VPSS only */
+#define RGN_DVR 1
+#define OSD_BASE 0x34000000
+#define COMP_BASE 0x21010000
+#define OSD_PER_CHN 4
+#define HAVE_VPSS 1
+#define HAVE_LINES 1
+#define HAVE_COMP 1
+#define OSD_IRQ 89
+#define VPSS_CHNS 4
+#define LINE_PER_CHN 12
 #elif defined(RGN_CHIP_XM533)
 #define OSD_BASE 0x21200000
 #define OSD_PER_CHN 8
+#define HAVE_VI 1
 #else
 #define OSD_BASE 0x21300000
 #define OSD_PER_CHN 8
 #define HAVE_VPSS 1
+#define HAVE_VI 1
 #endif
+#ifndef OSD_IRQ
 #define OSD_IRQ (32 + 62)
+#endif
+#ifndef VPSS_CHNS
+#define VPSS_CHNS 3
+#endif
+#ifndef LINE_PER_CHN
+#define LINE_PER_CHN 30
+#endif
 
 #define N_HANDLE 256
 #define VENC_CHNS 32
 #define VI_CHNS 20
-#define VPSS_DEVS 32 /* VPSS covers by (dev * 3 + chn) */
+#define VPSS_DEVS 32 /* VPSS covers by (dev * VPSS_CHNS + chn) */
 #define WIN_PER_CHN 16
-#define LINE_PER_CHN 30
 #define LINE_VI_CHNS 3
 
 #define MOD_VENC 7
@@ -150,8 +174,10 @@ struct win_attr {
 	u32 en, x, y, w, h, color, type, thick;
 };
 
-/* exported by vpss.ko (XM530V200, XM535) or vi.ko (XM533) */
+/* exported by vpss.ko (XM530V200, XM535, DVR) or vi.ko (XM533) */
+#ifdef HAVE_VI
 int vi_set_chn_win(u32 dev, u32 chn, u32 idx, struct win_attr *w);
+#endif
 #ifdef HAVE_VPSS
 int vpss_set_chn_win(u32 dev, u32 chn, u32 idx, struct win_attr *w);
 #endif
@@ -171,11 +197,15 @@ struct line_attr {
 	u32 en, x0, y0, mode, len, step, thick, color;
 };
 
+#ifdef HAVE_VI
 int vi_set_chn_line(u32 dev, u32 chn, u32 idx, struct line_attr *l);
+#endif
 int vpss_set_grp_line(u32 grp, u32 idx, struct line_attr *l);
 
 static struct line_block lines[N_HANDLE];
+#ifdef HAVE_VI
 static int line_vi[LINE_VI_CHNS][LINE_PER_CHN];
+#endif
 static int line_vpss[VPSS_DEVS][LINE_PER_CHN];
 static DEFINE_MUTEX(line_lock);
 #endif
@@ -183,15 +213,25 @@ static DEFINE_MUTEX(line_lock);
 static struct osd_block osd[N_HANDLE];
 static struct win_block win[N_HANDLE];
 static int osd_venc[VENC_CHNS][OSD_PER_CHN];
+#ifdef HAVE_VI
 static int win_vi[VI_CHNS][WIN_PER_CHN];
+#endif
 #ifdef HAVE_VPSS
-static int win_vpss[VPSS_DEVS * 3][WIN_PER_CHN];
+static int win_vpss[VPSS_DEVS * VPSS_CHNS][WIN_PER_CHN];
 #endif
 #ifdef RGN_CHIP_XM535
 static int win_venc[VENC_CHNS][WIN_PER_CHN];
+#endif
+#ifdef HAVE_COMP
 static void __iomem *comp;
 #endif
 static u32 calls, runs, timeouts;
+#ifdef RGN_DVR
+/* the DVR's /proc: the last run's and conversion's time (us), and the
+ * conversions that timed out */
+static u64 osd_time, con_time;
+static u32 con_timeouts;
+#endif
 
 /* the overlays and the engine; the covers; (lines above) */
 static DEFINE_MUTEX(osd_lock);
@@ -214,7 +254,9 @@ static void fill(int *t, int n)
 static void tables_reset(void)
 {
 	fill(&osd_venc[0][0], sizeof(osd_venc) / sizeof(int));
+#ifdef HAVE_VI
 	fill(&win_vi[0][0], sizeof(win_vi) / sizeof(int));
+#endif
 #ifdef HAVE_VPSS
 	fill(&win_vpss[0][0], sizeof(win_vpss) / sizeof(int));
 #endif
@@ -222,7 +264,9 @@ static void tables_reset(void)
 	fill(&win_venc[0][0], sizeof(win_venc) / sizeof(int));
 #endif
 #ifdef HAVE_LINES
+#ifdef HAVE_VI
 	fill(&line_vi[0][0], sizeof(line_vi) / sizeof(int));
+#endif
 	fill(&line_vpss[0][0], sizeof(line_vpss) / sizeof(int));
 #endif
 }
@@ -390,10 +434,20 @@ static bool fits(const struct osd_block *b, const u32 *pic)
 
 static bool comp_fmt(u32 fmt)
 {
-#ifdef RGN_CHIP_XM535
+#ifdef HAVE_COMP
 	return fmt == FMT_COMP_1BIT || fmt == FMT_COMP_2BIT;
 #else
 	return false;
+#endif
+}
+
+/* what the OSD engine draws: the DVR's draws 2-bit encoder bitmaps too */
+static bool engine_fmt(u32 fmt)
+{
+#ifdef RGN_DVR
+	return fmt != FMT_COMP_1BIT;
+#else
+	return !comp_fmt(fmt);
 #endif
 }
 
@@ -413,16 +467,22 @@ int osd_process(u32 *pic, u32 *bind)
 	for (i = 0; i < OSD_PER_CHN; i++) {
 		int h = osd_venc[chn][i];
 
-		if (h >= 0 && !comp_fmt(osd[h].a.fmt) && fits(&osd[h], pic))
+		if (h >= 0 && engine_fmt(osd[h].a.fmt) && fits(&osd[h], pic))
 			region(pic, &osd[h].a, osd[h].phys, n++);
 		/* four regions a run */
 		if (n && ((i & 3) == 3 || i == OSD_PER_CHN - 1)) {
+#ifdef RGN_DVR
+			u64 t0 = ktime_to_us(ktime_get());
+#endif
 			ret = run(n, HZ / 5);
 			n = 0;
 			if (ret) {
 				pr_err("osd: timeout\n");
 				break;
 			}
+#ifdef RGN_DVR
+			osd_time = ktime_to_us(ktime_get()) - t0;
+#endif
 		}
 	}
 	mutex_unlock(&osd_lock);
@@ -501,6 +561,94 @@ int comp_osd_process(u32 *pic, u32 *bind)
 EXPORT_SYMBOL(comp_osd_process);
 #endif
 
+#ifdef RGN_DVR
+/*
+ * The DVR's HEVC encoder draws 1- and 2-bit overlays (formats 4, 5) into
+ * the pictures it codes: slot n at +0x100 + 0x40 n {format (0 1 bit, 1 2
+ * bits), x, y, bitmap, w, h, row stride, scale across, down, 4 colours};
+ * +0x84 the slots - 1, +0x88 their order (by x, a nibble each), +0x80 on.
+ * A bitmap's rows are its bits rounded up to a power of two, 128 at least.
+ */
+static u32 comp_stride(u32 fmt, u32 w)
+{
+	u32 bits = w * (fmt == FMT_COMP_1BIT ? 1 : 2), r = 128;
+
+	while (r < bits && r < 0x8000)
+		r <<= 1;
+	return ALIGN(bits, r) >> 3;
+}
+
+static void comp_slot(const struct osd_attr *a, u32 phys, int n)
+{
+	u32 r = 0x100 + 0x40 * n;
+
+	if (comp_fmt(a->fmt)) {
+		writel(a->fmt == FMT_COMP_2BIT, comp + r);
+		writel(comp_stride(a->fmt, a->w), comp + r + 0x18);
+	}
+	writel(a->x, comp + r + 0x04);
+	writel(a->y, comp + r + 0x08);
+	writel(phys, comp + r + 0x0c);
+	writel(a->w, comp + r + 0x10);
+	writel(a->h, comp + r + 0x14);
+	writel(a->scale & 0xf, comp + r + 0x1c);
+	writel((a->scale & 0xff) >> 4, comp + r + 0x20);
+	writel(a->color[0], comp + r + 0x24);
+	writel(a->color[1], comp + r + 0x28);
+	writel(a->color[2], comp + r + 0x2c);
+	writel(a->color[3], comp + r + 0x30);
+}
+
+/* the slots in x order, a nibble each */
+static u32 comp_order(const int *h, int n)
+{
+	int idx[OSD_PER_CHN], i, j;
+	u32 order = 0;
+
+	for (i = 0; i < n; i++)
+		idx[i] = i;
+	for (i = 0; i < n - 1; i++)
+		for (j = i + 1; j < n; j++)
+			if (osd[h[idx[i]]].a.x > osd[h[idx[j]]].a.x)
+				swap(idx[i], idx[j]);
+	for (i = 0; i < n; i++)
+		order |= (idx[i] & 0xf) << (4 * i);
+	return order;
+}
+
+/* venc.ko: the overlays of VENC channel bind[2] into an encoded picture of
+ * pic[0] x pic[1] */
+int comp_osd_process(u32 *pic, u32 *bind)
+{
+	u32 chn = bind[2];
+	int i, n = 0, sel[OSD_PER_CHN];
+
+	if (bind[0] != MOD_VENC || chn >= VENC_CHNS)
+		return 0;
+	mutex_lock(&osd_lock);
+	for (i = 0; i < OSD_PER_CHN; i++) {
+		int h = osd_venc[chn][i];
+
+		if (h >= 0 && fits(&osd[h], pic)) {
+			comp_slot(&osd[h].a, osd[h].phys, n);
+			sel[n++] = h;
+		}
+	}
+	if (n) {
+		u32 order = comp_order(sel, n);
+
+		writel(n - 1, comp + 0x84);
+		writel(order, comp + 0x88);
+		writel(1, comp + 0x80);
+	} else {
+		writel(0, comp + 0x80);
+	}
+	mutex_unlock(&osd_lock);
+	return 0;
+}
+EXPORT_SYMBOL(comp_osd_process);
+#endif
+
 /* a canvas's bytes, or 0: past 8192 a side its size would wrap */
 static u32 osd_size(u32 fmt, u32 w, u32 h)
 {
@@ -520,6 +668,11 @@ static u32 osd_size(u32 fmt, u32 w, u32 h)
 		return ALIGN(w, 16) * ALIGN(h, 16) >> 3;
 	case FMT_COMP_2BIT:
 		return (ALIGN(w, 16) * ALIGN(h, 16) & 0x7fffffff) >> 2;
+#endif
+#ifdef RGN_DVR
+	case FMT_COMP_1BIT:
+	case FMT_COMP_2BIT:
+		return h * comp_stride(fmt, w);
 #endif
 	}
 	return 0;
@@ -600,6 +753,12 @@ static int osd_set(u32 h, const u32 *w)
 		return -EINVAL;
 	}
 #endif
+#ifdef RGN_DVR
+	if (comp_fmt(a.fmt) && a.h * comp_stride(a.fmt, a.w) > b->size) {
+		pr_err("rgn: handle %u: size\n", h);
+		return -EINVAL;
+	}
+#endif
 	mutex_lock(&osd_lock);
 	a.canvas_w = b->a.canvas_w;
 	a.canvas_h = b->a.canvas_h;
@@ -641,6 +800,27 @@ static int osd_bitmap_tiled(struct osd_block *b, const u8 __user *src,
 }
 #endif
 
+#ifdef RGN_DVR
+/* the DVR encoder's bitmaps: user space's packed rows, each at its stride */
+static int osd_bitmap_rows(struct osd_block *b, const u8 __user *src, u32 len)
+{
+	u32 bpp = b->a.fmt == FMT_COMP_1BIT ? 1 : 2, w = b->a.w, h = b->a.h;
+	u32 row = bpp * w / 8, stride = comp_stride(b->a.fmt, w), y;
+	u8 __iomem *d = b->virt;
+
+	if (len < row * h) {
+		pr_err("rgn: bitmap %u bytes, %u wanted\n", len, row * h);
+		return -EINVAL;
+	}
+	if (stride * h > b->size)
+		return -EINVAL;
+	for (y = 0; y < h; y++, d += stride, src += row)
+		if (copy_from_user((void __force *)d, src, row))
+			return -EFAULT;
+	return 0;
+}
+#endif
+
 static int osd_bitmap(u32 h, const u32 *w)
 {
 	struct osd_block *b = &osd[h];
@@ -654,6 +834,12 @@ static int osd_bitmap(u32 h, const u32 *w)
 #ifdef RGN_CHIP_XM535
 	if (comp_fmt(b->a.fmt)) {
 		ret = osd_bitmap_tiled(b, src, len);
+		len = b->size;
+	} else
+#endif
+#ifdef RGN_DVR
+	if (comp_fmt(b->a.fmt)) {
+		ret = osd_bitmap_rows(b, src, len);
 		len = b->size;
 	} else
 #endif
@@ -760,7 +946,19 @@ static int osd_convert(const u32 *pic)
 		return -EINVAL;
 	mutex_lock(&osd_lock);
 	region(pic, &a, 0, 0);
+#ifdef RGN_DVR
+	{
+		u64 t0 = ktime_to_us(ktime_get());
+
+		ret = run(1, 20 * HZ);
+		if (ret)
+			con_timeouts++;
+		else
+			con_time = ktime_to_us(ktime_get()) - t0;
+	}
+#else
 	ret = run(1, 20 * HZ);
+#endif
 	mutex_unlock(&osd_lock);
 	if (ret)
 		pr_err("osd: convert %ux%u timeout\n", pic[0], pic[1]);
@@ -770,11 +968,13 @@ static int osd_convert(const u32 *pic)
 /* the slot table of a cover's module, dev, chn */
 static int *win_table(u32 mod, u32 dev, u32 chn)
 {
+#ifdef HAVE_VI
 	if (mod == MOD_VI && chn < VI_CHNS)
 		return win_vi[chn];
+#endif
 #ifdef HAVE_VPSS
-	if (mod == MOD_VPSS && dev < VPSS_DEVS && chn < 3)
-		return win_vpss[dev * 3 + chn];
+	if (mod == MOD_VPSS && dev < VPSS_DEVS && chn < VPSS_CHNS)
+		return win_vpss[dev * VPSS_CHNS + chn];
 #endif
 #ifdef RGN_CHIP_XM535
 	if (mod == MOD_VENC && chn < VENC_CHNS)
@@ -792,8 +992,10 @@ static void win_apply(const struct win_block *b, u32 mod, u32 dev, u32 chn,
 	if (on)
 		a = (struct win_attr){1, b->x, b->y, b->w, b->h, b->color, b->type,
 				      b->thick};
+#ifdef HAVE_VI
 	if (mod == MOD_VI)
 		vi_set_chn_win(dev, chn, idx, &a);
+#endif
 #ifdef HAVE_VPSS
 	if (mod == MOD_VPSS)
 		vpss_set_chn_win(dev, chn, idx, &a);
@@ -913,8 +1115,10 @@ static void line_compute(s32 x0, s32 y0, s32 x1, s32 y1, u32 *mode, u32 *len,
 
 static int *line_table(u32 mod, u32 dev, u32 chn)
 {
+#ifdef HAVE_VI
 	if (mod == MOD_VI && chn < LINE_VI_CHNS)
 		return line_vi[chn];
+#endif
 	if (mod == MOD_VPSS && dev < VPSS_DEVS)
 		return line_vpss[dev];
 	return NULL;
@@ -933,9 +1137,11 @@ static void line_apply(const struct line_block *b, u32 mod, u32 dev, u32 chn,
 		a.color = b->color;
 		line_compute(b->x0, b->y0, b->x1, b->y1, &a.mode, &a.len, &a.step);
 	}
+#ifdef HAVE_VI
 	if (mod == MOD_VI)
 		vi_set_chn_line(dev, chn, idx, &a);
 	else
+#endif
 		vpss_set_grp_line(dev, idx, &a);
 }
 
@@ -1017,6 +1223,10 @@ static void rgn_reset(void)
 #endif
 	tables_reset();
 	calls = runs = timeouts = 0;
+#ifdef RGN_DVR
+	osd_time = con_time = 0;
+	con_timeouts = 0;
+#endif
 #ifdef HAVE_LINES
 	mutex_unlock(&line_lock);
 #endif
@@ -1092,7 +1302,11 @@ static int rgn_show(struct seq_file *s, void *v)
 {
 	int h;
 
+#ifdef RGN_DVR
+	seq_printf(s, "[RGN] BUILD TIME:[%s %s]\n\n", __DATE__, __TIME__);
+#else
 	seq_puts(s, "[RGN] openxiongmai xm_v200_rgn\n\n");
+#endif
 	seq_puts(s, "-----REGION CHN STATUS OF OVERLAY---------------------------------------------\n");
 	seq_puts(s, "Handle  En  X     Y     W     H     Type  Alpha  Up  Addr     Mod  Dev  Chn\n");
 	for (h = 0; h < N_HANDLE; h++) {
@@ -1104,6 +1318,13 @@ static int rgn_show(struct seq_file *s, void *v)
 				   b->a.h, b->a.fmt, b->a.alpha, b->a.scale, b->phys,
 				   b->mod, b->dev, b->chn);
 	}
+#ifdef RGN_DVR
+	/* the DVR's: the engine's and the conversions' timeouts and last times */
+	seq_puts(s, "------------------------------------------------------------------------------\n");
+	seq_puts(s, "OsdTimeout  OsdTime  ConTimeout  ConTime\n");
+	seq_printf(s, "%-10d  %-7lld  %-10d  %-7lld\n", timeouts - con_timeouts,
+		   (long long)osd_time, con_timeouts, (long long)con_time);
+#endif
 	seq_puts(s, "-----REGION CHN STATUS OF COVER-----------------------------------------------\n");
 	seq_puts(s, "Handle  En  X     Y     W     H     Color   Type  Thick  Mod  Dev  Chn\n");
 	for (h = 0; h < N_HANDLE; h++) {
@@ -1126,9 +1347,11 @@ static int rgn_show(struct seq_file *s, void *v)
 				   b->y1, b->color, b->thick, b->mod, b->dev, b->chn);
 	}
 #endif
+#ifndef RGN_DVR
 	seq_puts(s, "-----OSD ENGINE----------------------------------------------------------------\n");
 	seq_puts(s, "Process  Runs     Timeouts\n");
 	seq_printf(s, "%-7u  %-7u  %-8u\n", calls, runs, timeouts);
+#endif
 	return 0;
 }
 
@@ -1166,7 +1389,7 @@ static int __init xm_v200_rgn_init(void)
 		pr_err("rgn: ioremap failed\n");
 		return -ENOMEM;
 	}
-#ifdef RGN_CHIP_XM535
+#ifdef HAVE_COMP
 	comp = ioremap(COMP_BASE, 0x1000);
 	if (!comp) {
 		pr_err("rgn: ioremap failed\n");
@@ -1189,7 +1412,7 @@ static int __init xm_v200_rgn_init(void)
 	pr_info("rgn: openxiongmai xm_v200_rgn init ok\n");
 	return 0;
 unmap:
-#ifdef RGN_CHIP_XM535
+#ifdef HAVE_COMP
 	if (comp)
 		iounmap(comp);
 #endif
@@ -1207,7 +1430,7 @@ static void __exit xm_v200_rgn_exit(void)
 	for (h = 0; h < N_HANDLE; h++)
 		if (osd[h].created)
 			osd_free(&osd[h]);
-#ifdef RGN_CHIP_XM535
+#ifdef HAVE_COMP
 	iounmap(comp);
 #endif
 	iounmap(regs);
