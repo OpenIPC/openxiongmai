@@ -11,6 +11,13 @@
  *
  * The ioctls are Linux's RTC_RD_TIME and RTC_SET_TIME on the misc RTC
  * minor, which busybox hwclock uses.
+ *
+ * The DVRs' xm_rtc.ko (RTC_CHIP=xm8520d, xm8521dv200) is the same clock
+ * with its own set-up next to the ADC, sets the kernel clock only from a
+ * time after 2000, and answers an unknown command with a message and 0.
+ * The XM8520D's also moves the clock on by 1138/32768 s every ten minutes
+ * but the first and sets the kernel clock from it (adjust=0 turns that
+ * off, for a system kept by NTP).
  */
 
 #include <linux/delay.h>
@@ -22,6 +29,13 @@
 #include <linux/rtc.h>
 #include <linux/time.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
+
+#if defined(RTC_XM8520D) || defined(RTC_XM8521DV200)
+#define RTC_DVR 1
+#else
+#define RTC_DVR 0
+#endif
 
 #define RTC_BASE	0x100a0080
 #define RTC_CMD		0x00
@@ -104,6 +118,10 @@ static long rtc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		rtc_tm_to_time(&tm, &secs);
 		return rtc_set(secs);
 	}
+	if (RTC_DVR) {
+		pr_err("RTC: command error!\n");
+		return 0;
+	}
 	return -ENOTTY;
 }
 
@@ -118,6 +136,59 @@ static struct miscdevice rtc_misc = {
 	.fops = &rtc_fops,
 };
 
+#ifdef RTC_XM8520D
+static bool adjust = true;
+module_param(adjust, bool, 0444);
+MODULE_PARM_DESC(adjust, "move the clock on 1138/32768 s every 10 minutes and set the kernel clock from it, as xm_rtc.ko");
+
+static u64 last; /* theirs keeps the count, then the seconds after moving */
+static void adjust_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(adjust_work, adjust_fn);
+
+static void adjust_fn(struct work_struct *w)
+{
+	struct timespec ts;
+	u64 c;
+	int ret;
+
+	schedule_delayed_work(&adjust_work, msecs_to_jiffies(600000));
+	mutex_lock(&rtc_lock);
+	writel(RTC_CMD_GET, regs + RTC_CMD);
+	ret = rtc_wait(BIT(1));
+	c = (u64)readl(regs + RTC_GET_HI) << 32 | readl(regs + RTC_GET_LO);
+	if (!ret && last && c != last) {
+		c += 1138;
+		writel(c >> 32, regs + RTC_SET_HI);
+		writel((u32)c, regs + RTC_SET_LO);
+		writel(RTC_CMD_SET, regs + RTC_CMD);
+		rtc_wait(BIT(0));
+		ts.tv_sec = c >> 15;
+		ts.tv_nsec = (c & 0x7fff) * 30517;
+		do_settimeofday(&ts);
+		c >>= 15;
+	}
+	last = c;
+	mutex_unlock(&rtc_lock);
+}
+#endif
+
+/* the clock's power and enable, next to the ADC, as each rtc.ko sets them */
+static void ana_setup(void __iomem *ana)
+{
+#if defined(RTC_XM8520D)
+	writel(0xf, ana + 4);
+	writel(1, ana);
+	writel(0x3e0, ana + 8);
+	writel(0, ana);
+#elif defined(RTC_XM8521DV200)
+	writel(1, ana);
+	writel(8, ana + 4);
+#else
+	writel(3, ana + 4);
+	writel(1, ana);
+#endif
+}
+
 static int __init xm_v200_rtc_init(void)
 {
 	struct timespec ts = { 0 };
@@ -128,10 +199,9 @@ static int __init xm_v200_rtc_init(void)
 	regs = ioremap(RTC_BASE, 0x18);
 	if (!regs)
 		return -ENOMEM;
-	ana = ioremap(RTC_ANA_BASE, 8);
+	ana = ioremap(RTC_ANA_BASE, 12);
 	if (ana) {
-		writel(3, ana + 4);
-		writel(1, ana);
+		ana_setup(ana);
 		iounmap(ana);
 	}
 	ret = misc_register(&rtc_misc);
@@ -141,16 +211,26 @@ static int __init xm_v200_rtc_init(void)
 		return ret;
 	}
 	if (!rtc_get(&secs)) {
-		ts.tv_sec = secs;
-		do_settimeofday(&ts);
+		/* the DVRs' only from a time after 2000-01-01 */
+		if (!RTC_DVR || secs > 946684800) {
+			ts.tv_sec = secs;
+			do_settimeofday(&ts);
+		}
 	} else {
 		pr_warn("xm_rtc: the clock does not answer\n");
 	}
+#ifdef RTC_XM8520D
+	if (adjust)
+		schedule_delayed_work(&adjust_work, msecs_to_jiffies(600000));
+#endif
 	return 0;
 }
 
 static void __exit xm_v200_rtc_exit(void)
 {
+#ifdef RTC_XM8520D
+	cancel_delayed_work_sync(&adjust_work);
+#endif
 	misc_deregister(&rtc_misc);
 	iounmap(regs);
 }
