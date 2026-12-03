@@ -12,6 +12,10 @@ endif
 ifeq ($(USB0_CHIP),xm232)
 ccflags-y += -DUSB0_XM232
 endif
+# the XM8521DV200 DVR's xm_usb.ko: two controllers
+ifeq ($(USB0_CHIP),xm8521dv200)
+ccflags-y += -DUSB0_XM8521DV200
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 
