@@ -296,33 +296,31 @@ const char *xmv200_chip_name(void) {
  * chip its own name) */
 static const char *family_of(const char *chip) {
   const struct xmv200_model *m = xmv200_model_of(chip);
+  const char *family = chip && strcmp(m->name, chip) ? chip : m->family;
 
-  return chip && strcmp(m->name, chip) ? chip : m->family;
+  /* its tunings, the first time (tunings.c says what is missing) */
+  xmv200_tunings_load(family);
+  return family;
 }
 
 /* Tunings captured with a DVP sensor beside the MIPI one: the MIPI
  * receiver is set up for it (0x30004000), so a layout takes one only with a
  * sensor marked dvp, and nothing else does (they are not in the registry
- * the probe and the named sensors look in). */
-extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_x2wq2;
-static const struct xmv200_sns dvp_pairs[] = {
-    {0xcb3a, "SC2336", &xmv200_tuning_sc2336_x2wq2},
-};
-
+ * the probe and the named sensors look in, but the tunings file's pairs). */
 static const struct xmv200_sns *dvp_pair(const char *name, const char *family) {
-  for (unsigned i = 0; i < sizeof(dvp_pairs) / sizeof(dvp_pairs[0]); i++)
-    if (!strcasecmp(dvp_pairs[i].name, name) &&
-        !strcmp(dvp_pairs[i].tuning->chip, family))
-      return &dvp_pairs[i];
+  for (int i = 0; i < xmv200_sns_n_pairs; i++)
+    if (!strcasecmp(xmv200_sns_pairs[i].name, name) &&
+        !strcmp(xmv200_sns_pairs[i].tuning->chip, family))
+      return &xmv200_sns_pairs[i];
   return NULL;
 }
 
 static const struct xmv200_sns *sensor_named(const char *name,
                                              const char *family) {
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (!strcasecmp(xmv200_sensors[i].name, name) &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family))
-      return &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (!strcasecmp(xmv200_sns_tab[i].name, name) &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -369,11 +367,11 @@ static int mode_fits(const struct xmv200_sns *sn,
  * is, or NULL */
 static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
                                         const struct xmv200_layout_sensor *ls) {
-  for (int i = 0; sn && i < xmv200_n_sensors; i++)
-    if (!strcasecmp(xmv200_sensors[i].name, sn->name) &&
-        !strcmp(xmv200_sensors[i].tuning->chip, sn->tuning->chip) &&
-        mode_fits(&xmv200_sensors[i], ls))
-      return &xmv200_sensors[i];
+  for (int i = 0; sn && i < xmv200_sns_n; i++)
+    if (!strcasecmp(xmv200_sns_tab[i].name, sn->name) &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, sn->tuning->chip) &&
+        mode_fits(&xmv200_sns_tab[i], ls))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -382,8 +380,8 @@ int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
   const char *family = family_of(chip ? chip : xmv200_chip_name());
   int k = 0;
 
-  for (int i = 0; i < xmv200_n_sensors; i++) {
-    const struct xmv200_sns *s = &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++) {
+    const struct xmv200_sns *s = &xmv200_sns_tab[i];
     const struct xmv200_sns_drv *drv;
     const struct xmv200_sns_mode *m;
 
@@ -409,10 +407,10 @@ int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
  * MIS5001 only from the product's preset (Isp.json SensorType), so a probe
  * finds MIS4001 and a layout with an MIS5001 names it (model MIS5001). */
 static const struct xmv200_sns *registered(uint32_t id, const char *family) {
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (xmv200_sensors[i].chip_id == id &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family))
-      return &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (xmv200_sns_tab[i].chip_id == id &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -463,12 +461,12 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
     if (sensor_named(name, family))
       return sensor_named(name, family);
   }
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (xmv200_sensors[i].chip_id == id &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family)) {
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (xmv200_sns_tab[i].chip_id == id &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family)) {
       if (id == 0xcb3a || id == 0x9b3a)
-        fprintf(stderr, ", taking %s's\n", xmv200_sensors[i].name);
-      return &xmv200_sensors[i];
+        fprintf(stderr, ", taking %s's\n", xmv200_sns_tab[i].name);
+      return &xmv200_sns_tab[i];
     }
   fprintf(stderr, "libxmv200: sensor %04x at %d-%02x: no %s tuning\n", id, bus,
           addr, family);
@@ -510,12 +508,12 @@ static void sensor_clocks_on(const char *family) {
   const struct xmv200_chip *chip = NULL;
   uint32_t c74 = 0xc104c103, c78 = 0xc105c0ff;
 
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (!strcmp(xmv200_sensors[i].tuning->chip, family)) {
-      chip = xmv200_chip_of(xmv200_sensors[i].tuning);
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (!strcmp(xmv200_sns_tab[i].tuning->chip, family)) {
+      chip = xmv200_chip_of(xmv200_sns_tab[i].tuning);
       if (strcmp(family, "xm530v200")) {
-        c74 = xmv200_sensors[i].tuning->sns_clk[0];
-        c78 = xmv200_sensors[i].tuning->sns_clk[1];
+        c74 = xmv200_sns_tab[i].tuning->sns_clk[0];
+        c78 = xmv200_sns_tab[i].tuning->sns_clk[1];
       }
       break;
     }

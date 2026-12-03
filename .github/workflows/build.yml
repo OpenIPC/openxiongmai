@@ -49,6 +49,9 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: the tunings files, loaded back and compared with their sources
+        run: make -C tools/xmv200-tunings check
+
   #
   libraries-cross-compile:
     name: Libraries cross-compile (XM530)

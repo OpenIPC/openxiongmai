@@ -125,8 +125,14 @@ struct xmv200_sns {
   const char *name;
   const struct xmv200_sns_tuning *tuning;
 };
+/* the generated sources' registry (sns_registry.c) and DVP pairs
+ * (sns_dvp_pairs.c): what tools/xmv200-tunings packs into each family's
+ * file, and the host tools read directly. libxmv200 itself reads the files
+ * (tunings.c). */
 extern const struct xmv200_sns xmv200_sensors[];
 extern const int xmv200_n_sensors;
+extern const struct xmv200_sns xmv200_dvp_pairs[];
+extern const int xmv200_n_dvp_pairs;
 
 
 #endif

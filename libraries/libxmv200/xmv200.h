@@ -148,6 +148,11 @@ int xmv200_layout_format(const struct xmv200_layout *l, char *out, int cap);
 int xmv200_board_start(const char *board, struct xmv200_board_info *info);
 /* the running chip ("xm530v200", "xm535d1", ...), or NULL */
 const char *xmv200_chip_name(void);
+/* where the sensor tunings are: a file per chip family, <dir>/<family>.bin
+ * (xm530v200, xm533, xm535, xm535w1, xm232), read the first time a sensor of
+ * that family is looked for. Default /usr/share/xmv200; set it before the
+ * first layout. */
+void xmv200_tunings_dir(const char *dir);
 
 /*
  * H.265 encoding on the hevc.ko engine (or H.264 on the H1: below), one
