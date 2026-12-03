@@ -195,4 +195,14 @@ int xmv200_venc_xm232(void);
 int xmv200_venc_jpeg232(struct xmv200_venc *v, const struct xmv200_frame *f,
                         const uint8_t q[2][64], uint32_t phys, uint32_t room);
 
+/* tunings.c: the sensor tunings of every chip family loaded so far, from
+ * its file (tunings_fmt.h): the registry's sensors, and the tunings taken
+ * only beside a DVP sensor (board.c's dvp_pair). A family is loaded the
+ * first time it is asked for; -1 if its file is missing or damaged. */
+extern const struct xmv200_sns *xmv200_sns_tab;
+extern int xmv200_sns_n;
+extern const struct xmv200_sns *xmv200_sns_pairs;
+extern int xmv200_sns_n_pairs;
+int xmv200_tunings_load(const char *family);
+
 #endif

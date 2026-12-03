@@ -456,6 +456,10 @@ static int frames(const char *board, int n) {
 }
 
 int main(int argc, char **argv) {
+  /* XMV200_TUNINGS=DIR: the sensor tunings' files (<family>.bin) from DIR
+   * rather than /usr/share/xmv200 */
+  if (getenv("XMV200_TUNINGS"))
+    xmv200_tunings_dir(getenv("XMV200_TUNINGS"));
   if (argc > 1 && !strcmp(argv[1], "probe"))
     return probe();
   if (argc > 1 && !strcmp(argv[1], "modes"))

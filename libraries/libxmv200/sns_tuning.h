@@ -112,6 +112,9 @@ struct xmv200_sns_tuning {
   const uint16_t *program;
   int n_program;
   const struct xmv200_isp_block *blocks;
+  /* how many blocks there are, where a tunings file said (tunings.c); 0 in
+   * the generated C, whose program and blocks are compiled together */
+  int n_blocks;
   const uint8_t *page; /* isp.ko's shared parameter page, three channels */
   uint32_t page_size;
   const uint8_t *ldc_table;
@@ -125,8 +128,14 @@ struct xmv200_sns {
   const char *name;
   const struct xmv200_sns_tuning *tuning;
 };
+/* the generated sources' registry (sns_registry.c) and DVP pairs
+ * (sns_dvp_pairs.c): what tools/xmv200-tunings packs into each family's
+ * file, and the host tools read directly. libxmv200 itself reads the files
+ * (tunings.c). */
 extern const struct xmv200_sns xmv200_sensors[];
 extern const int xmv200_n_sensors;
+extern const struct xmv200_sns xmv200_dvp_pairs[];
+extern const int xmv200_n_dvp_pairs;
 
 
 #endif

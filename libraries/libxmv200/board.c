@@ -118,6 +118,22 @@ static const struct {
          .fps = 12},
     },
     {
+        /* The X2-WQ2's two lenses as two cameras: the same sensors as
+         * x2-wq2-dual, each in its own 1920x1080 and 640x360 streams (the
+         * wide lens' streams 0 and 1, the zoom lens' 2 and 3). What "auto"
+         * gives when the second SC2336 drives the DVP input. */
+        "x2-wq2-pair",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"SC2336", 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {"SC2336", 0, 0x32, 0x00, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 4,
+         .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
+                    {640, 360, 2}},
+         .fps = 12},
+    },
+    {
         /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720 */
         "x6e-weq",
@@ -296,33 +312,31 @@ const char *xmv200_chip_name(void) {
  * chip its own name) */
 static const char *family_of(const char *chip) {
   const struct xmv200_model *m = xmv200_model_of(chip);
+  const char *family = chip && strcmp(m->name, chip) ? chip : m->family;
 
-  return chip && strcmp(m->name, chip) ? chip : m->family;
+  /* its tunings, the first time (tunings.c says what is missing) */
+  xmv200_tunings_load(family);
+  return family;
 }
 
 /* Tunings captured with a DVP sensor beside the MIPI one: the MIPI
  * receiver is set up for it (0x30004000), so a layout takes one only with a
  * sensor marked dvp, and nothing else does (they are not in the registry
- * the probe and the named sensors look in). */
-extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_x2wq2;
-static const struct xmv200_sns dvp_pairs[] = {
-    {0xcb3a, "SC2336", &xmv200_tuning_sc2336_x2wq2},
-};
-
+ * the probe and the named sensors look in, but the tunings file's pairs). */
 static const struct xmv200_sns *dvp_pair(const char *name, const char *family) {
-  for (unsigned i = 0; i < sizeof(dvp_pairs) / sizeof(dvp_pairs[0]); i++)
-    if (!strcasecmp(dvp_pairs[i].name, name) &&
-        !strcmp(dvp_pairs[i].tuning->chip, family))
-      return &dvp_pairs[i];
+  for (int i = 0; i < xmv200_sns_n_pairs; i++)
+    if (!strcasecmp(xmv200_sns_pairs[i].name, name) &&
+        !strcmp(xmv200_sns_pairs[i].tuning->chip, family))
+      return &xmv200_sns_pairs[i];
   return NULL;
 }
 
 static const struct xmv200_sns *sensor_named(const char *name,
                                              const char *family) {
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (!strcasecmp(xmv200_sensors[i].name, name) &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family))
-      return &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (!strcasecmp(xmv200_sns_tab[i].name, name) &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -369,11 +383,11 @@ static int mode_fits(const struct xmv200_sns *sn,
  * is, or NULL */
 static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
                                         const struct xmv200_layout_sensor *ls) {
-  for (int i = 0; sn && i < xmv200_n_sensors; i++)
-    if (!strcasecmp(xmv200_sensors[i].name, sn->name) &&
-        !strcmp(xmv200_sensors[i].tuning->chip, sn->tuning->chip) &&
-        mode_fits(&xmv200_sensors[i], ls))
-      return &xmv200_sensors[i];
+  for (int i = 0; sn && i < xmv200_sns_n; i++)
+    if (!strcasecmp(xmv200_sns_tab[i].name, sn->name) &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, sn->tuning->chip) &&
+        mode_fits(&xmv200_sns_tab[i], ls))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -382,8 +396,8 @@ int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
   const char *family = family_of(chip ? chip : xmv200_chip_name());
   int k = 0;
 
-  for (int i = 0; i < xmv200_n_sensors; i++) {
-    const struct xmv200_sns *s = &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++) {
+    const struct xmv200_sns *s = &xmv200_sns_tab[i];
     const struct xmv200_sns_drv *drv;
     const struct xmv200_sns_mode *m;
 
@@ -409,10 +423,10 @@ int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
  * MIS5001 only from the product's preset (Isp.json SensorType), so a probe
  * finds MIS4001 and a layout with an MIS5001 names it (model MIS5001). */
 static const struct xmv200_sns *registered(uint32_t id, const char *family) {
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (xmv200_sensors[i].chip_id == id &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family))
-      return &xmv200_sensors[i];
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (xmv200_sns_tab[i].chip_id == id &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family))
+      return &xmv200_sns_tab[i];
   return NULL;
 }
 
@@ -463,12 +477,12 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
     if (sensor_named(name, family))
       return sensor_named(name, family);
   }
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (xmv200_sensors[i].chip_id == id &&
-        !strcmp(xmv200_sensors[i].tuning->chip, family)) {
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (xmv200_sns_tab[i].chip_id == id &&
+        !strcmp(xmv200_sns_tab[i].tuning->chip, family)) {
       if (id == 0xcb3a || id == 0x9b3a)
-        fprintf(stderr, ", taking %s's\n", xmv200_sensors[i].name);
-      return &xmv200_sensors[i];
+        fprintf(stderr, ", taking %s's\n", xmv200_sns_tab[i].name);
+      return &xmv200_sns_tab[i];
     }
   fprintf(stderr, "libxmv200: sensor %04x at %d-%02x: no %s tuning\n", id, bus,
           addr, family);
@@ -479,7 +493,7 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
  * program and MCLK pads), as found, for sensor_clocks_off(). */
 static struct {
   uint32_t addr, val;
-} clk_saved[16];
+} clk_saved[32];
 static int n_clk_saved;
 
 static int clk_save(uint32_t addr) {
@@ -510,12 +524,12 @@ static void sensor_clocks_on(const char *family) {
   const struct xmv200_chip *chip = NULL;
   uint32_t c74 = 0xc104c103, c78 = 0xc105c0ff;
 
-  for (int i = 0; i < xmv200_n_sensors; i++)
-    if (!strcmp(xmv200_sensors[i].tuning->chip, family)) {
-      chip = xmv200_chip_of(xmv200_sensors[i].tuning);
+  for (int i = 0; i < xmv200_sns_n; i++)
+    if (!strcmp(xmv200_sns_tab[i].tuning->chip, family)) {
+      chip = xmv200_chip_of(xmv200_sns_tab[i].tuning);
       if (strcmp(family, "xm530v200")) {
-        c74 = xmv200_sensors[i].tuning->sns_clk[0];
-        c78 = xmv200_sensors[i].tuning->sns_clk[1];
+        c74 = xmv200_sns_tab[i].tuning->sns_clk[0];
+        c78 = xmv200_sns_tab[i].tuning->sns_clk[1];
       }
       break;
     }
@@ -545,6 +559,88 @@ static void sensor_clocks_on(const char *family) {
   usleep(10000);
 }
 
+/* A pad as a GPIO input (the pad block's bit 12) and its level (bit 13),
+ * neither function muxed. */
+#define PAD_IN_EN (1u << 12)
+#define PAD_IN_LEVEL (1u << 13)
+
+/*
+ * Whether the sensor at bus/addr drives the chip's DVP (parallel) input:
+ * the X2-WQ2's second lens is wired there, where the X6C-WEQ's is on a
+ * second MIPI receiver input, and both read as an SC2336 at 0x32. Taking
+ * the DVP one for MIPI hangs the board for good, so it is asked here with
+ * nothing but I2C and the pads: the DVP data and clock pads as GPIO inputs,
+ * the sensor streaming in its DVP mode with its outputs on, and the pads'
+ * levels read, the same number of times in standby and streaming. Wired,
+ * the pixel clock's pad changes on about half of the reads (measured on the
+ * X2-WQ2: 99-109 of 200; the data pads follow the scene, 7-96); otherwise
+ * nothing drives them (0, and 0 with a MIPI-wired sensor forced into its
+ * DVP mode). Then the sensor is put in standby and the pads go back to what
+ * they were (sensor_clocks_off). The sensors must be clocked.
+ * 1 wired, 0 not, -1 cannot tell (no DVP input, no DVP mode), -2 the
+ * probe itself failed (an I2C write or a pad read), which says nothing
+ * about the wiring and must not be taken for "not wired".
+ */
+#define DVP_READS 200
+
+static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
+                     const char *family, int bus, uint8_t addr) {
+  const struct xmv200_sns_drv *drv = xmv200_sns_driver(sn->name, family);
+  const struct xmv200_sns_mode *m = NULL;
+  uint32_t pads[16], last[16];
+  int n = 0, busiest[2] = {0, 0};
+
+  for (int i = 0; drv && i < drv->n_modes; i++)
+    if (drv->modes[i].attr.dvp && !drv->modes[i].attr.p720)
+      m = &drv->modes[i];
+  /* the data and clock pads: the DVP function's (0x88), not the sync and
+   * enable pads beside them */
+  for (int i = 0; i < cp->n_dvp_pads && n < 16; i++)
+    if (cp->dvp_pads[i].val == 0x88 && !clk_save(cp->dvp_pads[i].addr)) {
+      pads[n] = cp->dvp_pads[i].addr;
+      xmv200_reg_write(pads[n++], PAD_IN_EN);
+    }
+  if (!m || !n)
+    return -1;
+  int failed = 0;
+
+  for (int on = 0; on < 2 && !failed; on++) {
+    int changes[16] = {0};
+
+    if (on) {
+      for (int i = 0; i < m->n && !failed; i++)
+        failed = xmv200_i2c_write(bus, addr, m->regs[i].reg, 2,
+                                  m->regs[i].val, 1) != 0;
+      usleep(100000);
+    }
+    for (int k = 0; k < n && !failed; k++)
+      failed = xmv200_reg_read(pads[k], &last[k]) != 0;
+    for (int r = 0; r < DVP_READS && !failed; r++)
+      for (int k = 0; k < n && !failed; k++) {
+        uint32_t v;
+
+        failed = xmv200_reg_read(pads[k], &v) != 0;
+        changes[k] += !failed && ((v ^ last[k]) & PAD_IN_LEVEL);
+        last[k] = v;
+      }
+    for (int k = 0; k < n; k++)
+      if (changes[k] > busiest[on])
+        busiest[on] = changes[k];
+  }
+  /* standby whatever happened; the pads are the caller's to put back
+   * (sensor_clocks_off), on every path */
+  xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
+  if (failed) {
+    fprintf(stderr, "libxmv200: DVP input at %d-%02x: the probe failed\n",
+            bus, addr);
+    return -2;
+  }
+  fprintf(stderr, "libxmv200: DVP input at %d-%02x: the busiest pad changed "
+          "on %d of %d reads streaming, %d in standby\n", bus, addr,
+          busiest[1], DVP_READS, busiest[0]);
+  return busiest[1] >= DVP_READS / 4 && busiest[0] <= DVP_READS / 20;
+}
+
 /* "auto": the sensors on bus 0 at 0x30 and 0x32. Two of a kind are spliced
  * top to bottom (as the X6C-WEQ's and X6E-WEQ's), one gives its own
  * picture; each stream has a 640-wide one beside it. Without VPSS, the
@@ -565,11 +661,37 @@ static int auto_layout(struct xmv200_layout *l) {
           .model = s[n]->name, .bus = 0, .addr = addrs[i], .x0 = 1};
       n++;
     }
+  if (!n || (n == 2 && s[0] != s[1])) {
+    sensor_clocks_off();
+    return -1;
+  }
+  cp = xmv200_chip_of(s[0]->tuning);
+  /* two of a kind on a chip with a DVP input: the second on DVP (the
+   * X2-WQ2's zoom lens) is a pair of cameras, each its own streams */
+  const int dvp = n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family)
+                      ? dvp_wired(cp, s[1], family, 0, l->sensor[1].addr)
+                      : -1;
+  /* not knowing is not "on MIPI": the wrong guess hangs the board */
+  if (dvp == -2) {
+    sensor_clocks_off();
+    fprintf(stderr, "libxmv200: %s: whether the second %s is on DVP or "
+            "MIPI could not be told; name the board's layout\n",
+            chip ? chip : "?", s[0]->name);
+    return -1;
+  }
+  if (dvp == 1) {
+    const char *model = s[0]->name;
+
+    sensor_clocks_off();
+    if (xmv200_board_layout("x2-wq2-pair", l))
+      return -1;
+    l->sensor[0].model = l->sensor[1].model = model;
+    fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",
+            chip ? chip : "?", model, model);
+    return 0;
+  }
   /* a query: the start clocks them again (layout_board) */
   sensor_clocks_off();
-  if (!n || (n == 2 && s[0] != s[1]))
-    return -1;
-  cp = xmv200_chip_of(s[0]->tuning);
   if (cp->vi_scaler)
     n = 1;
   for (int c = 1; c < n; c++) {
@@ -759,9 +881,16 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     if (b->isp.attr.sync && b->isp.attr.lanes == 2 &&
         !b->isp.attr.sync_roles && l->n_sensors > 1 && l->n_sensors <= 8)
       b->isp.attr.sync_roles = 1u << (4 * (l->n_sensors - 1));
-    /* the frame rate the tuning's ISP program is for */
+    /* the frame rate the tuning's ISP program is for, which the sensor
+     * runs at whatever the layout asked: the pictures, VPSS and the
+     * encoders' rate are that, and so is what the board reports */
     b->isp.attr.fps = xmv200_sns_capture_fps(b->isp.drv, b->isp.mode, t, &d,
                                              b->fps);
+    if (b->isp.attr.fps && b->isp.attr.fps != b->fps) {
+      fprintf(stderr, "libxmv200: %s's tuning runs at %u fps, not %u\n",
+              b->isp.drv->name, b->isp.attr.fps, b->fps);
+      b->fps = b->isp.attr.fps;
+    }
   }
   /* the DVP sensors: their driver in its DVP mode, the tuning's picture,
    * and the DVP input's pads (put back at stop, with the probe clock) */

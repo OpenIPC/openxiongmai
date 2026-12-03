@@ -215,6 +215,8 @@ static int block(const struct xmv200_isp_block *b, uint32_t chn,
   if (!b->raw)
     memcpy(p, &chn, 4);
   for (int i = 0; i < 16 && b->patch[i].buf; i++) {
+    if (b->patch[i].buf > MAX_BUFS || (uint32_t)b->patch[i].off + 4 > b->size)
+      return -1;
     uint32_t a = bufs[b->patch[i].buf - 1].phys + b->patch[i].rel;
     uint32_t w = b->patch[i].shift ? (a - 0x80000000u) >> b->patch[i].shift : a;
 
@@ -294,16 +296,18 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
     int r = 0;
 
     if (op & 0x8000) {
-      if (block(&t->blocks[op & 0x7fff], c->chn, bufs))
+      if ((t->n_blocks && (op & 0x7fff) >= t->n_blocks) ||
+          block(&t->blocks[op & 0x7fff], c->chn, bufs))
         return -1;
       continue;
     }
     if (op & 0x4000) {
+      if ((op & 0xff) >= MAX_BUFS || (op & 0xff) >= t->n_bufs)
+        return -1;
       const struct xmv200_isp_buf *b = &t->bufs[op & 0xff];
 
       snprintf(name, sizeof(name), b->name, c->chn);
-      if ((op & 0xff) >= MAX_BUFS ||
-          xmv200_mmz_alloc(&bufs[op & 0xff], name, b->size, 0))
+      if (xmv200_mmz_alloc(&bufs[op & 0xff], name, b->size, 0))
         return -1;
       continue;
     }
