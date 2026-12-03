@@ -12,7 +12,14 @@ Load it before the drivers that use it (`open_vi`/`xm530_vi`, `xm530_rgn`).
 
 ## V200 series
 
-The V200 series' `mmz.ko` keeps the same blocks and marker but frees: `mmz_free(phys, &size)` and ioctl 2 release a block, and the next block takes the first space it fits in from `mmz_start` (the vendor keeps the free spans in its list). Names may repeat, and a lookup finds the first block with the name. `allocator=list` does that, and a build with `MMZ_ALLOCATOR=list` makes it the default, since those chips' loaders pass only `mmz_start` and `mmz_size`:
+The V200 series' `mmz.ko` (XM530V200, XM533, XM535, and the XM8520D and XM8521DV200 DVRs) keeps the same blocks and marker but frees: `mmz_free(phys, &size)` and ioctl 2 release a block. `allocator=list` does what it does, and a build with `MMZ_ALLOCATOR=list` makes it the default, since those chips' loaders pass only `mmz_start` and `mmz_size`:
+- **Nodes:** the zone is a list of nodes, used and free, in address order; after a reset it is one free node.
+- **Allocation:** a block takes the first free node its span (its size and the marker, to the next page) fits in. What is left of that node, a page or more, becomes a free node of its own, with size 0.
+- **Freeing:** a freed node keeps its size, loses its name and joins the free nodes on either side of it.
+- **Names:** names may repeat, and a lookup finds the first node with the name, a free (nameless) one included.
+- **`/proc/umap/mmz`:** every node with its span, the overrun flag from the marker after its size (so 1 for a node left over from a block), and `SIZE`, `USED` and `FREE` at the end.
+
+One difference: their module refuses blocks (`mmz: not init`) until the first reset, and this one starts with the zone free.
 
 ```sh
 make -C drivers/xm_mmz KDIR=... ARCH=arm CROSS_COMPILE=... MMZ_ALLOCATOR=list
