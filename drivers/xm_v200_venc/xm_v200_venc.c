@@ -32,6 +32,14 @@
  * stride x (word 10, or the height without it). 0x4907 wakes a waiting get
  * empty-handed. Its channel settings are 0x41a04901, 416 bytes ending in
  * the version 0x20250902.
+ *
+ * VENC_LAYOUT=xm8521dv200, the XM8521DV200 DVR's venc.ko: vb.ko's 72-byte
+ * descriptor (bind at word 14, PTS at 12, the descriptor's word 9 its
+ * own), a 40-byte record with the descriptor's address at word 8 and its
+ * word 9 at word 5; a picture whose word 9 is 2 has rgn.ko composite the
+ * channel's regions when it is taken (comp_osd_process). Its settings are
+ * 0x40c04901 (192 bytes, kept whole), 0x40084904 takes 8 bytes, and it
+ * imports hevc.ko's query_8x8_dec_err_cnt() for /proc/umap/venc.
  */
 
 #include <linux/delay.h>
@@ -55,7 +63,11 @@ int vb_put_buf(u32 list, void *buf);
 #ifndef VENC_LAYOUT_XM232
 int osd_process(void *frame, void *bind);
 #endif
-#if defined(VENC_LAYOUT_XM535) || defined(VENC_LAYOUT_XM232)
+#ifdef VENC_LAYOUT_XM8521DV200
+#define VENC_LAYOUT_DVR
+#endif
+#if defined(VENC_LAYOUT_XM535) || defined(VENC_LAYOUT_XM232) || \
+	defined(VENC_LAYOUT_DVR)
 int comp_osd_process(void *frame, void *bind);
 #endif
 
@@ -69,6 +81,11 @@ int comp_osd_process(void *frame, void *bind);
 #define W_BIND 16
 #define REC_WORDS 12
 #define REC_BUF 11
+#elif defined(VENC_LAYOUT_DVR)
+#define W_OWN 9	   /* 2: composite the regions when the picture is taken */
+#define W_BIND 14
+#define W_PTS 12
+#define REC_BUF 8
 #elif defined(VENC_LAYOUT_XM535)
 #define W_OWN 9	   /* the XM535's word: set, the OSD is done already */
 #define W_BIND 14  /* id, dev, chn */
@@ -93,7 +110,11 @@ int comp_osd_process(void *frame, void *bind);
 #define VENC_GET (0xc0004902 | (REC_WORDS * 4) << 16)
 #define VENC_RELEASE (0x40004903 | (REC_WORDS * 4) << 16)
 #define VENC_INIT 0x4900
+#ifdef VENC_LAYOUT_DVR
+#define VENC_SET4 0x40084904
+#else
 #define VENC_SET4 0x40104904
+#endif
 #define VENC_NR_CFG 1
 #define N_CHN 33
 #ifdef VENC_LAYOUT_XM232
@@ -103,6 +124,9 @@ int comp_osd_process(void *frame, void *bind);
 #define VENC_NR_MAX 8
 #define CFG_MAX 0x1a0
 #define CFG_VERSION 0x20250902 /* the settings' last word */
+#elif defined(VENC_LAYOUT_DVR)
+#define VENC_NR_MAX 5
+#define CFG_MAX 0xc0
 #else
 #define VENC_OSD 0x40284905
 #define VENC_NR_MAX 5
@@ -137,7 +161,11 @@ static DEFINE_MUTEX(cfg_lock);
 #define CFG_LOCK() do { } while (0)
 #define CFG_UNLOCK() do { } while (0)
 #endif
+#ifdef VENC_LAYOUT_DVR
+static u32 set4[2];
+#else
 static u32 set4[4];
+#endif
 static atomic_t opens = ATOMIC_INIT(0);
 static volatile int wait_init;
 #ifdef VENC_LAYOUT_XM232
@@ -200,7 +228,7 @@ static int venc_thread(void *arg)
 			drop(p);
 			continue;
 		}
-#if defined(VENC_LAYOUT_XM535)
+#if defined(VENC_LAYOUT_XM535) || defined(VENC_LAYOUT_DVR)
 		if (!WORD(p, W_OWN))
 #endif
 #ifndef VENC_LAYOUT_XM232
@@ -299,6 +327,9 @@ static long venc_get(void __user *arg, bool wait)
 #ifdef VENC_LAYOUT_XM535
 	r[8] = WORD(p, W_OWN);
 #endif
+#ifdef VENC_LAYOUT_DVR
+	r[5] = WORD(p, W_OWN);
+#endif
 	r[REC_BUF] = (u32)(uintptr_t)p;
 	out_add(p);
 	if (copy_to_user(arg, r, sizeof(r))) {
@@ -308,6 +339,14 @@ static long venc_get(void __user *arg, bool wait)
 		drop(p);
 		return -EFAULT;
 	}
+#ifdef VENC_LAYOUT_DVR
+	if (r[5] == 2) {
+		/* the regions composited onto the picture: {w, h, addr, addr} */
+		u32 frame[4] = { r[2], r[3], r[1], r[1] };
+
+		comp_osd_process(frame, &WORD(p, W_BIND));
+	}
+#endif
 	return 0;
 }
 
@@ -398,6 +437,18 @@ static long venc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			goto fault;
 		memcpy(&chn, c, 4);
 		memcpy(&on, c + 4, 4);
+#ifdef VENC_LAYOUT_DVR
+		/* theirs keeps the whole record, whatever word 1 says */
+		if (size != CFG_MAX)
+			goto bad;
+		if (chn > 32) {
+			pr_err("VENC_INFO err: chn invaild %d\n", chn);
+			return 0;
+		}
+		memcpy(chn_cfg[chn], c, size);
+		chn_cfg_size = size;
+		return 0;
+#endif
 #ifdef CFG_VERSION
 		if (size != CFG_MAX ||
 		    *(u32 *)(c + CFG_MAX - 4) != CFG_VERSION) {
@@ -419,6 +470,11 @@ static long venc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		CFG_UNLOCK();
 		return 0;
 	}
+#ifdef VENC_LAYOUT_DVR
+bad:
+	pr_err("VENC_INFO: unsupported cmd[%x]!\n", cmd);
+	return -1;
+#endif
 	pr_err("venc: command error %x\n", cmd);
 	return -1;
 fault:
@@ -660,6 +716,160 @@ static const struct file_operations h26x_proc_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#elif defined(VENC_LAYOUT_DVR)
+/*
+ * The XM8521DV200's venc.ko prints /proc/umap/venc and /proc/umap/h26x
+ * from the 192-byte channel records user space hands it (0x40c04901, kept
+ * as chn_cfg), the VB FIFO counters, fifo_depth, the 8 bytes of
+ * 0x40084904 (the encoder thread's count and line) and hevc.ko's count of
+ * failed pictures. A record's word or byte at offset n: R(n), B(n).
+ */
+u32 query_8x8_dec_err_cnt(void);
+
+#define R(n) (*(const u32 *)(rec + (n)))
+#define B(n) (rec[(n)])
+#define T_H264 0x60
+#define T_H265 0x109
+#define T_JPEG 0x1a
+
+static int venc_show(struct seq_file *s, void *v)
+{
+	const u8 *rec;
+	const char *t;
+	u32 c;
+
+	seq_puts(s, "\n\n[VENC] openxiongmai xm_v200_venc\n");
+	seq_puts(s, "-------VIBUF FIFO STATUS----------------------------------------------------------\n");
+	seq_puts(s, "VbFail  FifoFull  FifoEmpty  FifoDepth  MaxDepth\n");
+	seq_printf(s, "%-6d  %-8d  %-9d  %-9d  %-8d\n", state.vb_fail,
+		   state.fifo_full, state.fifo_empty, state.count, fifo_depth);
+	seq_puts(s, "-------8x8DEC STATUS----------------------------------------------------------\n");
+	seq_puts(s, "DecFail\n");
+	seq_printf(s, "%u\n", query_8x8_dec_err_cnt());
+	seq_puts(s, "-------THREAD STATUS----------------------------------------------------------\n");
+	seq_puts(s, "Count      Line\n");
+	seq_printf(s, "%-10u %-8d\n", set4[0], set4[1]);
+	seq_puts(s, "-------VENC CHN ATTR--------------------------------------------------------------\n");
+	seq_puts(s, "NO. Width  Height  Type  Field  VIField  StreamType  Sequence  FreeBytes  BusyBytes\n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4))
+			continue;
+		switch (R(20)) {
+		case T_H264:
+			t = "H264";
+			break;
+		case T_H265:
+			t = "H265";
+			break;
+		case T_JPEG:
+			t = "JPEG";
+			break;
+		default:
+			pr_info("unknow venc type %d\n", R(20));
+			t = "unknow";
+		}
+		seq_printf(s, "%-2d  %-5d  %-6d  %-4s  %-5d  %-7d  %-10d  %-8d  %-9d  %-9d\t\n",
+			   c, R(12), R(16), t, B(24), B(25), B(26), R(28),
+			   R(32), R(36));
+	}
+	seq_puts(s, "-------VENC STREAM STATE--------------------------------------------------------------\n");
+	seq_puts(s, "NO. Start  SucCnt   ErrCnt  BufErr  FreeCnt  BusyCnt  UserGet  UserRls  GetTimes  Interval(us)  Min(us)  Max(us)  Ave(us)  FramRate\n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4))
+			continue;
+		seq_printf(s, "%-2d  %-5s  %-8d %-6d  %-6d  %-7d  %-7d  %-7d  %-7d  %-8d  %-12d  %-7d  %-7d  %-7d  %-8d\n",
+			   c, R(88) ? "Y" : "N", R(80), R(84), R(96), R(40),
+			   R(44), R(48), R(52), R(56), R(60), R(68), R(64),
+			   R(72), R(76));
+	}
+	return 0;
+}
+
+static int h26x_show(struct seq_file *s, void *v)
+{
+	const char *rot;
+	const u8 *rec;
+	u32 c;
+
+	seq_puts(s, "\n\n[H26X] openxiongmai xm_v200_venc\n");
+	seq_puts(s, "----------------------------------CHN ATTR------------------------------------\n");
+	seq_puts(s, "ID  Width  Height  InLBase     InCbBase    InCrBase    MainStr  H26X+    1/4PixelMv  Ltr  Rfc  Rfw\n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4) || (R(8) != T_H265 && R(8) != T_H264))
+			continue;
+		seq_printf(s, "%-2d  %-5d  %-6d  0x%-8x  0x%-8x  0x%-8x  %-7s  %-7s  %-10s  %-3d  %-3d  %-3d\n",
+			   R(0), R(100), R(104), R(108), R(112), R(116),
+			   c ? "NO" : "YES", B(120) ? "enable" : "disable",
+			   R(124) ? "NO" : "YES", B(128), B(129), B(130));
+	}
+	seq_puts(s, "-------------------------------STREAM BUFFER----------------------------------\n");
+	seq_puts(s, "ID  OutBase     Size      OverFlow  streamType\n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4) || (R(8) != T_H265 && R(8) != T_H264))
+			continue;
+		seq_printf(s, "%-2d  0x%-8x  %-8d  %-8d %-10s\n", R(0), R(132),
+			   R(136), R(140), B(144) == 1 ? " BYTE" : " NAL");
+	}
+	seq_puts(s, "-------------------------------RC  INFO -----------------------------------\n");
+	seq_puts(s, "ID  QP  QPMin  QPMax  GOPLen  frameCnt  QpDelta  gopBitCnt  gopAvgBitCnt  rcMod  bitRate  frameRate\n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4) || (R(8) != T_H265 && R(8) != T_H264))
+			continue;
+		seq_printf(s, "%-2d  %-2d  %-5d  %-5d  %-6d  %-8d  %-7d  %-8d\t%-8d  %-5s  %-8d  %-8d \n",
+			   R(0), R(148), R(152), R(156), R(160), R(164),
+			   R(168), R(172), R(176), R(180) == 1 ? "CBR" : "VBR",
+			   R(184), R(188));
+	}
+	seq_puts(s, "\n\n[JPEG] openxiongmai xm_v200_venc\n");
+	seq_puts(s, "-------------------------------JPEG INFO -----------------------------------\n");
+	seq_puts(s, "ID  Width  Height  rotation\tcodingType  CodedSize  \n");
+	for (c = 0; c < N_CHN; c++) {
+		rec = chn_cfg[c];
+		if (!R(4) || R(8) != T_JPEG)
+			continue;
+		switch (R(108)) {
+		case 0:
+			rot = "NONE";
+			break;
+		case 1:
+			rot = "90";
+			break;
+		case 2:
+			rot = "180";
+			break;
+		case 4:
+			rot = "270";
+			break;
+		default:
+			pr_info("unknow rotate type %d\n", R(108));
+			rot = "unknow";
+		}
+		seq_printf(s, "%-2d  %-5d  %-6d  %-8s\t%-10s  %-9d               \n",
+			   R(0), R(100), R(104), rot,
+			   R(112) == 1 ? "SLICE" : "WHOLE", R(116));
+	}
+	return 0;
+}
+
+static int h26x_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, h26x_show, NULL);
+}
+
+static const struct file_operations h26x_proc_fops = {
+	.owner = THIS_MODULE,
+	.open = h26x_proc_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#undef R
+#undef B
 #else
 static int venc_show(struct seq_file *s, void *v)
 {
@@ -715,7 +925,7 @@ static struct miscdevice venc_misc = {
 #include "../xm533_venc_mem/xm533_venc_mem.c"
 #endif
 
-#ifdef VENC_LAYOUT_XM232
+#if defined(VENC_LAYOUT_XM232) || defined(VENC_LAYOUT_DVR)
 #define XM232_REMOVE_H26X() remove_proc_entry("umap/h26x", NULL)
 #else
 #define XM232_REMOVE_H26X() do { } while (0)
@@ -736,7 +946,7 @@ static int __init xm_v200_venc_init(void)
 		return ret;
 #endif
 	venc_start();
-#ifdef VENC_LAYOUT_XM232
+#if defined(VENC_LAYOUT_XM232) || defined(VENC_LAYOUT_DVR)
 	if (!proc_create("umap/h26x", 0444, NULL, &h26x_proc_fops))
 		pr_err("venc: create h26x proc fail!\n");
 #endif
