@@ -47,6 +47,9 @@ enum {
 };
 #define XMV200_TF_DVP_PAIR 1
 
+/* the most buffers a tuning's ISP program can allocate (isp.c MAX_BUFS) */
+#define XMV200_TF_MAX_BUFS 16
+
 /* a buffer: name (string), size */
 #define XMV200_TF_BUF 2
 /* a sensor run: its registers, their count */

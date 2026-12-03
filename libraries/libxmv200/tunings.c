@@ -164,6 +164,26 @@ static int tuning(const struct file *f, uint32_t off,
       blocks[i].patch[p].rel = k[5 + 2 * p];
     }
   }
+  /* what the ISP program and the patches name must be there (isp.c's
+   * run_program() and block() index with them): blocks, buffers (at most
+   * isp.c's MAX_BUFS) and runs, and a patch's word inside its block */
+  for (int i = 0; !bad && i < t->n_program; i++) {
+    const uint16_t op = t->program[i];
+
+    if (op & 0x8000)
+      bad = (op & 0x7fffu) >= nk;
+    else if (op & 0x4000)
+      bad = (op & 0xffu) >= nb || (op & 0xffu) >= XMV200_TF_MAX_BUFS;
+    else if ((op & 0xf000) == 0x1000 || (op & 0xf800) == 0x0800)
+      ; /* WDR and SEL: their own arguments */
+    else if (op & 0x2000) /* as run_program() takes them, in this order */
+      bad = (op & 0xffu) >= nr;
+  }
+  for (uint32_t i = 0; !bad && i < nk; i++)
+    for (int p = 0; p < 16 && blocks[i].patch[p].buf; p++)
+      bad |= blocks[i].patch[p].buf > nb ||
+             blocks[i].patch[p].buf > XMV200_TF_MAX_BUFS ||
+             (uint32_t)blocks[i].patch[p].off + 4 > blocks[i].size;
   if (bad) {
     free(bufs);
     free(runs);
@@ -175,7 +195,18 @@ static int tuning(const struct file *f, uint32_t off,
   t->runs = runs;
   t->n_runs = nr;
   t->blocks = blocks;
+  t->n_blocks = (int)nk;
   return 0;
+}
+
+/* what tuning() allocated for each of n tunings */
+static void forget(struct xmv200_sns_tuning *t, uint32_t n) {
+  for (uint32_t i = 0; t && i < n; i++) {
+    free((void *)t[i].bufs);
+    free((void *)t[i].runs);
+    free((void *)t[i].blocks);
+  }
+  free(t);
 }
 
 /* a family's file into the registry; 0 if it is there and whole */
@@ -248,7 +279,11 @@ static int load(const char *family) {
     if (bad || !s.name || tuning(&f, e[XMV200_TF_E_TUNING], &t[i]) ||
         !t[i].chip) {
       fprintf(stderr, "libxmv200: %s: entry %u is damaged\n", path, i);
-      return -1; /* none of it is taken */
+      /* none of it is taken: the counts were not moved, and the tables
+       * only grew (their new slots unused) */
+      forget(t, i + 1);
+      munmap((void *)f.base, f.size);
+      return -1;
     }
     if (e[XMV200_TF_E_FLAGS] & XMV200_TF_DVP_PAIR)
       pairs[xmv200_sns_n_pairs + kp++] = s;
@@ -259,7 +294,7 @@ static int load(const char *family) {
   xmv200_sns_n_pairs += kp;
   return 0;
 nomem:
-  free(t);
+  forget(t, 0);
   fprintf(stderr, "libxmv200: %s: out of memory\n", path);
   munmap((void *)f.base, f.size);
   return -1;

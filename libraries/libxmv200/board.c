@@ -577,7 +577,9 @@ static void sensor_clocks_on(const char *family) {
  * nothing drives them (0, and 0 with a MIPI-wired sensor forced into its
  * DVP mode). Then the sensor is put in standby and the pads go back to what
  * they were (sensor_clocks_off). The sensors must be clocked.
- * 1 wired, 0 not, -1 cannot tell (no DVP input, no DVP mode).
+ * 1 wired, 0 not, -1 cannot tell (no DVP input, no DVP mode), -2 the
+ * probe itself failed (an I2C write or a pad read), which says nothing
+ * about the wiring and must not be taken for "not wired".
  */
 #define DVP_READS 200
 
@@ -600,30 +602,39 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
     }
   if (!m || !n)
     return -1;
-  for (int on = 0; on < 2; on++) {
+  int failed = 0;
+
+  for (int on = 0; on < 2 && !failed; on++) {
     int changes[16] = {0};
 
     if (on) {
-      for (int i = 0; i < m->n; i++)
-        xmv200_i2c_write(bus, addr, m->regs[i].reg, 2, m->regs[i].val, 1);
+      for (int i = 0; i < m->n && !failed; i++)
+        failed = xmv200_i2c_write(bus, addr, m->regs[i].reg, 2,
+                                  m->regs[i].val, 1) != 0;
       usleep(100000);
     }
-    for (int k = 0; k < n; k++)
-      xmv200_reg_read(pads[k], &last[k]);
-    for (int r = 0; r < DVP_READS; r++)
-      for (int k = 0; k < n; k++) {
+    for (int k = 0; k < n && !failed; k++)
+      failed = xmv200_reg_read(pads[k], &last[k]) != 0;
+    for (int r = 0; r < DVP_READS && !failed; r++)
+      for (int k = 0; k < n && !failed; k++) {
         uint32_t v;
 
-        if (!xmv200_reg_read(pads[k], &v)) {
-          changes[k] += !!((v ^ last[k]) & PAD_IN_LEVEL);
-          last[k] = v;
-        }
+        failed = xmv200_reg_read(pads[k], &v) != 0;
+        changes[k] += !failed && ((v ^ last[k]) & PAD_IN_LEVEL);
+        last[k] = v;
       }
     for (int k = 0; k < n; k++)
       if (changes[k] > busiest[on])
         busiest[on] = changes[k];
   }
+  /* standby whatever happened; the pads are the caller's to put back
+   * (sensor_clocks_off), on every path */
   xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
+  if (failed) {
+    fprintf(stderr, "libxmv200: DVP input at %d-%02x: the probe failed\n",
+            bus, addr);
+    return -2;
+  }
   fprintf(stderr, "libxmv200: DVP input at %d-%02x: the busiest pad changed "
           "on %d of %d reads streaming, %d in standby\n", bus, addr,
           busiest[1], DVP_READS, busiest[0]);
@@ -657,8 +668,18 @@ static int auto_layout(struct xmv200_layout *l) {
   cp = xmv200_chip_of(s[0]->tuning);
   /* two of a kind on a chip with a DVP input: the second on DVP (the
    * X2-WQ2's zoom lens) is a pair of cameras, each its own streams */
-  if (n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family) &&
-      dvp_wired(cp, s[1], family, 0, l->sensor[1].addr) == 1) {
+  const int dvp = n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family)
+                      ? dvp_wired(cp, s[1], family, 0, l->sensor[1].addr)
+                      : -1;
+  /* not knowing is not "on MIPI": the wrong guess hangs the board */
+  if (dvp == -2) {
+    sensor_clocks_off();
+    fprintf(stderr, "libxmv200: %s: whether the second %s is on DVP or "
+            "MIPI could not be told; name the board's layout\n",
+            chip ? chip : "?", s[0]->name);
+    return -1;
+  }
+  if (dvp == 1) {
     const char *model = s[0]->name;
 
     sensor_clocks_off();

@@ -112,6 +112,9 @@ struct xmv200_sns_tuning {
   const uint16_t *program;
   int n_program;
   const struct xmv200_isp_block *blocks;
+  /* how many blocks there are, where a tunings file said (tunings.c); 0 in
+   * the generated C, whose program and blocks are compiled together */
+  int n_blocks;
   const uint8_t *page; /* isp.ko's shared parameter page, three channels */
   uint32_t page_size;
   const uint8_t *ldc_table;

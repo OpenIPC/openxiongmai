@@ -284,7 +284,10 @@ static void same_tuning(const struct xmv200_sns *s,
   SAME("exp_lines", t->exp_lines, u->exp_lines);
   SAME("n_program", t->n_program, u->n_program);
   same_bytes(s, "program", t->program, u->program, 2 * t->n_program);
-  for (int i = 0; i < n_blocks(t); i++) {
+  /* the loaded count is the file's (u->n_blocks), which need not be what
+   * the source's program names: compare it, and only the blocks both have */
+  SAME("n_blocks", n_blocks(t), u->n_blocks);
+  for (int i = 0; i < n_blocks(t) && i < u->n_blocks; i++) {
     const struct xmv200_isp_block *a = &t->blocks[i], *b = &u->blocks[i];
 
     SAME("block cmd", a->cmd, b->cmd);
