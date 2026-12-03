@@ -59,7 +59,8 @@ channel 1's payload of the same command where there is one.
 captures (one subdirectory per chip ID, as `capture.sh` leaves them). It
 takes each sensor's name from the vendor ISP's console log, and writes
 `sns_registry.c`, the chip ID to tuning table that `xmv200_board_start("auto")`
-probes against.
+probes against. The library reads neither: `tools/xmv200-tunings` packs them
+into the per-family files it loads (`make` there after regenerating).
 
 ## Other chip families
 

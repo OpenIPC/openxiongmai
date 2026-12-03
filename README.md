@@ -433,11 +433,23 @@ Known boards (`xmv200_board_layout()`, or `xmv200-test layout <board>` for the t
 |-------|------|---------|------------------------------|
 | `x6c-weq` | XM530V200 | two SC2336, spliced | 2304x2592, 640x720 |
 | `x2-wq2` | XM530V200 | one SC2336 | 1920x1080, 640x360 |
+| `x2-wq2-pair` | XM530V200 (XM550V200) | SC2336 on MIPI, SC2336 on DVP, two cameras | 1920x1080 and 640x360 per lens: the wide lens 0 and 1, the zoom lens 2 and 3 |
+| `x2-wq2-dual` | XM530V200 (XM550V200) | the same, spliced | 1920x2160, 640x720 |
 | `x6e-weq` | XM535D1 | two SC2336 on their own receivers, spliced | 1920x2160, 640x720 |
 | `x9-we2q` | XM535D2 | three SC2336 (bus 2 at 0x30/0x32 sharing a receiver, bus 0 at 0x30) | per camera n: 1920x1080 and 640x360 as streams 2n and 2n + 1 |
 | `x2w-wng` | XM535W1 | one SC1346 | 1280x720, 800x448 |
 | `x3-wq-b` | XM533 | one SC2337P | 2304x1296, 800x448 |
-| `auto` | any | the sensors found at 0x30/0x32 on bus 0 | one picture, or two of a kind spliced; plus 640 wide |
+| `auto` | any | the sensors found at 0x30/0x32 on bus 0 | one picture, or two of a kind spliced; plus 640 wide. Two SC2336 on an XM530V200 whose second drives the DVP input are `x2-wq2-pair` |
+
+How `auto` tells the X2-WQ2's DVP lens from a second MIPI one (`dvp_wired()` in `board.c`):
+- Taking it for MIPI hangs the board until it is powered off, so it asks with I2C and the pads alone.
+- The DVP data and clock pads become GPIO inputs, and the second sensor streams in its DVP mode.
+- Wired, the pixel clock's pad changes on about half of 200 reads (95-116 measured), and on none in standby. A MIPI-wired sensor in the same mode gives 0 and 0.
+- The pads go back as they were found.
+
+A board runs its sensors at the frame rate their tuning's ISP program was captured at (`xmv200_sns_capture_fps()`): a layout's `fps` is the fallback where no rate fits, and `xmv200_board_info.fps` is the rate they run at. The SC2336 tunings are of its 12 fps mode (12.5 fps).
+
+The sensor tunings are not in `libxmv200.a`. The library loads its chip family's from `/usr/share/xmv200/<family>.bin` (`xmv200_tunings_dir()` moves it; `xmv200-test` takes `XMV200_TUNINGS=DIR`), the first time a chip of that family is named. `tools/xmv200-tunings` makes the files from the generated C.
 
 Sensors with a tuning, per chip family (each captured from that chip's vendor firmware; a sensor its firmware has no mode for can't be captured there):
 
