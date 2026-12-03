@@ -4,11 +4,15 @@ ifneq ($(KERNELRELEASE),)
 # vendor blobs open_*, and the module's name is the file's.
 obj-m := open_i2s.o
 open_i2s-objs := xm_dvr_i2s.o
+# I2S_CHIP=xm8520d: the XM8520D DVR's xm_i2s.ko (default: the XM8521DV200's)
+ifeq ($(I2S_CHIP),xm8520d)
+ccflags-y += -DI2S_XM8520D
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 
 all:
-	$(MAKE) -C $(KDIR) M=$$PWD modules
+	$(MAKE) -C $(KDIR) M=$$PWD I2S_CHIP=$(I2S_CHIP) modules
 
 clean:
 	-rm -f *.ko *.o modules.order Module.symvers *.mod.c .*.cmd

@@ -33,7 +33,7 @@
  * The engine (0x21300000 on the XM530V200, 0x21200000 on the others, SPI
  * 62) takes up to four regions a run, region n's registers at +0x100 * n;
  * 1 to +0x60 starts it, +0xF0 says it is done, +0xFC / +0xF4 its interrupt.
- * RGN_CHIP=v200, xm533 or xm535 at build time.
+ * RGN_CHIP=v200, xm533, xm535, xm8521dv200 or xm8520d at build time.
  */
 
 #include <asm/cacheflush.h>
@@ -66,6 +66,7 @@
 /* the XM8521DV200 DVR: the engine moved, the HEVC encoder's OSD at its
  * second block; covers and lines on VPSS only */
 #define RGN_DVR 1
+#define RGN_DVR_COMP 1 /* the encoder draws formats 4 and 5 */
 #define OSD_BASE 0x34000000
 #define COMP_BASE 0x21010000
 #define OSD_PER_CHN 4
@@ -75,6 +76,20 @@
 #define OSD_IRQ 89
 #define VPSS_CHNS 4
 #define LINE_PER_CHN 12
+#elif defined(RGN_CHIP_XM8520D)
+/* the XM8520D DVR: the XM8521DV200's engine and tables without the
+ * encoder's OSD; covers and lines on VI and VPSS (five channels a VPSS
+ * device, as its tables), VI lines on four channels */
+#define RGN_DVR 1
+#define OSD_BASE 0x34000000
+#define OSD_PER_CHN 4
+#define HAVE_VPSS 1
+#define HAVE_VI 1
+#define HAVE_LINES 1
+#define OSD_IRQ 105
+#define VPSS_CHNS 5
+#define LINE_PER_CHN 12
+#define LINE_VI_CHNS 4
 #elif defined(RGN_CHIP_XM533)
 #define OSD_BASE 0x21200000
 #define OSD_PER_CHN 8
@@ -100,7 +115,9 @@
 #define VI_CHNS 20
 #define VPSS_DEVS 32 /* VPSS covers by (dev * VPSS_CHNS + chn) */
 #define WIN_PER_CHN 16
+#ifndef LINE_VI_CHNS
 #define LINE_VI_CHNS 3
+#endif
 
 #define MOD_VENC 7
 #define MOD_VPSS 8
@@ -444,7 +461,7 @@ static bool comp_fmt(u32 fmt)
 /* what the OSD engine draws: the DVR's draws 2-bit encoder bitmaps too */
 static bool engine_fmt(u32 fmt)
 {
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 	return fmt != FMT_COMP_1BIT;
 #else
 	return !comp_fmt(fmt);
@@ -561,7 +578,7 @@ int comp_osd_process(u32 *pic, u32 *bind)
 EXPORT_SYMBOL(comp_osd_process);
 #endif
 
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 /*
  * The DVR's HEVC encoder draws 1- and 2-bit overlays (formats 4, 5) into
  * the pictures it codes: slot n at +0x100 + 0x40 n {format (0 1 bit, 1 2
@@ -669,7 +686,7 @@ static u32 osd_size(u32 fmt, u32 w, u32 h)
 	case FMT_COMP_2BIT:
 		return (ALIGN(w, 16) * ALIGN(h, 16) & 0x7fffffff) >> 2;
 #endif
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 	case FMT_COMP_1BIT:
 	case FMT_COMP_2BIT:
 		return h * comp_stride(fmt, w);
@@ -753,7 +770,7 @@ static int osd_set(u32 h, const u32 *w)
 		return -EINVAL;
 	}
 #endif
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 	if (comp_fmt(a.fmt) && a.h * comp_stride(a.fmt, a.w) > b->size) {
 		pr_err("rgn: handle %u: size\n", h);
 		return -EINVAL;
@@ -800,7 +817,7 @@ static int osd_bitmap_tiled(struct osd_block *b, const u8 __user *src,
 }
 #endif
 
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 /* the DVR encoder's bitmaps: user space's packed rows, each at its stride */
 static int osd_bitmap_rows(struct osd_block *b, const u8 __user *src, u32 len)
 {
@@ -837,7 +854,7 @@ static int osd_bitmap(u32 h, const u32 *w)
 		len = b->size;
 	} else
 #endif
-#ifdef RGN_DVR
+#ifdef RGN_DVR_COMP
 	if (comp_fmt(b->a.fmt)) {
 		ret = osd_bitmap_rows(b, src, len);
 		len = b->size;

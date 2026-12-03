@@ -42,6 +42,15 @@ It needs `mmz_alloc`/`mmz_free`, plus the cover and line hooks: vpss.ko exports 
 - **2-bit colours and scale:** colours in the V200's order, and the scale as given.
 - **`/proc/umap/rgn`:** the vendor's layout, with the engine's timeouts and last time, and the conversions'.
 
+## XM8520D (DVR)
+
+`RGN_CHIP=xm8520d` builds the XM8520D DVR's `xm_rgn.ko`. It is the XM8521DV200's, with these differences:
+- **Addresses:** the OSD engine is at 0x34000000, on IRQ 105.
+- **No encoder OSD:** there is no `comp_osd_process()`, and overlays are formats 0..3 only.
+- **Covers and lines on VI and VPSS:** `vi_set_chn_win` / `vi_set_chn_line` as well as `vpss_set_chn_win` / `vpss_set_grp_line`. That gives 16 covers on each of 20 VI channels and 5 channels of each VPSS group, and 12 lines on each of 4 VI channels and each VPSS group, as the vendor module's tables are sized.
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, `/proc/umap/rgn` showed the same regions with this module as with the vendor's, and the OSD engine ran the same jobs.
+
 ## XM232
 
 The XM232 has no OSD engine and no VI or VPSS covers: `RGN_CHIP=xm232` builds its own driver, `xm232_rgn.c`, for its vendor `rgn.ko`. The encoder at 0x21000000 draws both kinds of region, and venc.ko (or Sofia through it) calls `comp_osd_process()` for each picture; `comp_osd_process_once()` and `comp_win_process_once()` are exported as by the vendor's.

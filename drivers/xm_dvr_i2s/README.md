@@ -1,6 +1,6 @@
 # xm_dvr_i2s
 
-`xm_dvr_i2s` is the XM8521DV200 DVR's audio and builds as `open_i2s.ko`. It replaces its `xm_i2s.ko`. The camera chips' audio is a different driver, `xm_v200_i2s`.
+`xm_dvr_i2s` is the XM8521DV200 DVR's (and, with `I2S_CHIP=xm8520d`, the XM8520D's) audio and builds as `open_i2s.ko`. It replaces its `xm_i2s.ko`. The camera chips' audio is a different driver, `xm_v200_i2s`.
 
 It has five I2S blocks, at 0x10063000 + 0x1000·n:
 
@@ -26,3 +26,23 @@ Differences from the vendor module:
 - The ioctl reads its argument with `get_user()`.
 
 In qemu, under the vendor DVR app, this module and the vendor's left the same I2S and codec registers. The capture and the HDMI and `ao1` playback ran with the same counters.
+
+## XM8520D (`I2S_CHIP=xm8520d`)
+
+The XM8520D DVR's `xm_i2s.ko` has three blocks, from 0x10065000:
+
+| Block | IRQ | | Devices |
+|-------|-----|-|---------|
+| 0x10065000 | 47 | the AHD receivers' capture, eight channels interleaved, 960 samples an interrupt | `ai0`..`ai7` |
+| 0x10066000 | 48 | HDMI playback, 480 samples an interrupt, with the HDMI audio at 0x31045000 | `hdmi` |
+| 0x10067000 | 49 | the codec's capture and playback, 160 samples | `ai`, `ao` |
+
+There is no `ao1`, so eleven devices. The codec is `acodec.ko`'s (`open_acodec`, `ACODEC_CHIP=xm530`); this module only mutes it. ioctls on `ao` and `hdmi`:
+- **`0x40044103 {on}`:** on `ao`, 0 mutes the codec's output (register 0x98) and anything else unmutes it. On `hdmi` it sets or clears bit 1 of the HDMI audio's +0x14.
+- **`0x80044104`:** reads that back.
+- **Other commands:** taken, answered with 0.
+
+`gpio=N` is driven low at load and high while `ao` is open.
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, `/proc/umap/audio` counted the same kinds of events with this module as with the vendor's. The blocks' and the HDMI audio's registers were the same.
+

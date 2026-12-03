@@ -1,6 +1,6 @@
 # xm_dvr_h265d
 
-`xm_dvr_h265d` is the XM8521DV200 DVR's HEVC/H.264/JPEG decoder (a VeriSilicon VC8000D), at `/dev/h265d`, and builds as `open_h265d.ko`. It replaces its `xm_h265d.ko`, which is VeriSilicon's `hantrodec` driver built for the DVR and marked "Proprietary".
+`xm_dvr_h265d` is the XM8521DV200 DVR's (and, with `H265D_CHIP=xm8520d`, the XM8520D's) HEVC/H.264/JPEG decoder (a VeriSilicon VC8000D), at `/dev/h265d`, and builds as `open_h265d.ko`. It replaces its `xm_h265d.ko`, which is VeriSilicon's `hantrodec` driver built for the DVR and marked "Proprietary".
 
 ## Source
 
@@ -21,3 +21,17 @@ In qemu, under the vendor DVR app with the other open modules:
 - **Detection:** this module and the vendor's found the same core (ID 0x90010000, build 0x1f9f, H.264, JPEG, HEVC and post-processing) and left the same registers.
 - **Use:** the app opened `/dev/h265d`.
 - **Not tested:** decoding itself; the app decodes only for playback.
+
+## XM8520D (`H265D_CHIP=xm8520d`)
+
+The XM8520D DVR's `xm_h265d.ko` is an older generation of VeriSilicon's driver: the `hantrodec.c` that NXP publishes under the GPL in linux-imx (`drivers/mxc/hantro`, imx_4.9.88_2.0.0_ga). Its default core base is still NXP's 0x38300000. `xm8520d_hantrodec.c` is NXP's file with its i.MX parts (platform device, clocks, regulator, thermal, power management) removed and the parts `xm_h265d.ko` adds put in. Those additions follow VeriSilicon's later driver (`hantro_dec.c` here):
+- **Core:** a VC8000D (ID 0x8001) and its configuration registers. The post-processor at +0x800 is a second ("aux") core, hidden while its main core is reserved and the reverse.
+- **Registers:** 437 a core (1748 bytes) on a push; 337 come back on a pull.
+- **`struct core_desc`:** `{id, regs, size, reg_id}`. ioctls 22 and 23 write and read the register `reg_id` alone, and 24 gives the build ID (register 309).
+- **Module:** the misc device `h265d`. At load, the decoder's clock is enabled in the CRG (0x20000120 bit 1). `base_port` (0x21100000), `multicorebase` and `irq` (108) are parameters.
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules:
+- **Detection:** this module and the vendor's found the same core (ID 0x80010000) and left the same registers.
+- **Use:** the app opened `/dev/h265d`.
+- **Not tested:** decoding itself. The app decodes only for playback.
+

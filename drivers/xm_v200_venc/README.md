@@ -23,6 +23,17 @@ The XM8521DV200 DVR's `venc.ko`:
 
 With records whose every word is its own offset, its `venc.ko` and this one printed the same `/proc/umap/venc` and `/proc/umap/h26x`, rotation and type cases included. Under the vendor DVR application (Sofia) in qemu-bench's xm8521dv200, the H.265 stream came over RTSP with `open_venc`.
 
+## XM8520D (`VENC_LAYOUT=xm8520d`)
+
+The XM8520D DVR's `xm_venc.ko`, an older one:
+- **Descriptors and records:** its `vb.ko`'s 64-byte descriptors (phys at word 4, width 7, height 8, PTS 10, bind 12, the VENC channel 14). The record is 32 bytes (`0xc0204902` / `0x40204903`): `{chn, phys, width, height, pts lo, pts hi, descriptor, 0}`.
+- **OSD:** the thread draws every picture's OSD (`osd_process` with `{width, height, phys, phys}`). There is no compositing by the encoder.
+- **Start:** the thread runs whenever the device is open. `0x4900` only empties the queue; the settings stay.
+- **Settings:** `0x40b44901`, 180 bytes, kept when word 1 is set. A channel above 32 is reported and ignored. Other commands up to 4 are reported and answered with 0.
+- **`/proc/umap/venc` and `/proc/umap/h26x`:** printed from those records as the vendor module prints them. `/proc/umap/venc` takes the type from the byte at offset 20 (1 H.265, 2 H.264, 4 JPEG).
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, the eight H.265 and four JPEG channels encoded and streamed over RTSP. `/proc/umap/venc` and `/proc/umap/h26x` had the same rows and fields as with the vendor module.
+
 ## XM232
 
 `VENC_LAYOUT=xm232` follows the XM232's `venc.ko`:

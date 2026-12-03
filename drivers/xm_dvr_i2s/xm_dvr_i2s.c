@@ -29,6 +29,19 @@
  * (the codec's capture-only and playback-only blocks) is counted nowhere
  * rather than in another device's statistics, and the ioctl takes its
  * argument with get_user().
+ *
+ * I2S_CHIP=xm8520d, the XM8520D DVR's xm_i2s.ko: three blocks from
+ * 0x10065000 and eleven devices (no ao1):
+ *
+ *   0x10065000  IRQ 47  the AHD receivers' capture, as above: ai0..ai7
+ *   0x10066000  IRQ 48  HDMI playback, 480 samples an interrupt (with the
+ *                       HDMI audio at 0x31045000): hdmi
+ *   0x10067000  IRQ 49  the codec's capture and playback: ai, ao
+ *
+ * The codec is acodec.ko's (0x10068000). ioctl 0x40044103 {on} on ao
+ * mutes the codec's output (0) or not, on hdmi it sets the HDMI audio's
+ * bit 1 (1) or clears it; 0x80044104 reads that back; other commands are
+ * taken, with 0. `gpio=N` is driven low at load, high while ao is open.
  */
 
 #include <linux/delay.h>
@@ -46,24 +59,40 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
+#ifndef I2S_XM8520D
 static int rate = 8000;
 module_param(rate, int, 0444);
+#endif
 static int gpio;
 module_param(gpio, int, 0444);
 
-#define N_DEV 12
 #define N_AHD 8 /* ai0..ai7 */
 #define DEV_AI 8
 #define DEV_AO 9
 #define DEV_HDMI 10
-#define DEV_AO1 11
 #define FIFO_SIZE 3200
 #define MINOR_BASE 100
 
-#define I2S_BASE 0x10063000
 #define CODEC_BASE 0x10068000
-#define HDMI_BASE 0x31040000
 #define PIN_BASE 0x10020000
+#ifdef I2S_XM8520D
+#define N_DEV 11
+#define I2S_BASE 0x10065000
+#define I2S_SIZE 0x3000
+#define HDMI_BASE 0x31045000
+#define AHD_IRQ 47
+#define BLK_MAX 480 /* samples an interrupt */
+#define AO_SET_MUTE 0x40044103
+#define AO_GET_MUTE 0x80044104
+#else
+#define N_DEV 12
+#define DEV_AO1 11
+#define I2S_BASE 0x10063000
+#define I2S_SIZE 0x5000
+#define HDMI_BASE 0x31040000
+#define AHD_IRQ 94
+#define BLK_MAX 160
+#endif
 
 /* a block's registers */
 #define B_CTRL 0x00
@@ -71,7 +100,9 @@ module_param(gpio, int, 0444);
 #define B_RX 0x20
 #define B_DATA 0x38
 
+#ifndef I2S_XM8520D
 #define AO_SET_VOLUME 0x40045801
+#endif
 
 struct audio_chn {
 	wait_queue_head_t wq;
@@ -88,18 +119,35 @@ struct audio_log {
 	u32 buf_full, buf_empty;
 };
 
-/* one of the four 160-sample blocks */
+/* one of the blocks besides the eight-channel capture */
 struct i2s_block {
 	int irq;
 	u32 off; /* from I2S_BASE */
 	int rx, tx; /* its devices, or -1 */
+	u32 n; /* samples an interrupt */
 };
 
+#ifdef I2S_XM8520D
 static const struct i2s_block blocks[] = {
-	{ 47, 0x1000, -1, DEV_AO1 },
-	{ 48, 0x2000, -1, DEV_HDMI },
-	{ 49, 0x3000, DEV_AI, -1 },
-	{ 95, 0x4000, -1, DEV_AO },
+	{ 48, 0x1000, -1, DEV_HDMI, 480 },
+	{ 49, 0x2000, DEV_AI, DEV_AO, 160 },
+};
+
+/* each device's block, from I2S_BASE */
+static const u32 dev_block[N_DEV] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0x2000, 0x1000,
+};
+
+static const char *const dev_name[N_DEV] = {
+	"ai0", "ai1", "ai2", "ai3", "ai4", "ai5", "ai6", "ai7",
+	"ai", "ao", "hdmi",
+};
+#else
+static const struct i2s_block blocks[] = {
+	{ 47, 0x1000, -1, DEV_AO1, 160 },
+	{ 48, 0x2000, -1, DEV_HDMI, 160 },
+	{ 49, 0x3000, DEV_AI, -1, 160 },
+	{ 95, 0x4000, -1, DEV_AO, 160 },
 };
 
 /* each device's block, from I2S_BASE */
@@ -111,6 +159,7 @@ static const char *const dev_name[N_DEV] = {
 	"ai0", "ai1", "ai2", "ai3", "ai4", "ai5", "ai6", "ai7",
 	"ai", "ao", "hdmi", "ao1",
 };
+#endif
 
 static void __iomem *i2s, *codec, *hdmi, *pins;
 static struct audio_chn chns[N_DEV];
@@ -121,7 +170,7 @@ static u32 ahd_tx[3], ahd_overrun, ahd_full, ahd_afull;
 static DEFINE_SPINLOCK(pin_lock);
 static struct miscdevice devs[N_DEV];
 static s16 ahd_buf[960];
-static s16 blk_buf[160];
+static s16 blk_buf[BLK_MAX];
 
 static u32 i2s_rd(u32 off)
 {
@@ -138,6 +187,7 @@ static void codec_wr(u32 off, u32 v)
 	writel(v, codec + off);
 }
 
+#ifndef I2S_XM8520D
 static void codec_set_adc_gain(int db)
 {
 	u32 v;
@@ -245,6 +295,7 @@ int codec_ao_init(int khz)
 	return 0;
 }
 EXPORT_SYMBOL(codec_ao_init);
+#endif
 
 static int dev_of(struct file *file)
 {
@@ -330,14 +381,14 @@ static irqreturn_t blk_int(int irq, void *data)
 		u32 n;
 
 		logs[b->tx].aempty++;
-		memset(blk_buf, 0, sizeof(blk_buf));
+		memset(blk_buf, 0, 2 * b->n);
 		spin_lock_irqsave(&ch->lock, flags);
-		n = kfifo_out(&ch->fifo, (u8 *)blk_buf, sizeof(blk_buf));
+		n = kfifo_out(&ch->fifo, (u8 *)blk_buf, 2 * b->n);
 		spin_unlock_irqrestore(&ch->lock, flags);
-		if (n < sizeof(blk_buf))
+		if (n < 2 * b->n)
 			logs[b->tx].buf_empty++;
 		wake_up_interruptible(&ch->wq);
-		for (i = 0; i < 160; i++)
+		for (i = 0; i < b->n; i++)
 			writew(blk_buf[i], i2s + base + B_DATA);
 	}
 	if (tx & 2) {
@@ -345,19 +396,19 @@ static irqreturn_t blk_int(int irq, void *data)
 			logs[b->tx].empty++;
 		if (b->tx == DEV_HDMI)
 			hdmi_kick();
-		for (i = 0; i < 320; i++)
+		for (i = 0; i < 2 * b->n; i++)
 			writew(0, i2s + base + B_DATA);
 	}
 	if (rx & 0x10) {
-		for (i = 0; i < 160; i++)
+		for (i = 0; i < b->n; i++)
 			blk_buf[i] = readw(i2s + base + B_DATA);
 		if (b->rx >= 0) {
 			struct audio_chn *ch = &chns[b->rx];
 
 			logs[b->rx].afull++;
 			spin_lock_irqsave(&ch->lock, flags);
-			if (kfifo_in(&ch->fifo, (u8 *)blk_buf, sizeof(blk_buf)) <
-			    sizeof(blk_buf))
+			if (kfifo_in(&ch->fifo, (u8 *)blk_buf, 2 * b->n) <
+			    2 * b->n)
 				logs[b->rx].buf_full++;
 			spin_unlock_irqrestore(&ch->lock, flags);
 			wake_up_interruptible(&ch->wq);
@@ -487,6 +538,11 @@ static int ao_release(struct inode *inode, struct file *file)
 
 	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
 		return 0;
+#ifdef I2S_XM8520D
+	if (i == DEV_AO && gpio > 0)
+		writel(0x400, pins + 4 * gpio); /* the amplifier off */
+	else
+#endif
 	if (i == DEV_HDMI)
 		writel(0, hdmi + 0xe0);
 	b = dev_block[i];
@@ -528,6 +584,42 @@ static ssize_t ao_write(struct file *file, const char __user *buf,
 	return n;
 }
 
+#ifdef I2S_XM8520D
+static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int i = dev_of(file);
+	u32 v;
+
+	switch (cmd) {
+	case AO_SET_MUTE:
+		if (get_user(v, (u32 __user *)arg))
+			return -EFAULT;
+		if (i == DEV_AO) {
+			codec_wr(0x98, v ? 0 : 0xc0);
+		} else if (i == DEV_HDMI) {
+			if (v)
+				writel(readl(hdmi + 0x14) | 2, hdmi + 0x14);
+			else
+				writel(readl(hdmi + 0x14) & ~2u, hdmi + 0x14);
+		} else {
+			return -1;
+		}
+		return 0;
+	case AO_GET_MUTE:
+		if (i == DEV_AO)
+			v = !readl(codec + 0x98);
+		else if (i == DEV_HDMI)
+			v = (readl(hdmi + 0x14) >> 1) & 1;
+		else
+			v = 0;
+		/* copy_to_user: 3.10's put_user() trips -Wdiscarded-qualifiers */
+		if (copy_to_user((void __user *)arg, &v, sizeof(v)))
+			return -EFAULT;
+		return i == DEV_AO || i == DEV_HDMI ? 0 : -1;
+	}
+	return 0;
+}
+#else
 static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	int i = dev_of(file);
@@ -551,6 +643,7 @@ static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	return -1;
 }
+#endif
 
 static const struct file_operations ai_fops = {
 	.owner = THIS_MODULE,
@@ -569,7 +662,11 @@ static const struct file_operations ao_fops = {
 
 static int audio_show(struct seq_file *m, void *v)
 {
+#ifdef I2S_XM8520D
+	static const int ao_dev[] = { DEV_HDMI, DEV_AO };
+#else
 	static const int ao_dev[] = { DEV_HDMI, DEV_AO1, DEV_AO };
+#endif
 	int c;
 
 	seq_printf(m, "[AUDIO] BUILD TIME:[%s %s]\n\n", __DATE__, __TIME__);
@@ -624,6 +721,22 @@ static void block_init(u32 off, u32 w4, u32 wc, u32 samples, u32 ctrl)
 		i2s_wr(off + B_CTRL, ctrl);
 }
 
+#ifdef I2S_XM8520D
+static void hw_init(void)
+{
+	int k;
+
+	for (k = 0; k < 3; k++)
+		writel(0x84, pins + 0x28 + 4 * k);
+	for (k = 0; k < 3; k++)
+		writel(0x88, pins + 0x44 + 4 * k);
+	if (gpio > 0)
+		writel(0x400, pins + 4 * gpio);
+	block_init(0x0000, 0x61f, 16, 960, 0x200b0);
+	block_init(0x1000, 0x61f, 6, 480, 0x283f8);
+	block_init(0x2000, 0x61f, 8, 160, 0x2c2b8);
+}
+#else
 static void hw_init(void)
 {
 	bool low = rate == 8000 || rate == 16000;
@@ -645,6 +758,7 @@ static void hw_init(void)
 	codec_ai_init(16, rate / 1000);
 	codec_ao_init(rate / 1000);
 }
+#endif
 
 static void unmap_all(void)
 {
@@ -662,7 +776,7 @@ static int __init xm_dvr_i2s_init(void)
 {
 	int i, ret, n_irq = 0, n_dev = 0;
 
-	i2s = ioremap(I2S_BASE, 0x5000);
+	i2s = ioremap(I2S_BASE, I2S_SIZE);
 	codec = ioremap(CODEC_BASE, 0x1000);
 	pins = ioremap(PIN_BASE, 0x1000);
 	hdmi = ioremap(HDMI_BASE, 0x1000);
@@ -683,7 +797,7 @@ static int __init xm_dvr_i2s_init(void)
 		}
 	}
 	writel(0, hdmi + 0xe0);
-	ret = request_irq(94, ahd_int, 0, "audio", NULL);
+	ret = request_irq(AHD_IRQ, ahd_int, 0, "audio", NULL);
 	if (ret)
 		goto irq;
 	for (n_irq = 0; n_irq < ARRAY_SIZE(blocks); n_irq++) {
@@ -711,7 +825,7 @@ misc:
 irqs:
 	while (n_irq--)
 		free_irq(blocks[n_irq].irq, (void *)&blocks[n_irq]);
-	free_irq(94, NULL);
+	free_irq(AHD_IRQ, NULL);
 irq:
 	pr_err("audio: request_irq failed!\n");
 	i = N_DEV;
@@ -732,7 +846,7 @@ static void __exit xm_dvr_i2s_exit(void)
 		misc_deregister(&devs[i]);
 	for (i = 0; i < ARRAY_SIZE(blocks); i++)
 		free_irq(blocks[i].irq, (void *)&blocks[i]);
-	free_irq(94, NULL);
+	free_irq(AHD_IRQ, NULL);
 	for (i = 0; i < N_DEV; i++)
 		kfifo_free(&chns[i].fifo);
 	unmap_all();
@@ -741,4 +855,4 @@ static void __exit xm_dvr_i2s_exit(void)
 module_init(xm_dvr_i2s_init);
 module_exit(xm_dvr_i2s_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("XM8521DV200 DVR audio, compatible with xm_i2s.ko");
+MODULE_DESCRIPTION("XM8521DV200 and XM8520D DVR audio, compatible with xm_i2s.ko");

@@ -28,3 +28,13 @@ The XM8521DV200 DVR's `vdec.ko`:
 
 With a state table whose every word is its own offset, VB gets and puts, a delay and an unknown command, its `vdec.ko` and this one printed and returned the same, `/proc/umap/vb` included. It also ran under the vendor DVR application in qemu-bench's xm8521dv200.
 
+## XM8520D (`VDEC_CHIP=xm8520d`)
+
+The XM8520D DVR's `xm_vdec.ko`:
+- **Records and delay:** as the XM8521DV200's (48-byte records, the first timer of the 0x100D0000 pair, IRQ 37).
+- **Buffers:** its `vb.ko`'s 64-byte descriptors, PTS at word 10 and bind at word 12. A put leaves the descriptor's word 9 alone.
+- **State table:** 32 decoders of 384 bytes (`0x41800044`), each with three outputs. Output k's attributes start at word 14 + 14k, its state at word 56 + 5k, and the input buffer's at word 72.
+- **`/proc/umap/vdec`:** a row for each output that is on. The input buffer's addresses are printed with `%p`, as theirs are, so 0 shows as `(null)`.
+
+Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, the app opened `/dev/vdec` and VO and VI took its exports. The state table stays empty until playback, and playback was not tested.
+
