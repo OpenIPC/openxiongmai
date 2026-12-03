@@ -349,6 +349,19 @@ static struct vb_buf *known(u32 addr)
 	return NULL;
 }
 
+/* the same for other modules (vdec) handed an address by user space */
+void *vb_find_buf(u32 addr)
+{
+	unsigned long flags;
+	struct vb_buf *b;
+
+	spin_lock_irqsave(&vb_lock, flags);
+	b = known(addr);
+	spin_unlock_irqrestore(&vb_lock, flags);
+	return b;
+}
+EXPORT_SYMBOL(vb_find_buf);
+
 static long vb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *uarg = (void __user *)arg;

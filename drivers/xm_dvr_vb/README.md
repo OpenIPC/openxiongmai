@@ -22,7 +22,7 @@ make -C drivers/xm_dvr_vb KDIR=... ARCH=arm CROSS_COMPILE=... DVR_VB=xm8521dv200
 insmod open_vb.ko   # after mmz (open_mmz or the vendor's)
 ```
 
-Exports: `vb_get_buf(list, size, &buf, ms)`, `vb_put_buf(list, buf)`, `vb_flush_dcache(phys, virt, size)`, and on the XM8521DV200 `vb_add_buf_reference(buf)`.
+Exports: `vb_get_buf(list, size, &buf, ms)`, `vb_put_buf(list, buf)`, `vb_flush_dcache(phys, virt, size)`, on the XM8521DV200 `vb_add_buf_reference(buf)`, and, for the open vdec, `vb_find_buf(addr)`: the descriptor at that address if it is one of the pools' (theirs has no such call; their vdec takes user space's address on trust).
 
 The lists:
 - **0, free:** in size order. A get takes the first buffer at least as big as asked for, and counts it out of its pool (`CurCnt`, and `MinCnt` the fewest there were). A put inserts it before the first buffer at least as big.

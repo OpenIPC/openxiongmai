@@ -45,16 +45,31 @@ void *vb_find_buf(u32 addr);
 int vo_get_buf(u32 dev, u32 chn, void **buf);
 int vo_put_buf(u32 dev, u32 chn, void *buf, int show);
 
-#define VDEC_VO_GET	0xc0244402
-#define VDEC_VO_PUT	0x40244403
-#define VDEC_VB_GET	0xc0244404
-#define VDEC_VB_PUT	0x40244405
-#define VDEC_DELAY	0x40040144
-#define VDEC_SET_INFO	0x40e80044
-
+#ifdef VDEC_XM8521DV200
+/* the XM8521DV200 DVR's vdec.ko: 48-byte records (PTS at words 10, 11),
+ * its vb.ko's 72-byte descriptors, 32 decoders' state, and the delay on
+ * the first timer of the 0x100D0000 pair (IRQ 37) */
+#define REC_SIZE	0x30
+#define TIMER_BASE	0x100d0000
+#define TIMER_IRQ	37
+#define W_OWN		9
+#define W_PTS		12
+#define W_BIND		14
+#define N_DEV		32
+#else
+#define REC_SIZE	0x24
 /* the second timer of the 0x100D1000 SP804 pair */
 #define TIMER_BASE	0x100d1020
 #define TIMER_IRQ	38
+#define W_BIND		12
+#define N_DEV		8
+#endif
+#define VDEC_VO_GET	(0xc0004402 | REC_SIZE << 16)
+#define VDEC_VO_PUT	(0x40004403 | REC_SIZE << 16)
+#define VDEC_VB_GET	(0xc0004404 | REC_SIZE << 16)
+#define VDEC_VB_PUT	(0x40004405 | REC_SIZE << 16)
+#define VDEC_DELAY	0x40040144
+#define VDEC_SET_INFO	0x40e80044
 #define T_LOAD		0x00
 #define T_CTRL		0x08
 #define T_INTCLR	0x0c
@@ -65,13 +80,11 @@ int vo_put_buf(u32 dev, u32 chn, void *buf, int show);
 #define T_MODE		0x23
 #define T_TICKS_US	24	/* as vdec.ko counts */
 
-/* a buffer descriptor (xm_v200_vb's v200 layout) */
+/* a buffer descriptor (xm_v200_vb's v200 layout, or xm_dvr_vb's) */
 #define W_PHYS		4
 #define W_SIZE		5
 #define W_STRIDE	6
-#define W_BIND		12
 
-#define N_DEV		8
 #define INFO_SIZE	0xe8
 
 struct vdec_rec {
@@ -80,6 +93,10 @@ struct vdec_rec {
 	u32 bind;
 	u32 dev, chn;
 	u32 buf;
+#ifdef VDEC_XM8521DV200
+	u32 pad;
+	u32 pts[2];
+#endif
 };
 
 static void __iomem *timer;
@@ -119,6 +136,10 @@ static int rec_out(void __user *u, struct vdec_rec *r, u32 *b)
 	r->phys = b[W_PHYS];
 	r->size = b[W_SIZE];
 	r->buf = (u32)(uintptr_t)b;
+#ifdef VDEC_XM8521DV200
+	r->pts[0] = b[W_PTS];
+	r->pts[1] = b[W_PTS + 1];
+#endif
 	return copy_to_user(u, r, sizeof(*r)) ? -EFAULT : 0;
 }
 
@@ -149,7 +170,11 @@ static long vdec_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	default:
 		pr_err("vdec: ioctl cmd %x error\n", cmd);
+#ifdef VDEC_XM8521DV200
+		return 0; /* as theirs */
+#else
 		return -ENOTTY;
+#endif
 	}
 	if (copy_from_user(&r, u, sizeof(r)))
 		return -EFAULT;
@@ -186,8 +211,14 @@ static long vdec_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	b[W_STRIDE] = r.stride;
 	b[W_STRIDE + 1] = r.width;
 	b[W_STRIDE + 2] = r.height;
+#ifdef VDEC_XM8521DV200
+	b[W_OWN] = 0;
+	b[W_PTS] = r.pts[0];
+	b[W_PTS + 1] = r.pts[1];
+#else
 	b[W_STRIDE + 4] = 0;
 	b[W_STRIDE + 5] = 0;
+#endif
 	switch (r.bind) {
 	case 7:
 		list = 2;
@@ -251,18 +282,31 @@ static int vdec_show(struct seq_file *s, void *v)
 	for (i = 0; i < N_DEV; i++) {
 		u32 *d = info[i];
 
-		if (d[6])
-			seq_printf(s, "%-2d  %-4s  %-4d  %-4d  %-5d  %-6d  %-7d\n",
-				   i, d[0] < 3 ? type[d[0]] : "unknow",
-				   d[1], d[2], d[3], d[4], d[5]);
+		if (!d[6])
+			continue;
+#ifdef VDEC_XM8521DV200
+		if (d[0] >= 3)
+			pr_info("unknow venc type %d\n", d[0]);
+#endif
+		seq_printf(s, "%-2d  %-4s  %-4d  %-4d  %-5d  %-6d  %-7d\n",
+			   i, d[0] < 3 ? type[d[0]] : "unknow",
+			   d[1], d[2], d[3], d[4], d[5]);
 	}
 	seq_puts(s, "\n-----CHN ATTR-----------------------------------------------------------\n");
+#ifdef VDEC_XM8521DV200
+	seq_puts(s, "ID Chn Crop CropX CropY CropW CropH DstW Strip DstH SrcRate DstRate BindMod BindDev BindChn\n");
+#define CHN_ROW "%-2d %-3d %-4s %-5d %-5d %-5d %-5d %-4d %-5d %-4d %-7d %-7d %-7s %-7d %-7d\n"
+#define BUF_ROW "%-2d  %-8x  %-8x  %-7d  %-7d  %-8x  %-8x\n"
+#else
 	seq_puts(s, "ID Chn Crop CropX CropY CropW CropH DstW Stride DstH SrcRate DstRate BindMod BindDev BindChn\n");
+#define CHN_ROW "%-2d %-3d %-4s %-5d %-5d %-5d %-5d %-4d %-7d %-4d %-7d %-7d %-7s %-7d %-7d\n"
+#define BUF_ROW "%-2d  %08x  %08x  %-7d  %-7d  %08x  %08x\n"
+#endif
 	for (i = 0; i < N_DEV; i++) {
 		u32 *d = info[i];
 
 		if (d[6] && d[28])
-			seq_printf(s, "%-2d %-3d %-4s %-5d %-5d %-5d %-5d %-4d %-7d %-4d %-7d %-7d %-7s %-7d %-7d\n",
+			seq_printf(s, CHN_ROW,
 				   i, 0, d[15] ? "Y" : "N", d[16], d[17],
 				   d[18], d[19], d[20], d[21], d[22], d[23],
 				   d[24], bind_name(d[25]), d[26], d[27]);
@@ -292,7 +336,7 @@ static int vdec_show(struct seq_file *s, void *v)
 		u32 *d = info[i];
 
 		if (d[6])
-			seq_printf(s, "%-2d  %08x  %08x  %-7d  %-7d  %08x  %08x\n",
+			seq_printf(s, BUF_ROW,
 				   i, d[34], d[35], d[36], d[37], d[38], d[39]);
 	}
 	mutex_unlock(&info_lock);

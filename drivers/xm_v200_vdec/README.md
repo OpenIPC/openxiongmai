@@ -16,3 +16,15 @@ The ioctls take a 36-byte record: words 0 and 1 are the buffer's physical addres
 Buffers handed back are checked to be VB's (`vb_find_buf`) or the VO channel's; `vdec.ko` takes them on trust. The timer runs one-shot, where `vdec.ko` runs it free and stops it in the interrupt; both count 24 ticks a microsecond, as `vdec.ko` does.
 
 A VB put whose NV12 picture does not fit the buffer is refused (`-EINVAL`).
+
+## XM8521DV200 (`VDEC_CHIP=xm8521dv200`)
+
+The XM8521DV200 DVR's `vdec.ko`:
+- **Records:** 48 bytes (`0xc0304402` .. `0x40304405`), with the PTS at words 10 and 11. A get gives the buffer's PTS; a put sets it, and clears the descriptor's word 9.
+- **Buffers:** it works on its `vb.ko`'s 72-byte descriptors (bind at word 14). Buffer lookups use `open_vb`'s `vb_find_buf` (`xm_dvr_vb`).
+- **State table:** 32 decoders.
+- **Delay:** on the first timer of the 0x100D0000 pair, IRQ 37.
+- **`/proc/umap/vdec`:** its own column layout, with an unknown type also logged. An unknown command is logged and answered with 0.
+
+With a state table whose every word is its own offset, VB gets and puts, a delay and an unknown command, its `vdec.ko` and this one printed and returned the same, `/proc/umap/vb` included. It also ran under the vendor DVR application in qemu-bench's xm8521dv200.
+
