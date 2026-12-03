@@ -860,9 +860,16 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     if (b->isp.attr.sync && b->isp.attr.lanes == 2 &&
         !b->isp.attr.sync_roles && l->n_sensors > 1 && l->n_sensors <= 8)
       b->isp.attr.sync_roles = 1u << (4 * (l->n_sensors - 1));
-    /* the frame rate the tuning's ISP program is for */
+    /* the frame rate the tuning's ISP program is for, which the sensor
+     * runs at whatever the layout asked: the pictures, VPSS and the
+     * encoders' rate are that, and so is what the board reports */
     b->isp.attr.fps = xmv200_sns_capture_fps(b->isp.drv, b->isp.mode, t, &d,
                                              b->fps);
+    if (b->isp.attr.fps && b->isp.attr.fps != b->fps) {
+      fprintf(stderr, "libxmv200: %s's tuning runs at %u fps, not %u\n",
+              b->isp.drv->name, b->isp.attr.fps, b->fps);
+      b->fps = b->isp.attr.fps;
+    }
   }
   /* the DVP sensors: their driver in its DVP mode, the tuning's picture,
    * and the DVP input's pads (put back at stop, with the probe clock) */
