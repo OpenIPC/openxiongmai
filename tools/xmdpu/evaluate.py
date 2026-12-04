@@ -70,6 +70,8 @@ def main():
     ap.add_argument('dpu')
     ap.add_argument('images')
     ap.add_argument('--order', default='bgr')
+    ap.add_argument('--md', metavar='NAME',
+                    help='print Markdown table rows for model NAME')
     a = ap.parse_args()
     m = xmv1.read(open(a.dpu, 'rb').read())
     g = ir.load(a.onnx)
@@ -90,14 +92,21 @@ def main():
         dr, dq = decode(ref, h, w), decode(deq, h, w)
         miss = unmatched(dr, dq) + unmatched(dq, dr)
         fails += bool(miss)
-        print('%-22s cos %s  FP32 %d  int8 %d  %s' % (
-            os.path.basename(p), ' '.join('%.3f' % v for v in cos),
-            sum(d[4] >= PASS_SCORE for d in dr),
-            sum(d[4] >= PASS_SCORE for d in dq),
-            'ok' if not miss else 'MISMATCH %d' % len(miss)))
-    print('%d of %d pictures differ; accumulator overflows: %d layers' % (
-        fails, len(paths), len(sim.OVERFLOW)))
-    return fails
+        nf = sum(d[4] >= PASS_SCORE for d in dr)
+        nq = sum(d[4] >= PASS_SCORE for d in dq)
+        verdict = 'ok' if not miss else 'MISMATCH %d' % len(miss)
+        if a.md:
+            print('| %s | %s | %s | %d | %d | %s |' % (
+                a.md, os.path.basename(p), ' '.join('%.3f' % v for v in cos),
+                nf, nq, verdict))
+        else:
+            print('%-22s cos %s  FP32 %d  int8 %d  %s' % (
+                os.path.basename(p), ' '.join('%.3f' % v for v in cos),
+                nf, nq, verdict))
+    if not a.md:
+        print('%d of %d pictures differ; accumulator overflows: %d layers' %
+              (fails, len(paths), len(sim.OVERFLOW)))
+    return fails or bool(sim.OVERFLOW)
 
 
 if __name__ == '__main__':

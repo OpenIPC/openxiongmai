@@ -120,7 +120,6 @@ def main():
     pics = [picture() for _ in range(12)]
     imgs = [(p.astype(np.float32) / 255)[None] for p in pics]
     stats = ir.calibrate(path, g, imgs[:8])
-    stats = {k: (v[1], v[1]) for k, v in stats.items()}
     stats[g.input] = (255.0, 255.0)
     m, _, _ = C.compile_graph(g, stats, 'rgb')
     data = xmv1.write(m)
