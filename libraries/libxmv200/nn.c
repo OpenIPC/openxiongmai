@@ -1,0 +1,939 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The V200 series' CNN accelerator (/dev/nn, open_nn.ko or nn.ko) running a
+ * compiled network, a .dpu file ("XMV1").
+ *
+ * The file is the accelerator's program as the vendor's compiler left it:
+ * per layer a register image (176 bytes, then the int16 biases and, for a
+ * sigmoid, its 4096-entry int16 table) and the int8 weights, with every
+ * tensor's place in one shared work area ("pool") already decided. Running
+ * it takes no compiler: the file goes into MMZ as it is, each layer's
+ * input, output and weight addresses are written into its register image,
+ * and each run of consecutive accelerator layers (a segment) is one command
+ * to the accelerator, which walks the segment's register images itself.
+ * The few layers between segments that the accelerator has no operation
+ * for (a grouped transposed convolution, a crop) and the input's
+ * conversion to int8 run here.
+ *
+ * Tensors are int8, planar (NCHW), each row padded to 16 bytes; a value is
+ * q * 2^-fl.
+ */
+#include <errno.h>
+#include <math.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "xmv200.h"
+
+#define NN_SUBMIT 0x80186300 /* 6 words: XM530V200's nn.ko */
+#define NN_QUERY 0xc0046301  /* {wait, handle, done} */
+#define NN_DROP 0xc0046302
+
+#define MAX_NODES 128
+#define MAX_SEGS 32
+#define MAX_IN 2
+#define ABSENT 0x7fff
+
+/* a register image's address fields (byte offsets) */
+#define D_IN 16       /* the input */
+#define D_WEIGHTS 40  /* the weights */
+#define D_OUT 75      /* the output (unaligned) */
+#define D_ADD_IN0 120 /* an element-wise add: its two inputs */
+#define D_ADD_IN1 136
+#define D_ADD_OUT 152 /* and its output */
+#define D_IS_ADD 0x80 /* in the image's first byte */
+
+enum { OP_INPUT = 0, OP_DECONV = 17, OP_CROP = 30 };
+
+struct nn_node {
+  char name[64];
+  int dpu; /* an accelerator layer, else the CPU's */
+  uint32_t op;
+  int n_in;
+  struct {
+    uint32_t seg, node;
+  } in[MAX_IN];
+  uint32_t out_off; /* in the pool */
+  uint32_t id; /* the layer's; a model output names it */
+  int internal; /* 0: a model output, in its own buffer */
+  uint32_t c, h, w;
+  int fl;
+  /* accelerator */
+  uint32_t desc_off, desc_len, wt_off, wt_len;
+  int has_bias, has_l87, lut;
+  uint32_t l87;
+  /* CPU */
+  uint32_t prm[16];
+  int n_prm;
+  struct {
+    uint32_t off, len, dims[4];
+    int fl;
+  } bias, wts;
+  int output; /* index into nn->out, -1 */
+};
+
+struct nn_seg {
+  int dpu;
+  int first, n; /* nodes */
+};
+
+struct xmv200_nn {
+  struct xmv200_buf fw, pool;
+  struct xmv200_buf outbuf[XMV200_NN_OUTPUTS];
+  struct xmv200_nn_tensor out[XMV200_NN_OUTPUTS];
+  int n_out;
+  struct nn_node node[MAX_NODES];
+  int n_node;
+  struct nn_seg seg[MAX_SEGS];
+  int n_seg;
+  uint32_t in_c, in_h, in_w, in_off;
+  int in_fl;
+  float in_scale, in_mean[3];
+  int in_shift, in_mean_i[3]; /* q = (pix - mean) >> shift (<< -shift) */
+  uint8_t *file; /* the file: the CPU layers' constants */
+  int fd;
+  uint32_t handle;
+};
+
+/* ---- the file ---- */
+
+struct rd {
+  const uint8_t *p;
+  size_t len, at;
+  int bad;
+};
+
+static uint32_t r_u32(struct rd *r) {
+  uint32_t v;
+
+  if (r->at + 4 > r->len) {
+    r->bad = 1;
+    return 0;
+  }
+  memcpy(&v, r->p + r->at, 4);
+  r->at += 4;
+  return v;
+}
+
+static uint8_t r_u8(struct rd *r) {
+  if (r->at + 1 > r->len) {
+    r->bad = 1;
+    return 0;
+  }
+  return r->p[r->at++];
+}
+
+static float r_f32(struct rd *r) {
+  uint32_t u = r_u32(r);
+  float f;
+
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+static void r_skip(struct rd *r, size_t n) {
+  if (r->at + n > r->len)
+    r->bad = 1;
+  else
+    r->at += n;
+}
+
+static void r_name(struct rd *r, char *out, size_t cap) {
+  if (r->at + 128 > r->len) {
+    r->bad = 1;
+    out[0] = 0;
+    return;
+  }
+  size_t n = strnlen((const char *)r->p + r->at, 128);
+
+  if (n >= cap)
+    n = cap - 1;
+  memcpy(out, r->p + r->at, n);
+  out[n] = 0;
+  r->at += 128;
+}
+
+/* dtype, quantisation: tensors are int8 with a fixed point (dtype 0); a
+ * constant may be wider (the int16 biases, dtype 1) */
+static int r_quant_any(struct rd *r, int *fl, uint32_t *dtype_out) {
+  uint32_t dtype = r_u32(r), qtype = r_u32(r);
+
+  if (qtype == 0) {
+    *fl = (int8_t)r_u8(r);
+  } else if (qtype == 1) {
+    r_u32(r);
+    r_f32(r);
+    r->bad = 1; /* zero point and scale: no such model met yet */
+  } else {
+    r->bad = 1;
+  }
+  if (dtype_out)
+    *dtype_out = dtype;
+  else if (dtype != 0)
+    r->bad = 1;
+  return r->bad ? -1 : 0;
+}
+
+static int r_quant(struct rd *r, int *fl) { return r_quant_any(r, fl, NULL); }
+
+/* a tensor's shape: ndim, dims (NCHW) */
+static void r_dims(struct rd *r, uint32_t *c, uint32_t *h, uint32_t *w,
+                   uint32_t *all) {
+  uint32_t nd = r_u32(r), d[4] = {1, 1, 1, 1};
+
+  if (nd < 1 || nd > 4) {
+    r->bad = 1;
+    return;
+  }
+  for (uint32_t i = 0; i < nd; i++)
+    d[4 - nd + i] = r_u32(r);
+  if (all)
+    memcpy(all, d, sizeof(d));
+  *c = d[1];
+  *h = d[2];
+  *w = d[3];
+}
+
+static uint32_t pitch_of(uint32_t w) { return (w + 15) & ~15u; }
+
+static uint32_t op_params(uint32_t op) {
+  switch (op) {
+  case 1:
+  case 2:
+  case 3:
+    return 8;
+  case 7:
+  case 8:
+  case 9:
+  case 10:
+  case 11:
+  case 12:
+  case 35:
+  case 36:
+  case 101:
+    return 13;
+  case 17:
+  case 102:
+  case 105:
+    return 10;
+  case 18:
+  case 19:
+  case 24:
+  case 25:
+  case 30:
+    return 1;
+  case 21:
+  case 22:
+    return 4;
+  case 29:
+  case 107:
+  case 108:
+  case 109:
+    return 2;
+  default:
+    return ~0u; /* variable or unknown */
+  }
+}
+
+/* a CPU layer's constant: {u32, len, u32, u32, dims, quant, data} */
+static void r_const(struct rd *r, uint32_t *off, uint32_t *len,
+                    uint32_t *dims, int *fl) {
+  uint32_t c, h, w, dtype;
+
+  r_u32(r);
+  *len = r_u32(r);
+  r_u32(r);
+  r_u32(r);
+  r_dims(r, &c, &h, &w, dims);
+  r_quant_any(r, fl, &dtype);
+  if (dtype > 1)
+    r->bad = 1;
+  *off = (uint32_t)r->at;
+  r_skip(r, *len);
+}
+
+static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
+  struct rd r = {p, len, 0, 0};
+  uint32_t n_in, n_out, out_id[XMV200_NN_OUTPUTS];
+  char out_name[XMV200_NN_OUTPUTS][64];
+  struct {
+    uint32_t a, b, wlen, dlen;
+  } hdr[MAX_NODES];
+
+  if (len < 0x110 || memcmp(p, "XMV1", 4))
+    return -1;
+  r.at = 0x20;
+  n_in = r_u32(&r);
+  n_out = r_u32(&r);
+  if (n_in != 1 || n_out < 1 || n_out > XMV200_NN_OUTPUTS)
+    return -1;
+  r.at = 0x100;
+  nn->in_scale = r_f32(&r);
+  for (int i = 0; i < 3; i++)
+    nn->in_mean[i] = r_f32(&r);
+  /* the input */
+  if (r_u32(&r), r_u32(&r) != 0)
+    return -1;
+  {
+    char name[64];
+
+    r_name(&r, name, sizeof(name));
+    r_dims(&r, &nn->in_c, &nn->in_h, &nn->in_w, NULL);
+    r_quant(&r, &nn->in_fl);
+    r_u32(&r);
+  }
+  if (nn->in_c < 1 || nn->in_c > 3 || nn->in_w > 2048 || !nn->in_h)
+    return -1;
+  /* the outputs */
+  nn->n_out = 0;
+  for (uint32_t i = 0; i < n_out; i++) {
+    struct xmv200_nn_tensor *t = &nn->out[nn->n_out];
+
+    r_u32(&r);
+    if (r_u32(&r) != 1)
+      continue;
+    r_name(&r, out_name[nn->n_out], sizeof(out_name[0]));
+    r_dims(&r, &t->c, &t->h, &t->w, NULL);
+    r_quant(&r, &t->fl);
+    out_id[nn->n_out] = r_u32(&r);
+    nn->n_out++;
+  }
+  /* the segments */
+  nn->n_seg = (int)r_u32(&r);
+  if (r.bad || nn->n_seg < 1 || nn->n_seg > MAX_SEGS)
+    return -1;
+  nn->n_node = 0;
+  for (int s = 0; s < nn->n_seg; s++) {
+    struct nn_seg *g = &nn->seg[s];
+
+    g->dpu = r_u32(&r) == 1;
+    g->n = (int)r_u32(&r);
+    g->first = nn->n_node;
+    if (g->n < 1 || nn->n_node + g->n > MAX_NODES)
+      return -1;
+    nn->n_node += g->n;
+    r_skip(&r, 4 * (size_t)g->n); /* node ids */
+    for (int k = 0; k < g->n; k++) {
+      hdr[g->first + k].a = r_u32(&r);
+      hdr[g->first + k].b = r_u32(&r);
+      if (g->dpu) {
+        hdr[g->first + k].wlen = r_u32(&r);
+        hdr[g->first + k].dlen = r_u32(&r);
+      }
+    }
+  }
+  /* the layers */
+  for (int s = 0; s < nn->n_seg; s++) {
+    for (int k = 0; k < nn->seg[s].n; k++) {
+      struct nn_node *n = &nn->node[nn->seg[s].first + k];
+
+      n->output = -1;
+      n->dpu = nn->seg[s].dpu;
+      r_name(&r, n->name, sizeof(n->name));
+      n->op = r_u32(&r);
+      r_u32(&r);
+      n->n_in = (int)r_u32(&r);
+      if (n->n_in > MAX_IN)
+        return -1;
+      if (n->dpu) {
+        uint32_t l86, l87;
+
+        for (int i = 0; i < n->n_in; i++) {
+          n->in[i].seg = r_u32(&r);
+          n->in[i].node = r_u32(&r);
+        }
+        r_u32(&r); /* the output's index */
+        r_u32(&r);
+        l86 = r_u32(&r);
+        l87 = r_u32(&r);
+        n->lut = r_u8(&r);
+        n->out_off = r_u32(&r);
+        n->id = r_u32(&r);
+        r_u32(&r); /* the tensor */
+        n->internal = r_u32(&r) != 0;
+        r_dims(&r, &n->c, &n->h, &n->w, NULL);
+        r_quant(&r, &n->fl);
+        n->has_bias = l86 != ABSENT;
+        n->has_l87 = l87 != ABSENT;
+        if (n->has_bias) {
+          uint32_t m = r_u32(&r);
+
+          if (m > 64)
+            return -1;
+          r_skip(&r, 4 * (size_t)m);
+        }
+        if (n->has_l87) {
+          uint32_t m = r_u32(&r);
+
+          if (m > 64)
+            return -1;
+          n->l87 = m ? r_u32(&r) : 0;
+          if (m > 1)
+            r_skip(&r, 4 * (size_t)(m - 1));
+        }
+        n->wt_len = hdr[nn->seg[s].first + k].wlen;
+        n->desc_len = hdr[nn->seg[s].first + k].dlen;
+      } else {
+        uint32_t n2, f180, f181, f182, f183, np;
+
+        for (int i = 0; i < n->n_in; i++) {
+          n->in[i].seg = r_u32(&r);
+          n->in[i].node = r_u32(&r);
+          r_u32(&r); /* the tensor */
+        }
+        r_u32(&r);
+        n2 = r_u32(&r);
+        if (n2 > 1)
+          return -1; /* layers with several outputs: none met yet */
+        f180 = r_u32(&r);
+        f181 = r_u32(&r);
+        f182 = r_u32(&r);
+        f183 = r_u32(&r);
+        np = op_params(n->op);
+        if (n->op == OP_INPUT)
+          np = 0;
+        if (np > 16)
+          return -1;
+        n->n_prm = (int)np;
+        for (uint32_t i = 0; i < np; i++)
+          n->prm[i] = r_u32(&r);
+        n->out_off = r_u32(&r);
+        (void)f180;
+        n->id = r_u32(&r);
+        r_u32(&r); /* the tensor */
+        n->internal = r_u32(&r) != 0;
+        r_dims(&r, &n->c, &n->h, &n->w, NULL);
+        r_quant(&r, &n->fl);
+        if (f182 != ABSENT)
+          r_const(&r, &n->bias.off, &n->bias.len, n->bias.dims, &n->bias.fl);
+        if (f181 != ABSENT)
+          r_const(&r, &n->wts.off, &n->wts.len, n->wts.dims, &n->wts.fl);
+        if (f183 != ABSENT) {
+          uint32_t o, l, d[4];
+          int f;
+
+          r_const(&r, &o, &l, d, &f);
+        }
+      }
+      if (r.bad)
+        return -1;
+    }
+  }
+  /* the register images, then the weights, in layer order */
+  for (int i = 0; i < nn->n_node; i++)
+    if (nn->node[i].dpu) {
+      nn->node[i].desc_off = (uint32_t)r.at;
+      r_skip(&r, nn->node[i].desc_len);
+      if (nn->node[i].desc_len < 176)
+        return -1;
+    }
+  for (int i = 0; i < nn->n_node; i++)
+    if (nn->node[i].dpu) {
+      nn->node[i].wt_off = (uint32_t)r.at;
+      r_skip(&r, nn->node[i].wt_len);
+    }
+  if (r.bad || r.at != len)
+    return -1;
+  /* the input layer, and the outputs by tensor */
+  for (int i = 0; i < nn->n_node; i++) {
+    struct nn_node *n = &nn->node[i];
+
+    if (!n->dpu && n->op == OP_INPUT)
+      nn->in_off = n->out_off;
+    for (int o = 0; o < nn->n_out; o++)
+      if (!n->internal && n->id == out_id[o]) {
+        n->output = o;
+        memcpy(nn->out[o].name, out_name[o], sizeof(nn->out[o].name));
+      }
+    for (int k = 0; k < n->n_in; k++)
+      if (n->in[k].seg >= (uint32_t)nn->n_seg ||
+          n->in[k].node >= (uint32_t)nn->seg[n->in[k].seg].n)
+        return -1;
+  }
+  for (int o = 0; o < nn->n_out; o++)
+    if (!nn->out[o].name[0])
+      return -1;
+  return 0;
+}
+
+static struct nn_node *src_of(struct xmv200_nn *nn, const struct nn_node *n,
+                              int k) {
+  return &nn->node[nn->seg[n->in[k].seg].first + (int)n->in[k].node];
+}
+
+static int shape_ok(const struct nn_node *n) {
+  return n->c >= 1 && n->c <= 4096 && n->h >= 1 && n->h <= 4096 &&
+         n->w >= 1 && n->w <= 4096 && n->fl >= -15 && n->fl <= 15;
+}
+
+static uint64_t bytes_of(uint32_t c, uint32_t h, uint32_t w) {
+  return (uint64_t)c * h * pitch_of(w);
+}
+
+/* What the file says is taken only where this library can run it as said:
+ * every tensor inside the work area (or matching its output buffer), every
+ * layer with the inputs its operation reads, the CPU layers' parameters
+ * the ones implemented, and the input's scale a power of two with a whole
+ * mean, which the integer conversion is exact for. */
+static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
+  int e;
+
+  if (!isfinite(nn->in_scale) || nn->in_scale <= 0 ||
+      frexpf(nn->in_scale, &e) != 0.5f || e - 1 < -8 || e - 1 > 8)
+    return -1;
+  nn->in_shift = (e - 1) - nn->in_fl;
+  if (nn->in_shift < -7 || nn->in_shift > 7)
+    return -1;
+  for (uint32_t c = 0; c < nn->in_c; c++) {
+    const float m = nn->in_mean[c];
+
+    if (!isfinite(m) || m != floorf(m) || m < 0 || m > 255)
+      return -1;
+    nn->in_mean_i[c] = (int)m;
+  }
+  for (int i = 0; i < nn->n_node; i++) {
+    struct nn_node *n = &nn->node[i];
+
+    if (!shape_ok(n))
+      return -1;
+    if (n->output >= 0) {
+      const struct xmv200_nn_tensor *t = &nn->out[n->output];
+
+      if (t->c != n->c || t->h != n->h || t->w != n->w || t->fl != n->fl)
+        return -1;
+    } else if (!n->internal ||
+               n->out_off + bytes_of(n->c, n->h, n->w) > pool) {
+      return -1;
+    }
+    for (int k = 0; k < n->n_in; k++)
+      if (!shape_ok(src_of(nn, n, k)))
+        return -1;
+    if (n->dpu) {
+      if (n->n_in != (file[n->desc_off] & D_IS_ADD ? 2 : 1))
+        return -1;
+      continue;
+    }
+    switch (n->op) {
+    case OP_INPUT:
+      if (n->n_in || n->c != nn->in_c || n->h != nn->in_h ||
+          n->w != nn->in_w || n->fl != nn->in_fl)
+        return -1;
+      break;
+    case OP_DECONV: {
+      const struct nn_node *s;
+      int sh;
+
+      if (n->n_in != 1)
+        return -1;
+      s = src_of(nn, n, 0);
+      sh = s->fl + n->wts.fl - n->fl;
+      if (n->n_prm < 6 || n->prm[0] != 4 || n->prm[1] != 4 ||
+          n->prm[2] != 2 || n->prm[3] != 2 || n->prm[4] != 1 ||
+          n->prm[5] != 1 || n->c != s->c || sh < 1 || sh > 15 ||
+          n->wts.len < 16 * n->c || n->bias.len < 2 * n->c ||
+          n->h > 2 * s->h || n->w > 2 * s->w)
+        return -1;
+      break;
+    }
+    case OP_CROP: {
+      const struct nn_node *s;
+
+      if (n->n_in < 1)
+        return -1;
+      s = src_of(nn, n, 0);
+      /* bytes copied as they are: the same fixed point both sides */
+      if (n->c != s->c || n->h > s->h || n->w > s->w || n->fl != s->fl)
+        return -1;
+      break;
+    }
+    default:
+      return -1; /* no such CPU operation here */
+    }
+  }
+  return 0;
+}
+
+/* where a layer's output is, physical */
+static uint32_t out_phys(struct xmv200_nn *nn, const struct nn_node *n) {
+  if (n->output >= 0)
+    return nn->outbuf[n->output].phys;
+  return nn->pool.phys + n->out_off;
+}
+
+/* and mapped */
+static int8_t *out_virt(struct xmv200_nn *nn, const struct nn_node *n) {
+  if (n->output >= 0)
+    return (int8_t *)nn->outbuf[n->output].virt;
+  return (int8_t *)nn->pool.virt + n->out_off;
+}
+
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+/* into MMZ, which takes aligned words or bytes only */
+static void copy_out(uint8_t *dst, const uint8_t *src, size_t n) {
+  size_t i = 0;
+
+  for (; i < n && ((uintptr_t)(dst + i) & 3); i++)
+    dst[i] = src[i];
+  for (; i + 4 <= n; i += 4) {
+    uint32_t v;
+
+    memcpy(&v, src + i, 4);
+    *(volatile uint32_t *)(void *)(dst + i) = v;
+  }
+  for (; i < n; i++)
+    dst[i] = src[i];
+}
+
+/* the addresses into each accelerator layer's register image, in the
+ * file's copy (before the first pass the buffers are not there: phys 0) */
+static void patch(struct xmv200_nn *nn, uint8_t *file) {
+  for (int i = 0; i < nn->n_node; i++) {
+    struct nn_node *n = &nn->node[i];
+    uint8_t *d = file + n->desc_off;
+
+    if (!n->dpu)
+      continue;
+    if (d[0] & D_IS_ADD) {
+      put32(d + D_ADD_IN0, out_phys(nn, src_of(nn, n, 0)));
+      put32(d + D_ADD_IN1, out_phys(nn, src_of(nn, n, 1)));
+      put32(d + D_ADD_OUT, out_phys(nn, n));
+    } else {
+      put32(d + D_IN, out_phys(nn, src_of(nn, n, 0)));
+      put32(d + D_OUT, out_phys(nn, n));
+    }
+    put32(d + D_WEIGHTS, nn->fw.phys + n->wt_off);
+  }
+}
+
+int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
+  struct xmv200_nn *nn = calloc(1, sizeof(*nn));
+  uint8_t *file = NULL;
+  struct stat st;
+  int fd = -1;
+  uint32_t pool;
+  char name[32];
+
+  *out = NULL;
+  if (!nn)
+    return -1;
+  nn->fd = -1;
+  fd = open(path, O_RDONLY);
+  if (fd < 0 || fstat(fd, &st) || st.st_size < 0x110 ||
+      st.st_size > 16 << 20 || !(file = malloc((size_t)st.st_size)))
+    goto fail;
+  for (size_t got = 0; got < (size_t)st.st_size;) {
+    ssize_t n = read(fd, file + got, (size_t)st.st_size - got);
+
+    if (n <= 0)
+      goto fail;
+    got += (size_t)n;
+  }
+  close(fd);
+  fd = -1;
+  /* parsed here: the MMZ mapping is uncached, which takes no unaligned
+   * access, and the file's fields are not aligned */
+  if (parse(nn, file, (size_t)st.st_size))
+    goto fail;
+  memcpy(&pool, file + 4, 4);
+  if (!pool || pool > 64 << 20 || validate(nn, file, pool))
+    goto fail;
+  if (xmv200_mmz_alloc(&nn->fw, "nn_fw", (uint32_t)st.st_size, 0) ||
+      xmv200_mmz_alloc(&nn->pool, "nn_pool", pool, 0))
+    goto fail;
+  for (int o = 0; o < nn->n_out; o++) {
+    struct xmv200_nn_tensor *t = &nn->out[o];
+
+    t->pitch = pitch_of(t->w);
+    snprintf(name, sizeof(name), "nn_out%d", o);
+    if (xmv200_mmz_alloc(&nn->outbuf[o], name, t->c * t->h * t->pitch, 0))
+      goto fail;
+    t->data = (const int8_t *)nn->outbuf[o].virt;
+  }
+  /* the addresses are known now */
+  patch(nn, file);
+  copy_out(nn->fw.virt, file, (size_t)st.st_size);
+  nn->file = file;
+  file = NULL;
+  nn->fd = open("/dev/nn", O_RDWR);
+  if (nn->fd < 0)
+    goto fail;
+  *out = nn;
+  return 0;
+fail:
+  if (fd >= 0)
+    close(fd);
+  free(file);
+  xmv200_nn_close(nn);
+  return -1;
+}
+
+void xmv200_nn_close(struct xmv200_nn *nn) {
+  if (!nn)
+    return;
+  if (nn->fd >= 0)
+    close(nn->fd);
+  for (int o = 0; o < XMV200_NN_OUTPUTS; o++)
+    if (nn->outbuf[o].phys)
+      xmv200_mmz_free(&nn->outbuf[o]);
+  if (nn->pool.phys)
+    xmv200_mmz_free(&nn->pool);
+  if (nn->fw.phys)
+    xmv200_mmz_free(&nn->fw);
+  free(nn->file);
+  free(nn);
+}
+
+void xmv200_nn_input_shape(const struct xmv200_nn *nn, uint32_t *c,
+                           uint32_t *h, uint32_t *w) {
+  *c = nn->in_c;
+  *h = nn->in_h;
+  *w = nn->in_w;
+}
+
+int xmv200_nn_outputs(const struct xmv200_nn *nn) { return nn->n_out; }
+
+const struct xmv200_nn_tensor *xmv200_nn_output(const struct xmv200_nn *nn,
+                                                int i) {
+  return i >= 0 && i < nn->n_out ? &nn->out[i] : NULL;
+}
+
+/* ---- the CPU's layers ---- */
+
+static int8_t sat8(int32_t v) {
+  return (int8_t)(v > 127 ? 127 : v < -128 ? -128 : v);
+}
+
+/* u8 pixels to the input tensor: (pix - mean) * scale, at the input's fixed
+ * point, rounded */
+static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
+                      uint32_t stride) {
+  const uint32_t pitch = pitch_of(nn->in_w);
+  const int shift = nn->in_shift; /* right; validate() bounds it */
+
+  for (uint32_t c = 0; c < nn->in_c; c++) {
+    int8_t *dst = (int8_t *)nn->pool.virt + nn->in_off + c * nn->in_h * pitch;
+    const int mean = nn->in_mean_i[c];
+    int8_t row[2048];
+
+    for (uint32_t y = 0; y < nn->in_h; y++) {
+      const uint8_t *src = planes[c] + y * stride;
+      uint32_t x;
+
+      for (x = 0; x < nn->in_w; x++) {
+        int v = src[x] - mean;
+
+        if (shift > 0)
+          v = (v + (1 << (shift - 1))) >> shift;
+        else if (shift < 0)
+          v <<= -shift;
+        row[x] = sat8(v);
+      }
+      for (; x < pitch; x++)
+        row[x] = 0;
+      /* the pool is uncached: whole rows at once */
+      memcpy(dst + y * pitch, row, pitch);
+    }
+  }
+}
+
+static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n);
+
+/* ---- running ---- */
+
+static int run_segment(struct xmv200_nn *nn, struct nn_seg *g) {
+  struct nn_node *f = &nn->node[g->first];
+  uint32_t cmd[6], q[3];
+  uint32_t r4 = f->has_bias ? 2 * f->c : 0, r2 = f->has_l87 ? f->l87 : 0;
+  uint32_t r7 = f->lut ? 0x2000 : 0;
+
+  cmd[0] = 0x1034;
+  cmd[1] = 5;
+  cmd[2] = (uint32_t)g->n | (f->desc_len / 16) << 8;
+  if (f->has_l87 && !f->lut)
+    cmd[3] = ((r2 + 15) / 16) << 8 | (r4 + 15) / 16;
+  else if (f->lut)
+    cmd[3] = ((r7 + 15) / 16) << 8 | (r4 + 15) / 16;
+  else
+    cmd[3] = (r4 + 15) / 16;
+  cmd[4] = nn->fw.phys + f->desc_off;
+  cmd[5] = ++nn->handle;
+  if (ioctl(nn->fd, NN_SUBMIT, cmd) < 0)
+    return -1;
+  /* A wait the driver reports done is checked without waiting: the
+   * XM530V200's driver also says done when a signal ends the wait early,
+   * with the command still running. A timeout is not done (and the driver
+   * resets the accelerator). */
+  for (int tries = 0; tries < 8; tries++) {
+    q[0] = 1;
+    q[1] = cmd[5];
+    q[2] = 0;
+    if (ioctl(nn->fd, NN_QUERY, q) < 0 || q[2] != 1)
+      return -1;
+    q[0] = 0;
+    q[2] = 0;
+    if (ioctl(nn->fd, NN_QUERY, q) < 0)
+      return -1;
+    if (q[2] == 1)
+      return 0;
+  }
+  return -1;
+}
+
+int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,
+                        uint32_t stride, int last_seg) {
+  put_input(nn, planes, stride);
+  for (int s = 0; s < nn->n_seg && s <= last_seg; s++) {
+    struct nn_seg *g = &nn->seg[s];
+
+    if (g->dpu) {
+      if (run_segment(nn, g))
+        return -1;
+    } else {
+      for (int k = 0; k < g->n; k++)
+        if (cpu_layer(nn, &nn->node[g->first + k]))
+          return -1;
+    }
+  }
+  return 0;
+}
+
+int xmv200_nn_run(struct xmv200_nn *nn, const uint8_t *const *planes,
+                  uint32_t stride) {
+  return xmv200_nn_run_until(nn, planes, stride, MAX_SEGS);
+}
+
+const int8_t *xmv200_nn_pool(const struct xmv200_nn *nn, uint32_t *size) {
+  *size = nn->pool.size;
+  return (const int8_t *)nn->pool.virt;
+}
+
+/* ---- the CPU's layers, continued ---- */
+
+/* a tensor out of MMZ (uncached: one pass of aligned words) */
+static void copy_in(void *dst, const int8_t *src, size_t n) {
+  uint8_t *d = dst;
+  size_t i = 0;
+
+  for (; i < n && ((uintptr_t)(src + i) & 3); i++)
+    d[i] = (uint8_t)src[i];
+  for (; i + 4 <= n; i += 4) {
+    uint32_t v = *(const volatile uint32_t *)(const void *)(src + i);
+
+    memcpy(d + i, &v, 4);
+  }
+  for (; i < n; i++)
+    d[i] = (uint8_t)src[i];
+}
+
+static int16_t sat16(int32_t v) {
+  return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+/* A transposed convolution, one 4x4 kernel per channel, stride 2, a pixel
+ * of padding: each input pixel adds its 4x4 product into the doubled
+ * output, in 16 bits as the vendor's does (wrapping), then the bias and
+ * the rounding, the shift to the output's fixed point, and saturation. The
+ * weights are 16 bytes a channel, row by row (the file has more after
+ * them, which nothing reads). */
+static int deconv(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  const uint32_t aw = 2 * s->w + 2, ah = 2 * s->h + 2;
+  const int sh = s->fl + n->wts.fl - n->fl;
+  const uint8_t *file = nn->file;
+  int8_t *in, *out;
+  int16_t *acc;
+
+  if (n->prm[0] != 4 || n->prm[1] != 4 || n->prm[2] != 2 || n->prm[3] != 2 ||
+      n->prm[4] != 1 || n->prm[5] != 1 || n->c != s->c || sh < 1 ||
+      sh > 15 || n->wts.len < 16 * n->c || n->bias.len < 2 * n->c ||
+      n->h > 2 * s->h || n->w > 2 * s->w)
+    return -1;
+  in = malloc(s->c * s->h * ip);
+  out = malloc(n->c * n->h * op);
+  acc = malloc(sizeof(*acc) * aw * ah);
+  if (!in || !out || !acc) {
+    free(in);
+    free(out);
+    free(acc);
+    return -1;
+  }
+  copy_in(in, out_virt(nn, s), s->c * s->h * ip);
+  memset(out, 0, n->c * n->h * op);
+  for (uint32_t c = 0; c < n->c; c++) {
+    const int8_t *k = (const int8_t *)file + n->wts.off + 16 * c;
+    const int8_t *src = in + c * s->h * ip;
+    int8_t *dst = out + c * n->h * op;
+    int16_t b;
+
+    memcpy(&b, file + n->bias.off + 2 * c, 2);
+    b = (int16_t)(b + (1 << (sh - 1)));
+    memset(acc, 0, sizeof(*acc) * aw * ah);
+    for (uint32_t y = 0; y < s->h; y++)
+      for (uint32_t x = 0; x < s->w; x++) {
+        const int v = src[y * ip + x];
+        int16_t *a = acc + 2 * y * aw + 2 * x;
+
+        for (int i = 0; i < 4; i++)
+          for (int j = 0; j < 4; j++)
+            a[i * aw + j] = (int16_t)(a[i * aw + j] + v * k[4 * i + j]);
+      }
+    for (uint32_t y = 0; y < n->h; y++)
+      for (uint32_t x = 0; x < n->w; x++)
+        dst[y * op + x] =
+            sat8(sat16((int32_t)acc[(y + 1) * aw + x + 1] + b) >> sh);
+  }
+  copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
+           n->c * n->h * op);
+  free(in);
+  free(out);
+  free(acc);
+  return 0;
+}
+
+/* A crop to the second input's size, from the top left */
+static int crop(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  int8_t *in, *out;
+
+  if (n->c != s->c || n->h > s->h || n->w > s->w)
+    return -1;
+  in = malloc(s->c * s->h * ip);
+  out = malloc(n->c * n->h * op);
+  if (!in || !out) {
+    free(in);
+    free(out);
+    return -1;
+  }
+  copy_in(in, out_virt(nn, s), s->c * s->h * ip);
+  memset(out, 0, n->c * n->h * op);
+  for (uint32_t c = 0; c < n->c; c++)
+    for (uint32_t y = 0; y < n->h; y++)
+      memcpy(out + (c * n->h + y) * op, in + (c * s->h + y) * ip, n->w);
+  copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
+           n->c * n->h * op);
+  free(in);
+  free(out);
+  return 0;
+}
+
+static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
+  switch (n->op) {
+  case OP_INPUT:
+    return 0; /* put_input */
+  case OP_DECONV:
+    return deconv(nn, n);
+  case OP_CROP:
+    return crop(nn, n);
+  default:
+    fprintf(stderr, "nn: %s: no CPU operation %u\n", n->name, n->op);
+    return -1;
+  }
+}

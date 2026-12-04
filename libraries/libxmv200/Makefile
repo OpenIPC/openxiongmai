@@ -11,7 +11,7 @@ override CFLAGS += -Werror -Wall -std=gnu99 -O2
 # the sensor drivers (sns.h), their mode tables from tools/xmv200-sns
 DRIVERS = sns.o $(patsubst %.c,%.o,$(filter-out %_tuning.c sns_registry.c \
 	sns_dvp_pairs.c,$(wildcard sns_*.c)))
-OBJECTS = sys.o venc.o jpeg.o h264.o audio.o isp.o ae.o awb.o image.o mask.o md.o chip.o board.o layout.o osd.o tunings.o $(DRIVERS)
+OBJECTS = sys.o venc.o jpeg.o h264.o audio.o isp.o ae.o awb.o image.o mask.o md.o chip.o board.o layout.o osd.o tunings.o nn.o $(DRIVERS)
 
 libxmv200.a: $(OBJECTS) cabac_tbl.o
 	$(AR) rcs $@ $^
