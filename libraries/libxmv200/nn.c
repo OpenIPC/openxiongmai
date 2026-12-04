@@ -49,7 +49,14 @@
 #define D_ADD_OUT 152 /* and its output */
 #define D_IS_ADD 0x80 /* in the image's first byte */
 
-enum { OP_INPUT = 0, OP_DECONV = 17, OP_CROP = 30 };
+/* the vendor's numbering; 200 and up are ours (tools/xmdpu writes them) */
+enum {
+  OP_INPUT = 0,
+  OP_DECONV = 17,
+  OP_CROP = 30,
+  OP_UPSAMPLE = 200, /* nearest, by an integer factor: prm factor */
+  OP_MAXPOOL = 201,  /* padding never wins: prm k, s, pad */
+};
 
 struct nn_node {
   char name[64];
@@ -238,6 +245,10 @@ static uint32_t op_params(uint32_t op) {
   case 108:
   case 109:
     return 2;
+  case OP_UPSAMPLE:
+    return 1;
+  case OP_MAXPOOL:
+    return 3;
   default:
     return ~0u; /* variable or unknown */
   }
@@ -559,6 +570,33 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
         return -1;
       break;
     }
+    case OP_UPSAMPLE: {
+      const struct nn_node *s;
+      const uint32_t f = n->prm[0];
+
+      if (n->n_in != 1 || n->n_prm < 1)
+        return -1;
+      s = src_of(nn, n, 0);
+      if (f < 1 || f > 8 || n->c != s->c || n->h != s->h * f ||
+          n->w != s->w * f || n->fl != s->fl)
+        return -1;
+      break;
+    }
+    case OP_MAXPOOL: {
+      const struct nn_node *s;
+      const uint32_t k = n->prm[0], st = n->prm[1], pd = n->prm[2];
+
+      if (n->n_in != 1 || n->n_prm < 3)
+        return -1;
+      s = src_of(nn, n, 0);
+      if (k < 1 || k > 15 || st < 1 || st > 15 || pd >= k ||
+          n->c != s->c || n->fl != s->fl ||
+          s->h + 2 * pd < k || s->w + 2 * pd < k ||
+          n->h != (s->h + 2 * pd - k) / st + 1 ||
+          n->w != (s->w + 2 * pd - k) / st + 1)
+        return -1;
+      break;
+    }
     default:
       return -1; /* no such CPU operation here */
     }
@@ -768,7 +806,15 @@ static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
       const uint8_t *src = planes[c] + y * stride;
       uint32_t x;
 
-      for (x = 0; x < nn->in_w; x++) {
+      if (shift == 1 && mean == 0) { /* the vendor's: pixels halved */
+        for (x = 0; x < nn->in_w; x++) {
+          const int v = (src[x] + 1) >> 1;
+
+          row[x] = (int8_t)(v > 127 ? 127 : v);
+        }
+      }
+      for (x = (shift == 1 && mean == 0) ? nn->in_w : 0; x < nn->in_w;
+           x++) {
         int v = src[x] - mean;
 
         if (shift > 0)
@@ -976,6 +1022,96 @@ static int crop(struct xmv200_nn *nn, struct nn_node *n) {
   return 0;
 }
 
+/* Nearest upsampling: each pixel repeated factor times across and down */
+static int upsample(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t f = n->prm[0], ip = pitch_of(s->w), op = pitch_of(n->w);
+  int8_t *in = malloc(s->c * s->h * ip), *out = malloc(n->c * n->h * op);
+
+  if (!in || !out) {
+    free(in);
+    free(out);
+    return -1;
+  }
+  sync_tensor(nn, s);
+  copy_in(in, out_virt(nn, s), s->c * s->h * ip);
+  memset(out, 0, n->c * n->h * op);
+  for (uint32_t c = 0; c < n->c; c++)
+    for (uint32_t y = 0; y < s->h; y++) {
+      const int8_t *src = in + (c * s->h + y) * ip;
+      int8_t *dst = out + (c * n->h + y * f) * op;
+
+      for (uint32_t x = 0, o = 0; x < s->w; x++)
+        for (uint32_t i = 0; i < f; i++)
+          dst[o++] = src[x];
+      for (uint32_t i = 1; i < f; i++)
+        memcpy(dst + i * op, dst, n->w);
+    }
+  copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
+           n->c * n->h * op);
+  sync_tensor(nn, n);
+  free(in);
+  free(out);
+  return 0;
+}
+
+/* Max pooling; a window's pixels past the edges take no part. Separable:
+ * the maximum across each row's windows, then down the columns. */
+static int maxpool(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const int k = (int)n->prm[0], st = (int)n->prm[1], pd = (int)n->prm[2];
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  int8_t *in = malloc(s->c * s->h * ip), *out = malloc(n->c * n->h * op);
+  int8_t *rows = malloc(s->h * n->w);
+
+  if (!in || !out || !rows) {
+    free(in);
+    free(out);
+    free(rows);
+    return -1;
+  }
+  sync_tensor(nn, s);
+  copy_in(in, out_virt(nn, s), s->c * s->h * ip);
+  memset(out, 0, n->c * n->h * op);
+  for (uint32_t c = 0; c < n->c; c++) {
+    const int8_t *plane = in + c * s->h * ip;
+
+    for (uint32_t y = 0; y < s->h; y++)
+      for (int x = 0; x < (int)n->w; x++) {
+        int m = -128, x0 = x * st - pd, x1 = x0 + k;
+
+        x0 = x0 < 0 ? 0 : x0;
+        x1 = x1 > (int)s->w ? (int)s->w : x1;
+        for (int j = x0; j < x1; j++)
+          m = plane[y * ip + (uint32_t)j] > m ? plane[y * ip + (uint32_t)j]
+                                               : m;
+        rows[y * n->w + (uint32_t)x] = (int8_t)m;
+      }
+    for (int y = 0; y < (int)n->h; y++) {
+      int y0 = y * st - pd, y1 = y0 + k;
+      int8_t *dst = out + (c * n->h + (uint32_t)y) * op;
+
+      y0 = y0 < 0 ? 0 : y0;
+      y1 = y1 > (int)s->h ? (int)s->h : y1;
+      for (uint32_t x = 0; x < n->w; x++) {
+        int m = -128;
+
+        for (int i = y0; i < y1; i++)
+          m = rows[(uint32_t)i * n->w + x] > m ? rows[(uint32_t)i * n->w + x]
+                                                : m;
+        dst[x] = (int8_t)m;
+      }
+    }
+  }
+  copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
+           n->c * n->h * op);
+  sync_tensor(nn, n);
+  free(in);
+  free(out);
+  free(rows);
+  return 0;
+}
+
 static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
   switch (n->op) {
   case OP_INPUT:
@@ -984,6 +1120,10 @@ static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
     return deconv(nn, n);
   case OP_CROP:
     return crop(nn, n);
+  case OP_UPSAMPLE:
+    return upsample(nn, n);
+  case OP_MAXPOOL:
+    return maxpool(nn, n);
   default:
     fprintf(stderr, "nn: %s: no CPU operation %u\n", n->name, n->op);
     return -1;

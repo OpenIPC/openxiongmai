@@ -8,6 +8,7 @@ runtime's buffers pad rows to align16(W) (see pad_rows / unpad_rows).
 The arithmetic, as measured on the XM530V200 (tools/xmdpu/probe.py), is
 kept in one place, conv_out(), so a new measurement changes one function.
 """
+import math
 import struct
 
 import numpy as np
@@ -133,28 +134,33 @@ def bias_of(desc, cout):
 
 # ---- arithmetic ----
 
+OVERFLOW = []  # (layer, count): accumulators past int16, which the
+# chip saturates (on partial sums) and this model does not; a compiled
+# network should have none
+
+
 def conv_acc(x, w, stride=(1, 1), pad=(0, 0), groups=1):
-    """int64 accumulators (cout, ho, wo) of an int8 conv, zero padding."""
+    """int64 accumulators (cout, ho, wo) of an int8 conv, zero padding
+    (im2col and a float64 product: exact, every value is a small integer)."""
     c, h, wd = x.shape
     cout, cig, kh, kw = w.shape
     sh, sw = stride
     ph, pw = pad
-    xp = np.zeros((c, h + 2 * ph, wd + 2 * pw), dtype=np.int64)
+    xp = np.zeros((c, h + 2 * ph, wd + 2 * pw), dtype=np.float64)
     xp[:, ph:ph + h, pw:pw + wd] = x
     ho = (h + 2 * ph - kh) // sh + 1
     wo = (wd + 2 * pw - kw) // sw + 1
-    acc = np.zeros((cout, ho, wo), dtype=np.int64)
-    w64 = w.astype(np.int64)
     opg = cout // groups
-    for o in range(cout):
-        g = o // opg
-        for i in range(cig):
-            ic = g * cig + i
-            for y in range(kh):
-                for z in range(kw):
-                    acc[o] += w64[o, i, y, z] * xp[ic, y:y + sh * ho:sh,
-                                                   z:z + sw * wo:sw]
-    return acc
+    acc = np.zeros((cout, ho * wo), dtype=np.float64)
+    for g in range(groups):
+        xs = xp[g * cig:(g + 1) * cig]
+        cols = np.empty((cig, kh, kw, ho, wo), dtype=np.float64)
+        for y in range(kh):
+            for z in range(kw):
+                cols[:, y, z] = xs[:, y:y + sh * ho:sh, z:z + sw * wo:sw]
+        wg = w[g * opg:(g + 1) * opg].reshape(opg, -1).astype(np.float64)
+        acc[g * opg:(g + 1) * opg] = wg @ cols.reshape(cig * kh * kw, -1)
+    return acc.reshape(cout, ho, wo).astype(np.int64)
 
 
 def conv_out(acc, bias, s, relu):
@@ -244,6 +250,9 @@ def run_layer(desc, weights, x, x2=None, table=None):
     w = unpack_weights(weights, cin, cout, f['kh'], f['kw'], groups)
     acc = conv_acc(x.astype(np.int64), w, f['stride'], f['pad'], groups)
     bias = bias_of(desc, cout)
+    n = int((np.abs(acc + bias[:, None, None]) > 32767).sum())
+    if n:
+        OVERFLOW.append((desc[:16].hex(), n))
     if flags & 0x0c:  # the sigmoid table
         nb = (2 * cout + 15) // 16 * 16
         if len(desc) >= 176 + nb + 8192:
@@ -253,3 +262,102 @@ def run_layer(desc, weights, x, x2=None, table=None):
     if flags & 0x10:
         y = maxpool(y, f['pool_k'][0], f['pool_s'][0])
     return y
+
+
+# ---- a whole network, as the runtime (libxmv200 nn.c) runs it ----
+
+def _tensor(pool, off, c, h, w):
+    p = pitch(w)
+    return pool[off:off + c * h * p].reshape(c, h, p)[:, :, :w]
+
+
+def run_model(m, planes):
+    """An XMV1 model (xmv1.Model) on u8 input planes (C, H, W): the
+    outputs, int8 (C, H, W) each, in the model's output order, exactly as
+    the runtime and the chip compute them."""
+    import struct as _s
+    scale, *mean = _s.unpack_from('<ffff', m.hdr, 0x100)
+    pool = np.zeros(m.pool, dtype=np.int8)
+    outbufs = {}
+    segs = m.segments
+    layers = {}
+
+    def node(seg, k):
+        return segs[seg].layers[k]
+
+    def where(L):
+        """The buffer and offset a layer writes."""
+        if not L.tens3[2]:
+            return outbufs.setdefault(L.tens3[0], np.zeros(
+                L.dims[1] * L.dims[2] * pitch(L.dims[3]), dtype=np.int8)), 0
+        return pool, L.out_off
+
+    def write(L, y):
+        buf, off = where(L)
+        c, h, w = y.shape
+        p = pitch(w)
+        t = buf[off:off + c * h * p].reshape(c, h, p)
+        t[:, :, :w] = y
+
+    def read(L, c=None, h=None, w=None):
+        buf, off = where(L)
+        c = L.dims[1] if c is None else c
+        h = L.dims[2] if h is None else h
+        w = L.dims[3] if w is None else w
+        return _tensor(buf, off, c, h, w).copy()
+
+    table = None
+    for si, s in enumerate(segs):
+        for k, L in enumerate(s.layers):
+            if not L.dpu and L.op == 0:  # the input
+                fl = L.quant.fl
+                e = math.frexp(scale)[1] - 1
+                shift = e - fl
+                c, h, w = L.dims[1:]
+                x = planes.astype(np.int64) - np.array(
+                    [int(mean[min(i, 2)]) for i in range(c)])[:, None, None]
+                if shift > 0:
+                    x = (x + (1 << (shift - 1))) >> shift
+                elif shift < 0:
+                    x = x << (-shift)
+                write(L, np.clip(x, -128, 127).astype(np.int8))
+            elif L.dpu:
+                d = L.desc
+                f = fields(d)
+                src = node(*L.ins[0])
+                x = read(src, f['in_c'], f['in_h'], f['in_w'])
+                x2 = None
+                if d[0] & 0x80:
+                    x2 = read(node(*L.ins[1]), f['in_c'], f['in_h'],
+                              f['in_w'])
+                if d[0] & 0x0c:
+                    nb = (2 * L.dims[1] + 15) // 16 * 16
+                    if len(d) >= 176 + nb + 8192:
+                        table = d[176 + nb:176 + nb + 8192]
+                y = run_layer(d, L.weights, x, x2=x2, table=table)
+                write(L, y)
+            elif L.op == 200:  # upsample, nearest
+                fct = L.prm[0]
+                x = read(node(*L.ins[0][:2]))
+                write(L, x.repeat(fct, axis=1).repeat(fct, axis=2))
+            elif L.op == 201:  # max pool, padding never wins
+                kk, st, pd = L.prm[:3]
+                x = read(node(*L.ins[0][:2])).astype(np.int16)
+                c, h, w = x.shape
+                xp = np.full((c, h + 2 * pd, w + 2 * pd), -129, np.int16)
+                xp[:, pd:pd + h, pd:pd + w] = x
+                ho, wo = L.dims[2], L.dims[3]
+                y = np.full((c, ho, wo), -129, np.int16)
+                for i in range(kk):
+                    for j in range(kk):
+                        y = np.maximum(y, xp[:, i:i + st * ho:st,
+                                             j:j + st * wo:st])
+                write(L, y.astype(np.int8))
+            else:
+                raise NotImplementedError('CPU op %d' % L.op)
+    res = []
+    for _, t in m.outputs:
+        for L in m.layers():
+            if L.tens3[0] == t.tail and not L.tens3[2]:
+                res.append(read(L))
+    return res
