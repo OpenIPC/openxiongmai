@@ -176,6 +176,8 @@ def encode(s):
     put(5, 'H', cin_g)
     put(7, 'H', cout_g)
     d[9] = (ph & 15) | (pw & 15) << 4
+    if not 1 <= groups <= 255:
+        raise ValueError('groups %d: one byte holds them' % groups)
     d[10] = groups
     d[12], d[13], d[14], d[15] = twi, thi, step_w, step_h
     put(16, 'I', ADDR_IN)
@@ -237,6 +239,11 @@ def encode(s):
         put(base + 8, 'I', plane)
         put(base + 12, 'I', in_pitch * k)
     if s.kind == 'add':
+        # the second input is shifted left to the first's fixed point,
+        # by a 4-bit count
+        if not 0 <= s.fl_in - s.fl_in1 <= 15:
+            raise ValueError('add: fixed points %d and %d, the second must '
+                             'be the first less 0..15' % (s.fl_in, s.fl_in1))
         d[171] = (s.fl_out - fl_acc) & 0x1f
         d[175] = ((s.fl_in - s.fl_in1) & 15) << 4
     else:

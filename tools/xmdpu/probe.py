@@ -112,12 +112,19 @@ class Camera:
         if r.returncode:
             raise RuntimeError(r.stderr)
 
-    def run(self, jobs):
+    def run(self, jobs, canary=None):
         """jobs: list of (name, model, input u8 array (c, h, w)). Returns
-        {name: [output arrays (c, h, pitch) int8]} or {name: error}."""
-        d = os.path.join(self.local, self.sub)
+        {name: [output arrays (c, h, pitch) int8]} or {name: error}.
+
+        canary: (model, input, outputs hash), paths relative to the NFS
+        directory: run after every job, and res['_canary'][name] is True
+        while it still gives its known outputs. A layer the accelerator
+        cannot run can leave it computing wrong from then on (seen: every
+        later model's outputs changed run to run until a reboot), so a
+        probe after one that broke the canary measures nothing."""
+        d = os.path.realpath(os.path.join(self.local, self.sub))
         # only ever the probe's own directory under the NFS export
-        if not self.sub or not d.startswith(self.local + '/'):
+        if not d.startswith(os.path.realpath(self.local) + os.sep):
             raise ValueError('refusing to clear ' + d)
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
@@ -128,15 +135,23 @@ class Camera:
                 os.path.join(d, name + '.in'))
             os.makedirs(os.path.join(d, name), exist_ok=True)
             names.append(name)
+        check = ''
+        if canary:
+            check = '../xmv200-nn -n 1 ../%s ../%s | grep -o "outputs ' \
+                    '[0-9a-f]*" > $n.canary 2>&1; ' % canary[:2]
         script = 'cd %s/%s && for n in %s; do ../xmv200-nn -n 1 -d $n ' \
-                 '$n.dpu $n.in > $n.log 2>&1 || echo FAIL $n; done; ' \
-                 'dmesg | tail -3' % (self.mount, self.sub, ' '.join(names))
+                 '$n.dpu $n.in > $n.log 2>&1 || echo FAIL $n; %sdone; ' \
+                 'dmesg | tail -3' % (self.mount, self.sub, ' '.join(names),
+                                      check)
         r = self.ssh(script, timeout=60 + 30 * len(names))
         res = {}
         for name, m, x in jobs:
             outs = []
             for _, t in m.outputs:
-                p = os.path.join(d, name, t.name + '.bin')
+                # as tools/xmv200-nn names the file: [A-Za-z0-9_-], else _
+                fn = ''.join(ch if ch.isalnum() or ch in '_-' else '_'
+                             for ch in t.name)
+                p = os.path.join(d, name, fn + '.bin')
                 if not os.path.exists(p):
                     outs = open(os.path.join(d, name + '.log')).read() \
                         if os.path.exists(os.path.join(d, name + '.log')) \
@@ -147,4 +162,10 @@ class Camera:
                     c, h, pitch(w)))
             res[name] = outs
         res['_dmesg'] = r.stdout + r.stderr
+        if canary:
+            res['_canary'] = {}
+            for name in names:
+                p = os.path.join(d, name + '.canary')
+                got = open(p).read().split() if os.path.exists(p) else []
+                res['_canary'][name] = got == ['outputs', canary[2]]
         return res

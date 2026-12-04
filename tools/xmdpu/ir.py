@@ -53,6 +53,34 @@ class Graph:
         return [o for o in self.ops if t in o.ins]
 
 
+def _s(v):
+    return v.decode() if isinstance(v, bytes) else v
+
+
+def check_auto_pad(n, attr):
+    if _s(attr(n, 'auto_pad', 'NOTSET')) not in ('NOTSET', 'VALID'):
+        raise ValueError('%s: auto_pad: give the pads' % n.name)
+
+
+def nearest_is_repeat(ctm, mode, f):
+    """Whether ONNX's nearest Resize by integer factor f, with this
+    coordinate transformation and rounding, picks source pixel x // f for
+    output pixel x -- what the runtime's upsample does."""
+    import math
+    rnd = {'floor': math.floor, 'ceil': math.ceil,
+           'round_prefer_floor': lambda v: math.ceil(v - 0.5),
+           'round_prefer_ceil': lambda v: math.floor(v + 0.5)}.get(mode)
+    tr = {'asymmetric': lambda x: x / f,
+          'half_pixel': lambda x: (x + 0.5) / f - 0.5,
+          'pytorch_half_pixel': lambda x: (x + 0.5) / f - 0.5,
+          'tf_half_pixel_for_nn': lambda x: (x + 0.5) / f}.get(ctm)
+    if rnd is None or tr is None:
+        return False
+    n = 8  # source pixels
+    return all(min(max(rnd(tr(x)), 0), n - 1) == x // f
+               for x in range(n * f))
+
+
 def load(path):
     import onnx
     from onnx import numpy_helper, shape_inference
@@ -92,14 +120,22 @@ def load(path):
             k = attr(n, 'kernel_shape')
             st = attr(n, 'strides', [1, 1])
             pads = attr(n, 'pads', [0, 0, 0, 0])
+            # the accelerator's kernels and strides are square: anything
+            # else was seen to hang it or leave it computing wrong
             if k[0] != k[1] or st[0] != st[1] or len(set(pads)) != 1 or \
                     attr(n, 'dilations', [1, 1]) != [1, 1]:
                 raise ValueError('%s: only square kernels, equal strides '
                                  'and pads' % n.name)
+            check_auto_pad(n, attr)
+            groups = attr(n, 'group', 1)
+            if groups > 1 and not (groups == w.shape[0] and w.shape[1] == 1):
+                raise ValueError('%s: of grouped convolutions only '
+                                 'depthwise ones (a channel in, one out)'
+                                 % n.name)
             op = Op('conv', n.name or n.output[0], [n.input[0]], n.output[0],
                     w=w, b=b,
                     k=k[0], s=st[0], pad=pads[0],
-                    groups=attr(n, 'group', 1), pre=n.output[0])
+                    groups=groups, pre=n.output[0])
             u = users.get(n.output[0], [])
             if len(u) == 1 and u[0].op_type in ('LeakyRelu', 'Relu',
                                                 'Sigmoid'):
@@ -121,6 +157,12 @@ def load(path):
             k = attr(n, 'kernel_shape')
             st = attr(n, 'strides', [1, 1])
             pads = attr(n, 'pads', [0, 0, 0, 0])
+            if k[0] != k[1] or st[0] != st[1] or len(set(pads)) != 1 or \
+                    attr(n, 'dilations', [1, 1]) != [1, 1] or \
+                    attr(n, 'ceil_mode', 0):
+                raise ValueError('%s: only square pooling, equal strides '
+                                 'and pads, floor' % n.name)
+            check_auto_pad(n, attr)
             ops.append(Op('maxpool', n.name, [n.input[0]], n.output[0],
                           k=k[0], s=st[0], pad=pads[0]))
         elif t == 'Resize':
@@ -130,8 +172,14 @@ def load(path):
                 if v is not None and v.size == 4:
                     sc = v
             if attr(n, 'mode', b'nearest') not in (b'nearest', 'nearest') or \
-                    sc is None or sc[2] != sc[3] or sc[2] != int(sc[2]):
-                raise ValueError('%s: only nearest, integer factors' % n.name)
+                    sc is None or sc[2] != sc[3] or sc[2] != int(sc[2]) or \
+                    sc[0] != 1 or sc[1] != 1 or not nearest_is_repeat(
+                        _s(attr(n, 'coordinate_transformation_mode',
+                                b'half_pixel')),
+                        _s(attr(n, 'nearest_mode', b'round_prefer_floor')),
+                        int(sc[2])):
+                raise ValueError('%s: only nearest, integer factors, each '
+                                 'pixel repeated' % n.name)
             ops.append(Op('upsample', n.name, [n.input[0]], n.output[0],
                           factor=int(sc[2])))
         else:

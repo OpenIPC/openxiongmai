@@ -254,7 +254,7 @@ def plan_memory(g, steps, outputs):
     return out, top
 
 
-def compile_graph(g, stats, order='bgr', fixed=None):
+def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
     first_conv_fold(g, order)
     # the folded weights change the first layers' ranges: re-measured by
     # the caller passing stats of the folded graph is not needed, since the
@@ -262,6 +262,24 @@ def compile_graph(g, stats, order='bgr', fixed=None):
     fls, flw = quantize(g, stats, fixed=fixed)
     steps = [o for o in g.ops if o.kind != 'concat']
     outputs = set(g.outputs)
+    # A concat is its inputs written side by side in one region, which
+    # the accelerator's layers read as one tensor. A model output has its
+    # own buffer, so it can be neither a concat nor one's input; and the
+    # CPU layers take a whole tensor written by one layer.
+    for o in g.ops:
+        if o.kind != 'concat':
+            continue
+        if o.out in outputs:
+            raise ValueError('%s: a concat cannot be a model output' % o.out)
+        for t in o.ins:
+            if t in outputs:
+                raise ValueError('%s: a model output cannot also be a '
+                                 'concat\'s input' % t)
+    for o in steps:
+        p = g.producer(o.ins[0])
+        if o.kind in ('upsample', 'maxpool') and p is not None and \
+                p.kind == 'concat' and len(p.ins) > 1:
+            raise ValueError('%s: a CPU layer on a concat' % o.name)
     offs, pool = plan_memory(g, steps, outputs)
     tables = {}
 
@@ -398,7 +416,7 @@ def compile_graph(g, stats, order='bgr', fixed=None):
                                        xmv1.Quant(0, 0, fls[t]),
                                        L.tens3[0])))
     import probe
-    hdr = probe.header(name='yolov8n', scale=1.0, mean=0.0)
+    hdr = probe.header(name=name, scale=1.0, mean=0.0)
     return xmv1.Model(pool=max(pool, ALIGN), hdr=hdr, inputs=[(0, tin)],
                       outputs=outs, segments=segments), fls, flw
 
@@ -442,7 +460,9 @@ def main():
     # the input as the chip has it: u8 pixels, not pixels / 255
     stats[g.input] = (255.0, 255.0)
     fixed = {k: int(v) for k, v in (f.split('=') for f in a.fl)}
-    m, fls, flw = compile_graph(g, stats, a.input_order, fixed)
+    m, fls, flw = compile_graph(
+        g, stats, a.input_order, fixed,
+        name=os.path.splitext(os.path.basename(a.onnx))[0])
     data = xmv1.write(m)
     open(a.out, 'wb').write(data)
     nd = sum(1 for L in m.layers() if L.dpu)

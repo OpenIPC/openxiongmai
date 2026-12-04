@@ -60,8 +60,26 @@ def iou(a, b):
 
 
 def unmatched(ref, other):
-    return [r for r in ref if r[4] >= PASS_SCORE and not any(
-        o[5] == r[5] and iou(o, r) >= PASS_IOU for o in other)]
+    """ref's detections at PASS_SCORE or above with no counterpart in
+    other: the same class, overlapping by PASS_IOU, each counterpart
+    taken once, best scores first."""
+    used = set()
+    miss = []
+    for r in sorted(ref, key=lambda d: -d[4]):
+        if r[4] < PASS_SCORE:
+            continue
+        best, bi = None, 0.0
+        for i, o in enumerate(other):
+            if i in used or o[5] != r[5]:
+                continue
+            v = iou(o, r)
+            if v >= PASS_IOU and v > bi:
+                best, bi = i, v
+        if best is None:
+            miss.append(r)
+        else:
+            used.add(best)
+    return miss
 
 
 def main():

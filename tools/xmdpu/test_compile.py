@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The compiler on a small network with every operation it takes: 3x3
-stride-1 and stride-2 convolutions with LeakyReLU, 1x1 convolutions, an
-add, SPPF's max pooling, nearest upsampling and concats, and two plain
-output convolutions. Builds the ONNX in memory, compiles it with random
+stride-1 and stride-2 convolutions with LeakyReLU, depthwise ones at
+both strides, 1x1 convolutions, an add, SPPF's max pooling, nearest
+upsampling and concats, and two plain output convolutions. Builds the ONNX in memory, compiles it with random
 calibration pictures, and checks that
 
   - the file reads and writes back to the same bytes (xmv1.py),
@@ -34,17 +34,17 @@ def build(path, rng):
     nodes, inits = [], []
     shapes = {'images': (3, H, W)}
 
-    def conv(x, cout, k, s, name, act=True):
+    def conv(x, cout, k, s, name, act=True, groups=1):
         cin = shapes[x][0]
-        w = (rng.standard_normal((cout, cin, k, k)) /
-             np.sqrt(cin * k * k)).astype(np.float32)
+        w = (rng.standard_normal((cout, cin // groups, k, k)) /
+             np.sqrt(cin // groups * k * k)).astype(np.float32)
         b = (rng.standard_normal(cout) * 0.1).astype(np.float32)
         inits.append(numpy_helper.from_array(w, name + '.w'))
         inits.append(numpy_helper.from_array(b, name + '.b'))
         o = name + '.conv'
         nodes.append(helper.make_node('Conv', [x, name + '.w', name + '.b'],
                                       [o], kernel_shape=[k, k],
-                                      strides=[s, s],
+                                      strides=[s, s], group=groups,
                                       pads=[k // 2] * 4))
         h, w_ = shapes[x][1:]
         shapes[o] = (cout, (h + 2 * (k // 2) - k) // s + 1,
@@ -58,6 +58,12 @@ def build(path, rng):
 
     x0 = conv('images', 16, 3, 2, 'c0')                 # 32x48
     x1 = conv(x0, 32, 3, 2, 'c1')                       # 16x24
+    x1 = conv(x1, 32, 3, 1, 'dw1', groups=32)           # depthwise
+    dw2 = conv(x0, 16, 3, 2, 'dw2', groups=16)          # depthwise, stride 2
+    nodes.append(helper.make_node('Concat', ['dw1.act', dw2], ['cat_dw'],
+                                  axis=1))
+    shapes['cat_dw'] = (48, 16, 24)
+    x1 = conv('cat_dw', 32, 1, 1, 'c1b')
     a = conv(x1, 16, 1, 1, 'c2a')
     b = conv(x1, 16, 1, 1, 'c2b')
     m = conv(b, 16, 3, 1, 'm0')

@@ -61,14 +61,18 @@ def unpack_weights(blob, cin, cout, kh, kw, groups=1):
     w = np.zeros((cout, cig, kh, kw), dtype=np.int8)
     at = 0
     if groups > 1:
-        # a grouped layer: each group a 1-in 1-out conv (pairs, 1x1 rows of 3)
+        # depthwise: each group laid out as a 1-in 1-out layer of its own,
+        # the output padded to a pair (and a 1x1's input to a slot of 3)
+        if cig != 1 or cout != groups:
+            raise NotImplementedError('grouped, not depthwise')
         for g in range(groups):
             if kh == 1 and kw == 1:
-                # one oc pair, one slot of 3 input channels
                 w[g, 0, 0, 0] = b[at]
                 at += 6
             else:
-                raise NotImplementedError('grouped kxk')
+                for y in range(kh):
+                    w[g, 0, y] = b[at:at + kw]
+                    at += 2 * kw
         return w
     for g0 in range(0, cout, 16):
         n = min(16, cout - g0)
@@ -103,8 +107,15 @@ def pack_weights(w, groups=1):
     cout, cig, kh, kw = w.shape
     out = bytearray()
     if groups > 1:
+        if cig != 1 or cout != groups:
+            raise NotImplementedError('grouped, not depthwise')
         for g in range(groups):
-            out += bytes([w[g, 0, 0, 0] & 0xff, 0, 0, 0, 0, 0])
+            if kh == 1 and kw == 1:
+                out += bytes([int(w[g, 0, 0, 0]) & 0xff, 0, 0, 0, 0, 0])
+            else:
+                for y in range(kh):
+                    out += bytes(int(v) & 0xff for v in w[g, 0, y])
+                    out += bytes(kw)
         return bytes(out)
     cin = cig
     for g0 in range(0, cout, 16):
