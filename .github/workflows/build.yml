@@ -107,6 +107,10 @@ jobs:
             echo "xmv200-test is not static" >&2; exit 1
           fi
           echo "::endgroup::"
+          echo "::group::tools/xmv200-nn"
+          make -C tools/xmv200-nn CROSS_COMPILE="$CROSS_COMPILE"
+          ${CROSS_COMPILE}readelf -h tools/xmv200-nn/xmv200-nn | grep -q 'Machine:.*ARM'
+          echo "::endgroup::"
           echo "::group::tools/xm-rgn-test"
           make -C tools/xm-rgn-test CROSS_COMPILE="$CROSS_COMPILE"
           ${CROSS_COMPILE}readelf -h tools/xm-rgn-test/xm-rgn-test | grep -q 'Machine:.*ARM'

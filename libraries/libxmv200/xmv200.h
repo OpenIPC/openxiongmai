@@ -405,6 +405,32 @@ int xmv200_md_get(int sensor, struct xmv200_md_state *s);
 int xmv200_bd_set(int sensor, int enable, int level);
 int xmv200_bd_get(int sensor);
 
+/* The CNN accelerator (/dev/nn) running a compiled network, a .dpu file
+ * (XMV1): see nn.c. Its input is u8 planes (one or three) of the network's
+ * size; the outputs are int8 tensors, planar, each row pitch bytes, a value
+ * q * 2^-fl. A run waits for the accelerator. */
+#define XMV200_NN_OUTPUTS 8
+struct xmv200_nn_tensor {
+  char name[64];
+  uint32_t c, h, w, pitch;
+  int fl;
+  const int8_t *data;
+};
+struct xmv200_nn;
+int xmv200_nn_open(struct xmv200_nn **nn, const char *path);
+void xmv200_nn_close(struct xmv200_nn *nn);
+void xmv200_nn_input_shape(const struct xmv200_nn *nn, uint32_t *c,
+                           uint32_t *h, uint32_t *w);
+int xmv200_nn_run(struct xmv200_nn *nn, const uint8_t *const *planes,
+                  uint32_t stride);
+int xmv200_nn_outputs(const struct xmv200_nn *nn);
+const struct xmv200_nn_tensor *xmv200_nn_output(const struct xmv200_nn *nn,
+                                                int i);
+/* bring-up: the segments up to last only, and the work area */
+int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,
+                        uint32_t stride, int last);
+const int8_t *xmv200_nn_pool(const struct xmv200_nn *nn, uint32_t *size);
+
 #ifdef __cplusplus
 }
 #endif

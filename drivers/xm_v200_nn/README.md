@@ -12,3 +12,9 @@
 The accelerator is at 0x21200000 on the XM530V200 and 0x21500000 on the others, IRQ 75; `/proc/umap/cnn` shows its first registers. Build with `NN_CHIP=v200` (XM530V200), `xm533` or `xm535` (XM535D1/D2/W1). The XM533's driver tells waiters apart by process as well as handle.
 
 Unlike `nn.ko`, the driver starts one queued command per interrupt (`nn.ko` starts every queued one, each over the last), works without the reset ioctl first (the XM530V200's and XM535's `nn.ko` oops on a submit before it), and a query without `wait` on the XM533 no longer leaves a waiter behind (the XM533's `nn.ko` locks up on the next interrupt).
+
+## User space
+
+`libraries/libxmv200/nn.c` (`xmv200_nn_*` in `xmv200.h`) runs a network compiled for the accelerator, a `.dpu` file (magic `XMV1`), on this driver. The file is the accelerator's program: per layer a 176-byte register image (then the int16 biases, and a sigmoid's int16 table) and the int8 weights, with every tensor's place in one work area decided by the vendor's compiler. The library loads it into MMZ as it is, writes each layer's input, output and weight addresses into its register image (+16, +75 and +40; an element-wise add takes its inputs at +120 and +136 and its output at +152), and submits each run of consecutive accelerator layers as one command: `0x1034, 5, layers | first image's length / 16 << 8, its bias length / 16, the first image's address, handle`. The layers between those runs that the accelerator has no operation for (a grouped transposed convolution, a crop) and the input's conversion to int8 run on the CPU.
+
+`tools/xmv200-nn` runs one on a picture. On the XM530V200 the vendor's person detector (`pd_s_d1_xmdpu1_0.dpu`, 3x240x640, planes B, G, R) takes about 95 ms a picture, four commands, with the same outputs every run.
