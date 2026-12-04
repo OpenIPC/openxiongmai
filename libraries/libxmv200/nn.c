@@ -19,6 +19,7 @@
  * q * 2^-fl.
  */
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,7 @@ struct xmv200_nn {
   uint32_t in_c, in_h, in_w, in_off;
   int in_fl;
   float in_scale, in_mean[3];
+  int in_shift, in_mean_i[3]; /* q = (pix - mean) >> shift (<< -shift) */
   uint8_t *file; /* the file: the CPU layers' constants */
   int fd;
   uint32_t handle;
@@ -201,18 +203,37 @@ static uint32_t pitch_of(uint32_t w) { return (w + 15) & ~15u; }
 
 static uint32_t op_params(uint32_t op) {
   switch (op) {
-  case 1: case 2: case 3:
+  case 1:
+  case 2:
+  case 3:
     return 8;
-  case 7: case 8: case 9: case 10: case 11: case 12: case 35: case 36:
+  case 7:
+  case 8:
+  case 9:
+  case 10:
+  case 11:
+  case 12:
+  case 35:
+  case 36:
   case 101:
     return 13;
-  case 17: case 102: case 105:
+  case 17:
+  case 102:
+  case 105:
     return 10;
-  case 18: case 19: case 24: case 25: case 30:
+  case 18:
+  case 19:
+  case 24:
+  case 25:
+  case 30:
     return 1;
-  case 21: case 22:
+  case 21:
+  case 22:
     return 4;
-  case 29: case 107: case 108: case 109:
+  case 29:
+  case 107:
+  case 108:
+  case 109:
     return 2;
   default:
     return ~0u; /* variable or unknown */
@@ -445,6 +466,98 @@ static struct nn_node *src_of(struct xmv200_nn *nn, const struct nn_node *n,
   return &nn->node[nn->seg[n->in[k].seg].first + (int)n->in[k].node];
 }
 
+static int shape_ok(const struct nn_node *n) {
+  return n->c >= 1 && n->c <= 4096 && n->h >= 1 && n->h <= 4096 &&
+         n->w >= 1 && n->w <= 4096 && n->fl >= -15 && n->fl <= 15;
+}
+
+static uint64_t bytes_of(uint32_t c, uint32_t h, uint32_t w) {
+  return (uint64_t)c * h * pitch_of(w);
+}
+
+/* What the file says is taken only where this library can run it as said:
+ * every tensor inside the work area (or matching its output buffer), every
+ * layer with the inputs its operation reads, the CPU layers' parameters
+ * the ones implemented, and the input's scale a power of two with a whole
+ * mean, which the integer conversion is exact for. */
+static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
+  int e;
+
+  if (!isfinite(nn->in_scale) || nn->in_scale <= 0 ||
+      frexpf(nn->in_scale, &e) != 0.5f || e - 1 < -8 || e - 1 > 8)
+    return -1;
+  nn->in_shift = (e - 1) - nn->in_fl;
+  if (nn->in_shift < -7 || nn->in_shift > 7)
+    return -1;
+  for (uint32_t c = 0; c < nn->in_c; c++) {
+    const float m = nn->in_mean[c];
+
+    if (!isfinite(m) || m != floorf(m) || m < 0 || m > 255)
+      return -1;
+    nn->in_mean_i[c] = (int)m;
+  }
+  for (int i = 0; i < nn->n_node; i++) {
+    struct nn_node *n = &nn->node[i];
+
+    if (!shape_ok(n))
+      return -1;
+    if (n->output >= 0) {
+      const struct xmv200_nn_tensor *t = &nn->out[n->output];
+
+      if (t->c != n->c || t->h != n->h || t->w != n->w || t->fl != n->fl)
+        return -1;
+    } else if (!n->internal ||
+               n->out_off + bytes_of(n->c, n->h, n->w) > pool) {
+      return -1;
+    }
+    for (int k = 0; k < n->n_in; k++)
+      if (!shape_ok(src_of(nn, n, k)))
+        return -1;
+    if (n->dpu) {
+      if (n->n_in != (file[n->desc_off] & D_IS_ADD ? 2 : 1))
+        return -1;
+      continue;
+    }
+    switch (n->op) {
+    case OP_INPUT:
+      if (n->n_in || n->c != nn->in_c || n->h != nn->in_h ||
+          n->w != nn->in_w || n->fl != nn->in_fl)
+        return -1;
+      break;
+    case OP_DECONV: {
+      const struct nn_node *s;
+      int sh;
+
+      if (n->n_in != 1)
+        return -1;
+      s = src_of(nn, n, 0);
+      sh = s->fl + n->wts.fl - n->fl;
+      if (n->n_prm < 6 || n->prm[0] != 4 || n->prm[1] != 4 ||
+          n->prm[2] != 2 || n->prm[3] != 2 || n->prm[4] != 1 ||
+          n->prm[5] != 1 || n->c != s->c || sh < 1 || sh > 15 ||
+          n->wts.len < 16 * n->c || n->bias.len < 2 * n->c ||
+          n->h > 2 * s->h || n->w > 2 * s->w)
+        return -1;
+      break;
+    }
+    case OP_CROP: {
+      const struct nn_node *s;
+
+      if (n->n_in < 1)
+        return -1;
+      s = src_of(nn, n, 0);
+      /* bytes copied as they are: the same fixed point both sides */
+      if (n->c != s->c || n->h > s->h || n->w > s->w || n->fl != s->fl)
+        return -1;
+      break;
+    }
+    default:
+      return -1; /* no such CPU operation here */
+    }
+  }
+  return 0;
+}
+
 /* where a layer's output is, physical */
 static uint32_t out_phys(struct xmv200_nn *nn, const struct nn_node *n) {
   if (n->output >= 0)
@@ -528,7 +641,7 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
   if (parse(nn, file, (size_t)st.st_size))
     goto fail;
   memcpy(&pool, file + 4, 4);
-  if (!pool || pool > 64 << 20)
+  if (!pool || pool > 64 << 20 || validate(nn, file, pool))
     goto fail;
   if (xmv200_mmz_alloc(&nn->fw, "nn_fw", (uint32_t)st.st_size, 0) ||
       xmv200_mmz_alloc(&nn->pool, "nn_pool", pool, 0))
@@ -601,16 +714,11 @@ static int8_t sat8(int32_t v) {
 static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
                       uint32_t stride) {
   const uint32_t pitch = pitch_of(nn->in_w);
-  int shift = 0; /* right */
+  const int shift = nn->in_shift; /* right; validate() bounds it */
 
-  for (float s = nn->in_scale; s >= 2.0f; s /= 2.0f)
-    shift++;
-  for (float s = nn->in_scale; s > 0.0f && s < 1.0f; s *= 2.0f)
-    shift--;
-  shift -= nn->in_fl; /* q = v * 2^fl */
   for (uint32_t c = 0; c < nn->in_c; c++) {
     int8_t *dst = (int8_t *)nn->pool.virt + nn->in_off + c * nn->in_h * pitch;
-    const int mean = (int)nn->in_mean[c];
+    const int mean = nn->in_mean_i[c];
     int8_t row[2048];
 
     for (uint32_t y = 0; y < nn->in_h; y++) {
@@ -657,12 +765,24 @@ static int run_segment(struct xmv200_nn *nn, struct nn_seg *g) {
   cmd[5] = ++nn->handle;
   if (ioctl(nn->fd, NN_SUBMIT, cmd) < 0)
     return -1;
-  q[0] = 1;
-  q[1] = cmd[5];
-  q[2] = 0;
-  if (ioctl(nn->fd, NN_QUERY, q) < 0 || q[2] != 1)
-    return -1;
-  return 0;
+  /* A wait the driver reports done is checked without waiting: the
+   * XM530V200's driver also says done when a signal ends the wait early,
+   * with the command still running. A timeout is not done (and the driver
+   * resets the accelerator). */
+  for (int tries = 0; tries < 8; tries++) {
+    q[0] = 1;
+    q[1] = cmd[5];
+    q[2] = 0;
+    if (ioctl(nn->fd, NN_QUERY, q) < 0 || q[2] != 1)
+      return -1;
+    q[0] = 0;
+    q[2] = 0;
+    if (ioctl(nn->fd, NN_QUERY, q) < 0)
+      return -1;
+    if (q[2] == 1)
+      return 0;
+  }
+  return -1;
 }
 
 int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,

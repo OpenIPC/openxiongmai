@@ -34,11 +34,23 @@ static uint32_t fnv(const void *p, size_t n, uint32_t h) {
   return h;
 }
 
+/* name is the model's: only letters, digits, '-' and '_' of it reach the
+ * file's name, so it cannot leave dir */
 static void save(const char *dir, const char *name, const void *p, size_t n) {
-  char path[512];
+  char path[512], safe[64];
+  size_t k = 0;
   FILE *f;
 
-  snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+  for (; name[k] && k + 1 < sizeof(safe); k++) {
+    const char ch = name[k];
+
+    safe[k] = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '-'
+                  ? ch
+                  : '_';
+  }
+  safe[k] = 0;
+  snprintf(path, sizeof(path), "%s/%s.bin", dir, k ? safe : "out");
   f = fopen(path, "wb");
   if (!f || fwrite(p, 1, n, f) != n)
     perror(path);
@@ -114,8 +126,16 @@ static void persons(struct xmv200_nn *nn, float thr) {
   static struct box b[500];
   int n = 0;
 
-  if (!c1 || !b1 || !c2 || !b2)
-    return;
+  /* a box map of four channels over each score map's cells, rows alike,
+   * and fixed points a shift can take */
+  for (int s = 0; s < 2; s++) {
+    const struct xmv200_nn_tensor *c = s ? c2 : c1, *b = s ? b2 : b1;
+
+    if (!c || !b || c->c != 1 || b->c != 4 || b->h != c->h ||
+        b->w != c->w || b->pitch != c->pitch || c->fl < 0 || c->fl > 15 ||
+        b->fl < 0 || b->fl > 15)
+      return;
+  }
   n = decode(c1, b1, 8.0f, thr, b, n, 500);
   n = decode(c2, b2, 16.0f, thr, b, n, 500);
   qsort(b, (size_t)n, sizeof(b[0]), by_score);
@@ -141,13 +161,23 @@ int main(int argc, char **argv) {
 
   while ((opt = getopt(argc, argv, "n:u:d:t:")) != -1)
     switch (opt) {
-    case 'n': runs = atoi(optarg); break;
-    case 'u': last = atoi(optarg); break;
-    case 'd': dir = optarg; break;
-    case 't': thr = (float)atof(optarg); break;
-    default: goto usage;
+    case 'n':
+      runs = atoi(optarg);
+      break;
+    case 'u':
+      last = atoi(optarg);
+      break;
+    case 'd':
+      dir = optarg;
+      break;
+    case 't':
+      thr = (float)atof(optarg);
+      break;
+    default:
+      goto usage;
     }
-  if (argc - optind != 2)
+  /* no run, no outputs to look at: they are not cleared */
+  if (argc - optind != 2 || runs < 1)
     goto usage;
   if (xmv200_nn_open(&nn, argv[optind])) {
     fprintf(stderr, "%s: cannot load\n", argv[optind]);
