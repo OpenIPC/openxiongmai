@@ -141,10 +141,19 @@ def load(path):
                  shapes)
 
 
-def calibrate(path, graph, images):
-    """Every tensor's FP32 values over `images` (each 1x3xHxW float32):
-    returns {name: (absmax, p99.99 of |x|)} for the ops' outputs and the
-    convolutions' pre-activation tensors."""
+class Stats(dict):
+    """{tensor: (absmax, p99.99)}, plus, for choosing fixed points, the
+    squared error each candidate fixed point would give (err[t][fl]) and
+    each tensor's per-channel mean (mean[t])."""
+
+    def __init__(self):
+        super().__init__()
+        self.err = {}
+        self.mean = {}
+
+
+def calibrate(path, graph, images, candidates=4):
+    """Every tensor's FP32 values over `images` (each 1x3xHxW float32)."""
     import onnx
     import onnxruntime as ort
 
@@ -161,17 +170,34 @@ def calibrate(path, graph, images):
     sess = ort.InferenceSession(m.SerializeToString(),
                                 providers=['CPUExecutionProvider'])
     outs = [o.name for o in sess.get_outputs()]
-    acc = {}
+    st = Stats()
+    vals_all = []
     for x in images:
         vals = dict(zip(outs, sess.run(None, {graph.input: x})))
         vals[graph.input] = x
+        vals_all.append(vals)
         for n in names:
             v = np.abs(vals[n]).ravel()
             mx = float(v.max())
             p = float(np.percentile(v, 99.99))
-            a = acc.get(n)
-            acc[n] = (max(mx, a[0]), max(p, a[1])) if a else (mx, p)
-    return acc
+            a = st.get(n)
+            st[n] = (max(mx, a[0]), max(p, a[1])) if a else (mx, p)
+            c = vals[n][0].reshape(vals[n].shape[1], -1).mean(1)
+            st.mean[n] = st.mean.get(n, 0) + c / len(images)
+    # each fixed point from the largest range down: the squared error of
+    # rounding to it and clipping to int8
+    for n in names:
+        top = int(np.floor(np.log2(127.0 / max(st[n][0], 1e-12))))
+        st.err[n] = {}
+        for k in range(candidates):
+            fl = top + k
+            e = 0.0
+            for vals in vals_all:
+                v = vals[n].ravel()
+                q = np.clip(np.round(v * 2.0 ** fl), -128, 127) * 2.0 ** -fl
+                e += float(((q - v) ** 2).sum())
+            st.err[n][fl] = e
+    return st
 
 
 def run_fp32(path, x):

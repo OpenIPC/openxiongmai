@@ -32,9 +32,12 @@ import ir
 import xmv1
 
 ACC_MAX = 32767
-ACC_MARGIN = 1.25  # the calibration's largest accumulator, times this, fits
+ACC_STAT = 0  # 0: the calibration's largest pre-activation; 1: p99.99
+ACC_MARGIN = 1.0  # the calibration's largest accumulator, times this, fits
 ALIGN = 4096  # work-area offsets
 LEAKY_M = 4  # a LeakyReLU table holds 16 * leaky(n)
+
+PERM = {'rgb': [0, 1, 2], 'bgr': [2, 1, 0]}
 
 # our CPU operations (libxmv200 nn.c), beside the vendor's numbering
 OP_INPUT = 0
@@ -77,17 +80,26 @@ class Groups:
         self.p[self.find(a)] = self.find(b)
 
 
-def quantize(g, stats, in_fl=-1):
-    """Fixed points: {tensor: fl}, {conv op name: fl_w}."""
+def quantize(g, stats, in_fl=-1, fixed=None):
+    """Fixed points: {tensor: fl}, {conv op name: fl_w}. `fixed` sets some
+    tensors' outright (a YOLOv8's class logits: only those near the
+    threshold matter, so a fine grid that clips the rest)."""
     grp = Groups()
     for o in g.ops:
         if o.kind in ('concat', 'upsample', 'maxpool'):
             for i in o.ins:
                 grp.union(i, o.out)
     want = {}
-    for t, (mx, _p) in stats.items():
-        want[t] = fl_for(mx)
+    err = getattr(stats, 'err', {})
+    for t, (mx, p) in stats.items():
+        # the fixed point with the least error on the calibration pictures
+        # (clipping a rare outlier can pay), else from the range
+        want[t] = min(err[t], key=err[t].get) if err.get(t) else fl_for(p)
     want[g.input] = in_fl
+    for t, f in (fixed or {}).items():
+        if t not in want:
+            raise ValueError('--fl: no tensor %s' % t)
+        want[t] = f
     fl = {}
     for t in want:
         r = grp.find(t)
@@ -113,12 +125,12 @@ def quantize(g, stats, in_fl=-1):
             if o.kind == 'conv':
                 fin = get(o.ins[0])
                 wmax = float(np.abs(o.w).max()) or 1.0
-                pre = stats[o.pre][0]
+                pre = stats[o.pre][ACC_STAT]
                 bmax = float(np.abs(o.b).max())
                 a = fl_for(pre * ACC_MARGIN, ACC_MAX)
                 if bmax > 0:
                     a = min(a, fl_for(bmax, ACC_MAX))
-                fw = min(fl_for(wmax), a - fin)
+                fw = min(best_weight_fl(o.w), a - fin)
                 flw[o.name] = fw
                 facc = fin + fw
                 if get(o.out) > facc:  # an output finer than the sums
@@ -130,10 +142,33 @@ def quantize(g, stats, in_fl=-1):
     return {t: get(t) for t in set(list(want) + [o.out for o in g.ops])}, flw
 
 
+def best_weight_fl(w, candidates=3):
+    """The weights' fixed point with the least squared error, from the one
+    that holds the largest weight down (clipping a rare large weight can
+    pay)."""
+    top = fl_for(float(np.abs(w).max()) or 1.0)
+    best, be = top, None
+    for fl in range(top, top + candidates):
+        q = np.clip(np.round(w * 2.0 ** fl), -127, 127) * 2.0 ** -fl
+        e = float(((q - w) ** 2).sum())
+        if be is None or e < be:
+            best, be = fl, e
+    return best
+
+
+def bias_correction(w, wq, fw, mean_in):
+    """What the quantized weights add on average to each output (their
+    error against the inputs' per-channel means), to take off the bias."""
+    if mean_in is None or len(mean_in) != w.shape[1]:
+        return np.zeros(w.shape[0], np.float32)
+    dw = (wq.astype(np.float64) * 2.0 ** -fw - w).sum(axis=(2, 3))
+    return (dw @ np.asarray(mean_in, np.float64)).astype(np.float32)
+
+
 def first_conv_fold(g, order):
     """The input is u8 pixels (fl -1 halves them): fold 1/255 and the
     camera's plane order into the convolutions that read it."""
-    perm = {'rgb': [0, 1, 2], 'bgr': [2, 1, 0]}[order]
+    perm = PERM[order]
     for o in g.ops:
         if g.input in o.ins:
             if o.kind != 'conv':
@@ -219,12 +254,12 @@ def plan_memory(g, steps, outputs):
     return out, top
 
 
-def compile_graph(g, stats, order='bgr'):
+def compile_graph(g, stats, order='bgr', fixed=None):
     first_conv_fold(g, order)
     # the folded weights change the first layers' ranges: re-measured by
     # the caller passing stats of the folded graph is not needed, since the
     # fold only rescales the input (u8 pixels against pixels / 255)
-    fls, flw = quantize(g, stats)
+    fls, flw = quantize(g, stats, fixed=fixed)
     steps = [o for o in g.ops if o.kind != 'concat']
     outputs = set(g.outputs)
     offs, pool = plan_memory(g, steps, outputs)
@@ -273,7 +308,14 @@ def compile_graph(g, stats, order='bgr'):
                 facc = fin + fw
                 wq = np.clip(np.round(o.w * 2.0 ** fw), -127, 127).astype(
                     np.int8)
-                bq = np.clip(np.round(o.b * 2.0 ** facc), -32768,
+                mean_in = getattr(stats, 'mean', {}).get(o.ins[0])
+                if mean_in is not None and o.ins[0] == g.input:
+                    mean_in = mean_in * 255.0  # the chip's input is pixels
+                if mean_in is not None:
+                    mean_in = mean_in[PERM[order]] if o.ins[0] == g.input \
+                        else mean_in
+                b = o.b - bias_correction(o.w, wq, fw, mean_in)
+                bq = np.clip(np.round(b * 2.0 ** facc), -32768,
                              32767).astype(np.int16)
                 sp = desc.LayerSpec(
                     kind='conv', in_w=wi, in_h=hi, cin=ci, cout=c, kw=o.k,
@@ -390,17 +432,17 @@ def main():
     ap.add_argument('calib')
     ap.add_argument('out')
     ap.add_argument('--input-order', default='bgr')
+    ap.add_argument('--fl', action='append', default=[],
+                    help='NAME=FL: a tensor\'s fixed point, outright')
     a = ap.parse_args()
     g = ir.load(a.onnx)
     c, h, w = g.in_shape
     imgs = load_images(sorted(glob.glob(os.path.join(a.calib, '*'))), h, w)
     stats = ir.calibrate(a.onnx, g, imgs)
-    # ranges from the 99.99th percentile: a rare value clipped costs less
-    # than a bit of resolution everywhere (measured on the eval pictures)
-    stats = {k: (v[1], v[1]) for k, v in stats.items()}
     # the input as the chip has it: u8 pixels, not pixels / 255
     stats[g.input] = (255.0, 255.0)
-    m, fls, flw = compile_graph(g, stats, a.input_order)
+    fixed = {k: int(v) for k, v in (f.split('=') for f in a.fl)}
+    m, fls, flw = compile_graph(g, stats, a.input_order, fixed)
     data = xmv1.write(m)
     open(a.out, 'wb').write(data)
     nd = sum(1 for L in m.layers() if L.dpu)

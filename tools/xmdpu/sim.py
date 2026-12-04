@@ -271,7 +271,7 @@ def _tensor(pool, off, c, h, w):
     return pool[off:off + c * h * p].reshape(c, h, p)[:, :, :w]
 
 
-def run_model(m, planes):
+def run_model(m, planes, trace=None):
     """An XMV1 model (xmv1.Model) on u8 input planes (C, H, W): the
     outputs, int8 (C, H, W) each, in the model's output order, exactly as
     the runtime and the chip compute them."""
@@ -293,6 +293,8 @@ def run_model(m, planes):
         return pool, L.out_off
 
     def write(L, y):
+        if trace is not None:
+            trace[L.name] = y.copy()
         buf, off = where(L)
         c, h, w = y.shape
         p = pitch(w)
