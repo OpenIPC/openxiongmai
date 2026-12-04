@@ -257,7 +257,9 @@ class Stats(dict):
 
 
 def calibrate(path, graph, images, candidates=4):
-    """Every tensor's FP32 values over `images` (each 1x3xHxW float32)."""
+    """Every tensor's FP32 values over `images`, walked twice: a sized
+    iterable of 1x3xHxW float32 pictures (compile.Pictures reads them one
+    at a time)."""
     import onnx
     import onnxruntime as ort
 

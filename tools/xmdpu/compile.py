@@ -176,8 +176,9 @@ def bias_correction(w, wq, fw, mean_in):
 
 
 def input_fl(mean):
-    """pixel - mean in int8 as it is, or halved where it needs nine bits."""
-    return 0 if 127 <= mean <= 128 else -1
+    """pixel - mean in int8 as it is, or halved where it needs nine bits:
+    only a mean of 128 keeps every pixel's within -128..127."""
+    return 0 if mean == 128 else -1
 
 
 def first_conv_fold(g, order, std):
@@ -269,11 +270,27 @@ def plan_memory(g, steps, outputs):
     return out, top
 
 
+def cpu_limits(name, kind, prm):
+    """What nn.c's validate() takes of a CPU operation's parameters: refuse
+    here a file the runtime would refuse to load."""
+    lim = {'upsample': [(1, 8)],
+           'maxpool': [(1, 15), (1, 15), (0, max(prm[0] - 1, 0))],
+           'slice': [None, None, (1, 64)],
+           'pad': [(0, 64), (0, 64)],
+           'avgpool': [(1, 16)] * 4}[kind]
+    for v, r in zip(prm, lim):
+        if r and not r[0] <= v <= r[1]:
+            raise ValueError('%s: %s %s, the runtime takes %d..%d'
+                             % (name, kind, prm, r[0], r[1]))
+
+
 def compile_graph(g, stats, order='bgr', fixed=None, name='model',
                   norm=(0.0, 255.0)):
     mean, std = norm
-    if mean != int(mean) or not 0 <= mean <= 255 or std <= 0:
+    if mean != int(mean) or not 0 <= mean <= 255:
         raise ValueError('input mean %g: an integer 0..255' % mean)
+    if not std > 0:
+        raise ValueError('input std %g: must be positive' % std)
     fin0 = input_fl(mean)
     first_conv_fold(g, order, std)
     # the fold only rescales the input (pixel - mean against FP32's
@@ -400,12 +417,14 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model',
             elif o.kind == 'upsample':
                 L.op = OP_UPSAMPLE
                 L.prm = [o.factor]
+                cpu_limits(o.out, o.kind, L.prm)
                 L.ins = [src_ref(o.ins[0]) + (0,)]
                 L.n2, L.f180 = 1, 1
                 specs.append((L, None))
             elif o.kind == 'maxpool':
                 L.op = OP_MAXPOOL
                 L.prm = [o.k, o.s, o.pad]
+                cpu_limits(o.out, o.kind, L.prm)
                 L.ins = [src_ref(o.ins[0]) + (0,)]
                 L.n2, L.f180 = 1, 1
                 specs.append((L, None))
@@ -413,6 +432,7 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model',
                 L.op = {'slice': OP_SLICE, 'pad': OP_PAD,
                         'avgpool': OP_AVGPOOL}[o.kind]
                 L.prm = list(o.prm[:2]) if o.kind == 'pad' else list(o.prm)
+                cpu_limits(o.out, o.kind, L.prm)
                 L.ins = [src_ref(o.ins[0]) + (0,)]
                 L.n2, L.f180 = 1, 1
                 specs.append((L, None))
@@ -483,8 +503,19 @@ def normalise(pix, norm):
     return ((pix.astype(np.float32) - mean) / std)[None]
 
 
-def load_images(paths, h, w, norm=(0.0, 255.0)):
-    return [normalise(load_pixels(p, h, w), norm) for p in paths]
+class Pictures:
+    """Calibration pictures as the FP32 network takes them, read one at a
+    time each pass, so memory does not grow with how many there are."""
+
+    def __init__(self, paths, h, w, norm=(0.0, 255.0)):
+        self.paths, self.h, self.w, self.norm = list(paths), h, w, norm
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __iter__(self):
+        for p in self.paths:
+            yield normalise(load_pixels(p, self.h, self.w), self.norm)
 
 
 def parse_norm(v):
@@ -506,8 +537,8 @@ def main():
     a = ap.parse_args()
     g = ir.load(a.onnx)
     c, h, w = g.in_shape
-    imgs = load_images(sorted(glob.glob(os.path.join(a.calib, '*'))), h, w,
-                       a.input_norm)
+    imgs = Pictures(sorted(glob.glob(os.path.join(a.calib, '*'))), h, w,
+                    a.input_norm)
     stats = ir.calibrate(a.onnx, g, imgs)
     # the input as the chip has it: pixel - mean
     r = max(a.input_norm[0], 255 - a.input_norm[0])
