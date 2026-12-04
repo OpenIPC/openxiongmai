@@ -101,8 +101,9 @@ for _ops, _n in (((1, 2, 3), 8), ((7, 8, 9, 10, 11, 12, 35, 36, 101), 13),
                  ((17, 102, 105), 10), ((18, 19, 24, 25, 30), 1),
                  ((21, 22), 4), ((29, 107, 108, 109), 2),
                  # ours (libxmv200 nn.c): upsample (factor), max pool (k, s,
-                 # pad)
-                 ((200,), 1), ((201,), 3)):
+                 # pad), slice (axis, start, step), pad (top, left), average
+                 # pool (kh, kw, sh, sw)
+                 ((200,), 1), ((201, 202), 3), ((203,), 2), ((204,), 4)):
     for _o in _ops:
         OP_PARAMS[_o] = _n
 

@@ -56,6 +56,9 @@ enum {
   OP_CROP = 30,
   OP_UPSAMPLE = 200, /* nearest, by an integer factor: prm factor */
   OP_MAXPOOL = 201,  /* padding never wins: prm k, s, pad */
+  OP_SLICE = 202,    /* rows or columns: prm axis (2 H, 3 W), start, step */
+  OP_PAD = 203,      /* zeros around: prm top, left; the size says the rest */
+  OP_AVGPOOL = 204,  /* no padding, rounded half up: prm kh, kw, sh, sw */
 };
 
 struct nn_node {
@@ -248,7 +251,12 @@ static uint32_t op_params(uint32_t op) {
   case OP_UPSAMPLE:
     return 1;
   case OP_MAXPOOL:
+  case OP_SLICE:
     return 3;
+  case OP_PAD:
+    return 2;
+  case OP_AVGPOOL:
+    return 4;
   default:
     return ~0u; /* variable or unknown */
   }
@@ -594,6 +602,49 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
           s->h + 2 * pd < k || s->w + 2 * pd < k ||
           n->h != (s->h + 2 * pd - k) / st + 1 ||
           n->w != (s->w + 2 * pd - k) / st + 1)
+        return -1;
+      break;
+    }
+    case OP_SLICE: {
+      const struct nn_node *s;
+      const uint32_t ax = n->prm[0], at = n->prm[1], st = n->prm[2];
+
+      if (n->n_in != 1 || n->n_prm < 3)
+        return -1;
+      s = src_of(nn, n, 0);
+      if (n->c != s->c || n->fl != s->fl || st < 1 || st > 64 ||
+          (ax != 2 && ax != 3) ||
+          (ax == 2 && (n->w != s->w ||
+                       (uint64_t)at + (uint64_t)st * (n->h - 1) >= s->h)) ||
+          (ax == 3 && (n->h != s->h ||
+                       (uint64_t)at + (uint64_t)st * (n->w - 1) >= s->w)))
+        return -1;
+      break;
+    }
+    case OP_PAD: {
+      const struct nn_node *s;
+      const uint32_t t = n->prm[0], l = n->prm[1];
+
+      if (n->n_in != 1 || n->n_prm < 2)
+        return -1;
+      s = src_of(nn, n, 0);
+      if (n->c != s->c || n->fl != s->fl || t > 64 || l > 64 ||
+          n->h < s->h + t || n->w < s->w + l)
+        return -1;
+      break;
+    }
+    case OP_AVGPOOL: {
+      const struct nn_node *s;
+      const uint32_t kh = n->prm[0], kw = n->prm[1], sh = n->prm[2],
+                     sw = n->prm[3];
+
+      if (n->n_in != 1 || n->n_prm < 4)
+        return -1;
+      s = src_of(nn, n, 0);
+      if (kh < 1 || kh > 16 || kw < 1 || kw > 16 || sh < 1 || sh > 16 ||
+          sw < 1 || sw > 16 || n->c != s->c || n->fl != s->fl ||
+          s->h < kh || s->w < kw || n->h != (s->h - kh) / sh + 1 ||
+          n->w != (s->w - kw) / sw + 1)
         return -1;
       break;
     }
@@ -1144,6 +1195,104 @@ static int maxpool(struct xmv200_nn *nn, struct nn_node *n) {
   return 0;
 }
 
+/* A CPU layer's source, read out of the work area, and room for what it
+ * writes (zeroed: the padding between rows too) */
+static int cpu_begin(struct xmv200_nn *nn, const struct nn_node *n,
+                     int8_t **in, int8_t **out) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const size_t ib = (size_t)s->c * s->h * pitch_of(s->w);
+  const size_t ob = (size_t)n->c * n->h * pitch_of(n->w);
+
+  *in = malloc(ib);
+  *out = calloc(1, ob);
+  if (!*in || !*out) {
+    free(*in);
+    free(*out);
+    return -1;
+  }
+  sync_tensor(nn, s);
+  copy_in(*in, out_virt(nn, s), ib);
+  return 0;
+}
+
+static int cpu_end(struct xmv200_nn *nn, struct nn_node *n, int8_t *in,
+                   int8_t *out) {
+  copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
+           (size_t)n->c * n->h * pitch_of(n->w));
+  sync_tensor(nn, n);
+  free(in);
+  free(out);
+  return 0;
+}
+
+/* Every step-th row or column from start */
+static int slice(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t ax = n->prm[0], at = n->prm[1], st = n->prm[2];
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  int8_t *in, *out;
+
+  if (cpu_begin(nn, n, &in, &out))
+    return -1;
+  for (uint32_t c = 0; c < n->c; c++)
+    for (uint32_t y = 0; y < n->h; y++) {
+      const int8_t *src =
+          in + (c * s->h + (ax == 2 ? at + y * st : y)) * ip;
+      int8_t *dst = out + (c * n->h + y) * op;
+
+      if (ax == 2)
+        memcpy(dst, src, n->w);
+      else
+        for (uint32_t x = 0; x < n->w; x++)
+          dst[x] = src[at + x * st];
+    }
+  return cpu_end(nn, n, in, out);
+}
+
+/* Zeros around: top rows and left columns, the rest below and right */
+static int pad(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t t = n->prm[0], l = n->prm[1];
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  int8_t *in, *out;
+
+  if (cpu_begin(nn, n, &in, &out))
+    return -1;
+  for (uint32_t c = 0; c < n->c; c++)
+    for (uint32_t y = 0; y < s->h; y++)
+      memcpy(out + (c * n->h + t + y) * op + l, in + (c * s->h + y) * ip,
+             s->w);
+  return cpu_end(nn, n, in, out);
+}
+
+/* The mean of each window, rounded half up: floor((2 sum + n) / 2n) */
+static int avgpool(struct xmv200_nn *nn, struct nn_node *n) {
+  const struct nn_node *s = src_of(nn, n, 0);
+  const uint32_t kh = n->prm[0], kw = n->prm[1], sh = n->prm[2],
+                 sw = n->prm[3];
+  const uint32_t ip = pitch_of(s->w), op = pitch_of(n->w);
+  const int cnt = (int)(kh * kw);
+  int8_t *in, *out;
+
+  if (cpu_begin(nn, n, &in, &out))
+    return -1;
+  for (uint32_t c = 0; c < n->c; c++)
+    for (uint32_t y = 0; y < n->h; y++)
+      for (uint32_t x = 0; x < n->w; x++) {
+        int sum = 0, q, num, den = 2 * cnt;
+
+        for (uint32_t i = 0; i < kh; i++)
+          for (uint32_t j = 0; j < kw; j++)
+            sum += in[(c * s->h + y * sh + i) * ip + x * sw + j];
+        num = 2 * sum + cnt;
+        q = num / den;
+        if (num % den && num < 0) /* C rounds toward zero */
+          q--;
+        out[(c * n->h + y) * op + x] = (int8_t)q;
+      }
+  return cpu_end(nn, n, in, out);
+}
+
 static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
   switch (n->op) {
   case OP_INPUT:
@@ -1156,6 +1305,12 @@ static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
     return upsample(nn, n);
   case OP_MAXPOOL:
     return maxpool(nn, n);
+  case OP_SLICE:
+    return slice(nn, n);
+  case OP_PAD:
+    return pad(nn, n);
+  case OP_AVGPOOL:
+    return avgpool(nn, n);
   default:
     fprintf(stderr, "nn: %s: no CPU operation %u\n", n->name, n->op);
     return -1;
