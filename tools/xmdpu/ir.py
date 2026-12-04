@@ -10,7 +10,10 @@ Operations:
   concat   Concat along channels
   maxpool  MaxPool (k, s, pad)
   upsample Resize, nearest, by an integer factor
-Anything else is refused.
+  slice    Slice of rows or of columns, with a step (prm: axis, start, step)
+  pad      Pad with zeros around (prm: top, left, bottom, right)
+  avgpool  AveragePool without padding (prm: kh, kw, sh, sw)
+Anything else is refused. All but conv and add run on the CPU.
 """
 from dataclasses import dataclass, field
 
@@ -33,6 +36,7 @@ class Op:
     alpha: float = 0.0
     pre: str = ''  # conv: the pre-activation tensor's name (calibration)
     factor: int = 2  # upsample
+    prm: list = field(default_factory=list)  # slice, pad, avgpool
 
 
 @dataclass
@@ -182,6 +186,58 @@ def load(path):
                                  'pixel repeated' % n.name)
             ops.append(Op('upsample', n.name, [n.input[0]], n.output[0],
                           factor=int(sc[2])))
+        elif t == 'Slice':
+            def const(i):
+                if i >= len(n.input) or not n.input[i]:
+                    return None
+                v = consts.get(n.input[i], init.get(n.input[i]))
+                if v is None:
+                    raise ValueError('%s: Slice bounds must be constants'
+                                     % n.name)
+                return [int(x) for x in v.ravel()]
+            shp = shapes[n.input[0]]
+            starts, ends = const(1), const(2)
+            axes = const(3) or list(range(len(starts)))
+            steps = const(4) or [1] * len(starts)
+            cut = []
+            for a, st, en, sp in zip(axes, starts, ends, steps):
+                a = a + 4 if a < 0 else a
+                size = 1 if a == 0 else shp[a - 1]
+                st = max(0, st + size if st < 0 else min(st, size))
+                en = max(0, en + size if en < 0 else min(en, size))
+                if sp < 1:
+                    raise ValueError('%s: Slice steps forward only' % n.name)
+                if (st, en, sp) != (0, size, 1):
+                    cut.append((a, st, sp))
+            if len(cut) != 1 or cut[0][0] not in (2, 3):
+                raise ValueError('%s: Slice of rows or of columns only'
+                                 % n.name)
+            ops.append(Op('slice', n.name or n.output[0], [n.input[0]],
+                          n.output[0], prm=list(cut[0])))
+        elif t == 'Pad':
+            if _s(attr(n, 'mode', b'constant')) != 'constant':
+                raise ValueError('%s: Pad with zeros only' % n.name)
+            pads = consts.get(n.input[1], init.get(n.input[1]))
+            cv = consts.get(n.input[2], init.get(n.input[2])) \
+                if len(n.input) > 2 and n.input[2] else None
+            if pads is None or (cv is not None and float(cv) != 0):
+                raise ValueError('%s: Pad with zeros only' % n.name)
+            p8 = [int(x) for x in pads.ravel()]
+            if len(p8) != 8 or any(p8[i] for i in (0, 1, 4, 5)) or \
+                    min(p8) < 0:
+                raise ValueError('%s: Pad rows and columns only' % n.name)
+            ops.append(Op('pad', n.name or n.output[0], [n.input[0]],
+                          n.output[0], prm=[p8[2], p8[3], p8[6], p8[7]]))
+        elif t == 'AveragePool':
+            k = attr(n, 'kernel_shape')
+            st = attr(n, 'strides', [1, 1])
+            if any(attr(n, 'pads', [0, 0, 0, 0])) or \
+                    attr(n, 'ceil_mode', 0) or len(k) != 2:
+                raise ValueError('%s: AveragePool without padding only'
+                                 % n.name)
+            check_auto_pad(n, attr)
+            ops.append(Op('avgpool', n.name or n.output[0], [n.input[0]],
+                          n.output[0], prm=[k[0], k[1], st[0], st[1]]))
         else:
             raise ValueError('%s: %s is not supported' % (n.name, t))
     inp = g.input[0]
@@ -219,11 +275,17 @@ def calibrate(path, graph, images, candidates=4):
                                 providers=['CPUExecutionProvider'])
     outs = [o.name for o in sess.get_outputs()]
     st = Stats()
-    vals_all = []
-    for x in images:
+
+    def run(x):
         vals = dict(zip(outs, sess.run(None, {graph.input: x})))
         vals[graph.input] = x
-        vals_all.append(vals)
+        return vals
+
+    # two passes, so memory does not grow with the pictures: the ranges
+    # and means, then each candidate fixed point's error, which the range
+    # decides the candidates of
+    for x in images:
+        vals = run(x)
         for n in names:
             v = np.abs(vals[n]).ravel()
             mx = float(v.max())
@@ -234,17 +296,17 @@ def calibrate(path, graph, images, candidates=4):
             st.mean[n] = st.mean.get(n, 0) + c / len(images)
     # each fixed point from the largest range down: the squared error of
     # rounding to it and clipping to int8
-    for n in names:
-        top = int(np.floor(np.log2(127.0 / max(st[n][0], 1e-12))))
-        st.err[n] = {}
-        for k in range(candidates):
-            fl = top + k
-            e = 0.0
-            for vals in vals_all:
-                v = vals[n].ravel()
+    tops = {n: int(np.floor(np.log2(127.0 / max(st[n][0], 1e-12))))
+            for n in names}
+    st.err = {n: {tops[n] + k: 0.0 for k in range(candidates)}
+              for n in names}
+    for x in images:
+        vals = run(x)
+        for n in names:
+            v = vals[n].ravel()
+            for fl in st.err[n]:
                 q = np.clip(np.round(v * 2.0 ** fl), -128, 127) * 2.0 ** -fl
-                e += float(((q - v) ** 2).sum())
-            st.err[n][fl] = e
+                st.err[n][fl] += float(((q - v) ** 2).sum())
     return st
 
 

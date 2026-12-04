@@ -163,6 +163,8 @@ def encode(s):
     last_wc = (s.in_w + 2 * pw - step_w * (wt - 1) - max(kw, sw)) // sw + 1
     last_hc = (s.in_h + 2 * ph - step_h * (ht - 1) - max(kh, sh)) // sh + 1
 
+    if s.kind == 'add' and s.relu:
+        raise ValueError('add: the accelerator does not apply ReLU to an add')
     flags = 0x80 if s.kind == 'add' else 0x01
     if s.relu:
         flags |= 0x02

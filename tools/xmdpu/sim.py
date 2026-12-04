@@ -240,14 +240,13 @@ def sigmoid_out(acc, b, s, table):
 
 def add_out(x0, x1, desc):
     """An element-wise add: the second input brought to the first's fixed
-    point (+175 high nibble, a left shift), the sum shifted (+74)."""
+    point (+175 high nibble, a left shift), the sum shifted (+74). The
+    ReLU flag is not applied to an add (measured): the sum stays signed."""
     f = fields(desc)
     d1 = desc[175] >> 4
     acc = x0.astype(np.int64) + (x1.astype(np.int64) << d1)
     s = f['s']
     v = (acc + (1 << (s - 1))) >> s if s > 0 else acc
-    if f['flags'] & 0x02:
-        v = np.maximum(v, 0)
     return np.clip(v, -128, 127).astype(np.int8)
 
 
@@ -374,6 +373,30 @@ def run_model(m, planes, trace=None):
                         y = np.maximum(y, xp[:, i:i + st * ho:st,
                                              j:j + st * wo:st])
                 write(L, y.astype(np.int8))
+            elif L.op == 202:  # every step-th row or column from start
+                ax, at, st = L.prm[:3]
+                x = read(node(*L.ins[0][:2]))
+                n = L.dims[ax]
+                y = x[:, at:at + st * n:st] if ax == 2 else \
+                    x[:, :, at:at + st * n:st]
+                write(L, np.ascontiguousarray(y))
+            elif L.op == 203:  # zeros around
+                t, lft = L.prm[:2]
+                x = read(node(*L.ins[0][:2]))
+                c, h, w = x.shape
+                y = np.zeros((c, L.dims[2], L.dims[3]), np.int8)
+                y[:, t:t + h, lft:lft + w] = x
+                write(L, y)
+            elif L.op == 204:  # mean of each window, rounded half up
+                kh, kw, sh, sw = L.prm[:4]
+                x = read(node(*L.ins[0][:2])).astype(np.int64)
+                ho, wo = L.dims[2], L.dims[3]
+                acc = np.zeros((x.shape[0], ho, wo), np.int64)
+                for i in range(kh):
+                    for j in range(kw):
+                        acc += x[:, i:i + sh * ho:sh, j:j + sw * wo:sw]
+                n = kh * kw
+                write(L, ((2 * acc + n) // (2 * n)).astype(np.int8))
             else:
                 raise NotImplementedError('CPU op %d' % L.op)
     res = []

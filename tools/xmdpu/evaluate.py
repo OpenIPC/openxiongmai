@@ -18,7 +18,7 @@ import numpy as np
 import ir
 import sim
 import xmv1
-from compile import load_images
+from compile import load_pixels, normalise, parse_norm
 
 PASS_SCORE, PASS_IOU, NMS_IOU, KEEP = 0.5, 0.6, 0.45, 0.25
 
@@ -88,6 +88,8 @@ def main():
     ap.add_argument('dpu')
     ap.add_argument('images')
     ap.add_argument('--order', default='bgr')
+    ap.add_argument('--input-norm', default='0,255', type=parse_norm,
+                    metavar='MEAN,STD')
     ap.add_argument('--md', metavar='NAME',
                     help='print Markdown table rows for model NAME')
     a = ap.parse_args()
@@ -95,12 +97,11 @@ def main():
     g = ir.load(a.onnx)
     c, h, w = g.in_shape
     paths = sorted(glob.glob(os.path.join(a.images, '*')))
-    imgs = load_images(paths, h, w)
+    pics = [load_pixels(p, h, w) for p in paths]
     perm = {'rgb': [0, 1, 2], 'bgr': [2, 1, 0]}[a.order]
     fails = 0
-    for p, x in zip(paths, imgs):
-        pix = np.clip(np.round(x[0] * 255), 0, 255).astype(np.uint8)
-        ref = ir.run_fp32(a.onnx, (pix.astype(np.float32) / 255)[None])
+    for p, pix in zip(paths, pics):
+        ref = ir.run_fp32(a.onnx, normalise(pix, a.input_norm))
         ref = [r[0] for r in ref]
         q = sim.run_model(m, pix[perm])
         deq = [qi.astype(np.float32) * 2.0 ** -t.quant.fl

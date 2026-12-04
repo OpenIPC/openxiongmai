@@ -2,7 +2,8 @@
 """The compiler on a small network with every operation it takes: 3x3
 stride-1 and stride-2 convolutions with LeakyReLU, depthwise ones at
 both strides, 1x1 convolutions, an add, SPPF's max pooling, nearest
-upsampling and concats, and two plain output convolutions. Builds the ONNX in memory, compiles it with random
+upsampling and concats, slices of rows and of columns, zero padding,
+average pooling, and three plain output convolutions. Builds the ONNX in memory, compiles it with random
 calibration pictures, and checks that
 
   - the file reads and writes back to the same bytes (xmv1.py),
@@ -98,13 +99,34 @@ def build(path, rng):
     h1 = conv(c2, 32, 3, 1, 'h1')
     out0 = conv(h1, 64, 1, 1, 'o0', act=False)
     out1 = conv(z, 8, 1, 1, 'o1', act=False)
+    # the CPU's slices, padding and averaging: even rows; the columns moved
+    # one left; 2x2 means
+    def const(name, v):
+        inits.append(numpy_helper.from_array(np.array(v, np.int64), name))
+        return name
+    nodes.append(helper.make_node(
+        'Slice', [x1, const('s0s', [0]), const('s0e', [16]),
+                  const('s0a', [2]), const('s0p', [2])], ['rows']))
+    shapes['rows'] = (32, 8, 24)
+    nodes.append(helper.make_node(
+        'Pad', ['rows', const('pads', [0, 0, 0, 1, 0, 0, 0, 1])], ['padded'],
+        mode='constant'))
+    shapes['padded'] = (32, 8, 26)
+    nodes.append(helper.make_node(
+        'Slice', ['padded', const('s1s', [2]), const('s1e', [26]),
+                  const('s1a', [3])], ['moved']))
+    shapes['moved'] = (32, 8, 24)
+    nodes.append(helper.make_node('AveragePool', ['moved'], ['means'],
+                                  kernel_shape=[2, 2], strides=[2, 2]))
+    shapes['means'] = (32, 4, 12)
+    out2 = conv('means', 8, 1, 1, 'o2', act=False)
     graph = helper.make_graph(
         nodes, 'test',
         [helper.make_tensor_value_info('images', TensorProto.FLOAT,
                                        [1, 3, H, W])],
         [helper.make_tensor_value_info(o, TensorProto.FLOAT,
                                        [1] + list(shapes[o]))
-         for o in (out0, out1)], inits)
+         for o in (out0, out1, out2)], inits)
     model = helper.make_model(graph, opset_imports=[
         helper.make_opsetid('', 11)])
     model.ir_version = 7  # what any onnxruntime takes

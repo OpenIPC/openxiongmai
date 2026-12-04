@@ -9,15 +9,21 @@ point a layer, int16 biases at the accumulator's, which is 16 bits and
 saturates, so every layer's fixed points keep its accumulator (measured
 on the calibration pictures, with a margin) in range.
 
-Accelerator layers: convolutions (1x1, 3x3, stride 1 or 2) with no
-activation, ReLU, LeakyReLU (a table, tables.leaky) or the sigmoid
-(the vendor's table); element-wise adds. CPU layers (libxmv200 nn.c):
-max pooling (SPPF's 5x5) and nearest upsampling. A concat is layout: its
-inputs are written next to each other in the work area.
+Accelerator layers: convolutions (1x1, 3x3, stride 1 or 2; depthwise
+too) with no activation, ReLU, LeakyReLU (a table, tables.leaky) or the
+sigmoid (the vendor's table); element-wise adds, without an activation.
+Kernels and strides are square: anything else was seen to hang the
+accelerator. CPU layers (libxmv200 nn.c): max pooling (SPPF's 5x5),
+nearest upsampling, slices of rows or columns, zero padding and average
+pooling. A concat is layout: its inputs are written next to each other
+in the work area.
 
-The input is the picture's u8 planes, each pixel halved (fl -1), as the
-vendor's models take it; the first convolution has 1/255 folded in, and
-its input channels in the order the camera gives them (--input-order).
+The input is the picture's u8 planes. The network takes them normalised,
+(pixel - MEAN) / STD (--input-norm; YOLOv8's 0,255 by default): the
+runtime subtracts MEAN, and halves the pixel where the result needs nine
+bits (MEAN 0: fl -1, as the vendor's models take it), and the first
+convolutions have 1/STD folded in, their input channels in the order the
+camera gives them (--input-order). A zero pad is then MEAN, as in FP32.
 """
 import argparse
 import glob
@@ -43,6 +49,9 @@ PERM = {'rgb': [0, 1, 2], 'bgr': [2, 1, 0]}
 OP_INPUT = 0
 OP_UPSAMPLE = 200  # prm: factor
 OP_MAXPOOL = 201  # prm: k, s, pad
+OP_SLICE = 202  # prm: axis (2 rows, 3 columns), start, step
+OP_PAD = 203  # prm: top, left (zeros; the size gives the rest)
+OP_AVGPOOL = 204  # prm: kh, kw, sh, sw (no padding, rounded half up)
 OP_CONV, OP_CONV_RELU, OP_ADD, OP_TABLE = 7, 8, 26, 101
 
 
@@ -86,7 +95,8 @@ def quantize(g, stats, in_fl=-1, fixed=None):
     threshold matter, so a fine grid that clips the rest)."""
     grp = Groups()
     for o in g.ops:
-        if o.kind in ('concat', 'upsample', 'maxpool'):
+        if o.kind in ('concat', 'upsample', 'maxpool', 'slice', 'pad',
+                      'avgpool'):
             for i in o.ins:
                 grp.union(i, o.out)
     want = {}
@@ -165,15 +175,20 @@ def bias_correction(w, wq, fw, mean_in):
     return (dw @ np.asarray(mean_in, np.float64)).astype(np.float32)
 
 
-def first_conv_fold(g, order):
-    """The input is u8 pixels (fl -1 halves them): fold 1/255 and the
-    camera's plane order into the convolutions that read it."""
+def input_fl(mean):
+    """pixel - mean in int8 as it is, or halved where it needs nine bits."""
+    return 0 if 127 <= mean <= 128 else -1
+
+
+def first_conv_fold(g, order, std):
+    """The input is pixel - mean: fold 1/std and the camera's plane order
+    into the convolutions that read it."""
     perm = PERM[order]
     for o in g.ops:
         if g.input in o.ins:
             if o.kind != 'conv':
                 raise ValueError('the input must go to convolutions only')
-            o.w = (o.w / 255.0)[:, perm].astype(np.float32)
+            o.w = (o.w / std)[:, perm].astype(np.float32)
 
 
 def plan_memory(g, steps, outputs):
@@ -254,12 +269,16 @@ def plan_memory(g, steps, outputs):
     return out, top
 
 
-def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
-    first_conv_fold(g, order)
-    # the folded weights change the first layers' ranges: re-measured by
-    # the caller passing stats of the folded graph is not needed, since the
-    # fold only rescales the input (u8 pixels against pixels / 255)
-    fls, flw = quantize(g, stats, fixed=fixed)
+def compile_graph(g, stats, order='bgr', fixed=None, name='model',
+                  norm=(0.0, 255.0)):
+    mean, std = norm
+    if mean != int(mean) or not 0 <= mean <= 255 or std <= 0:
+        raise ValueError('input mean %g: an integer 0..255' % mean)
+    fin0 = input_fl(mean)
+    first_conv_fold(g, order, std)
+    # the fold only rescales the input (pixel - mean against FP32's
+    # (pixel - mean) / std): the other layers' ranges stand
+    fls, flw = quantize(g, stats, in_fl=fin0, fixed=fixed)
     steps = [o for o in g.ops if o.kind != 'concat']
     outputs = set(g.outputs)
     # A concat is its inputs written side by side in one region, which
@@ -277,7 +296,7 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
                                  'concat\'s input' % t)
     for o in steps:
         p = g.producer(o.ins[0])
-        if o.kind in ('upsample', 'maxpool') and p is not None and \
+        if o.kind not in ('conv', 'add') and p is not None and \
                 p.kind == 'concat' and len(p.ins) > 1:
             raise ValueError('%s: a CPU layer on a concat' % o.name)
     offs, pool = plan_memory(g, steps, outputs)
@@ -292,7 +311,7 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
         segs[-1][1].append(o)
     # the input layer is segment 0
     node_of = {g.input: (0, 0)}
-    layers_by_seg = [[_input_layer(g, fls, offs[g.input])]]
+    layers_by_seg = [[_input_layer(g, fin0, offs[g.input])]]
     for si, (dpu, ops) in enumerate(segs, start=1):
         ls = []
         for k, o in enumerate(ops):
@@ -328,7 +347,7 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
                     np.int8)
                 mean_in = getattr(stats, 'mean', {}).get(o.ins[0])
                 if mean_in is not None and o.ins[0] == g.input:
-                    mean_in = mean_in * 255.0  # the chip's input is pixels
+                    mean_in = mean_in * std  # the chip's: pixel - mean
                 if mean_in is not None:
                     mean_in = mean_in[PERM[order]] if o.ins[0] == g.input \
                         else mean_in
@@ -390,6 +409,13 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
                 L.ins = [src_ref(o.ins[0]) + (0,)]
                 L.n2, L.f180 = 1, 1
                 specs.append((L, None))
+            elif o.kind in ('slice', 'pad', 'avgpool'):
+                L.op = {'slice': OP_SLICE, 'pad': OP_PAD,
+                        'avgpool': OP_AVGPOOL}[o.kind]
+                L.prm = list(o.prm[:2]) if o.kind == 'pad' else list(o.prm)
+                L.ins = [src_ref(o.ins[0]) + (0,)]
+                L.n2, L.f180 = 1, 1
+                specs.append((L, None))
             if is_out:
                 L.out_index = out_index[o.out]
         # chain the register images
@@ -406,7 +432,7 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
     for (dpu, _), ls in zip(segs, layers_by_seg[1:]):
         segments.append(xmv1.Segment(dpu, [L.tens3[0] for L in ls], ls))
     ci, hi, wi = g.in_shape
-    tin = xmv1.Tensor('input_0', [1, ci, hi, wi], xmv1.Quant(0, 0, -1), 0)
+    tin = xmv1.Tensor('input_0', [1, ci, hi, wi], xmv1.Quant(0, 0, fin0), 0)
     outs = []
     for t in g.outputs:
         si, k = node_of[t]
@@ -416,16 +442,16 @@ def compile_graph(g, stats, order='bgr', fixed=None, name='model'):
                                        xmv1.Quant(0, 0, fls[t]),
                                        L.tens3[0])))
     import probe
-    hdr = probe.header(name=name, scale=1.0, mean=0.0)
+    hdr = probe.header(name=name, scale=1.0, mean=float(mean))
     return xmv1.Model(pool=max(pool, ALIGN), hdr=hdr, inputs=[(0, tin)],
                       outputs=outs, segments=segments), fls, flw
 
 
-def _input_layer(g, fls, off):
+def _input_layer(g, fin, off):
     c, h, w = g.in_shape
     return xmv1.Layer(name='input_0', dpu=False, op=OP_INPUT, x=1, ins=[],
                       n2=1, f180=1, out_off=off, tens3=[0, 0, 1],
-                      dims=[1, c, h, w], quant=xmv1.Quant(0, 0, -1),
+                      dims=[1, c, h, w], quant=xmv1.Quant(0, 0, fin),
                       hdr_a=160, hdr_b=37)
 
 
@@ -434,14 +460,36 @@ def _pack(wq, groups):
     return sim.pack_weights(wq, groups)
 
 
-def load_images(paths, h, w):
+def load_pixels(path, h, w):
+    """A picture's u8 RGB planes (3, h, w): an image file stretched to
+    h x w, or a .npy of u8 (h, w, 3) or (3, h, w) at that size."""
+    if path.endswith('.npy'):
+        a = np.load(path)
+        if a.dtype != np.uint8 or a.ndim != 3:
+            raise ValueError('%s: not u8 planes' % path)
+        if a.shape[2] == 3 and a.shape[:2] == (h, w):
+            a = a.transpose(2, 0, 1)
+        if a.shape != (3, h, w):
+            raise ValueError('%s: %s, not %dx%d' % (path, a.shape, h, w))
+        return np.ascontiguousarray(a)
     from PIL import Image
-    out = []
-    for p in paths:
-        im = Image.open(p).convert('RGB').resize((w, h), Image.BILINEAR)
-        a = np.asarray(im, dtype=np.float32) / 255.0
-        out.append(a.transpose(2, 0, 1)[None].copy())
-    return out
+    im = Image.open(path).convert('RGB').resize((w, h), Image.BILINEAR)
+    return np.asarray(im, dtype=np.uint8).transpose(2, 0, 1).copy()
+
+
+def normalise(pix, norm):
+    """u8 planes as the FP32 network takes them, 1x3xHxW float32."""
+    mean, std = norm
+    return ((pix.astype(np.float32) - mean) / std)[None]
+
+
+def load_images(paths, h, w, norm=(0.0, 255.0)):
+    return [normalise(load_pixels(p, h, w), norm) for p in paths]
+
+
+def parse_norm(v):
+    mean, std = (float(x) for x in v.split(','))
+    return mean, std
 
 
 def main():
@@ -450,19 +498,25 @@ def main():
     ap.add_argument('calib')
     ap.add_argument('out')
     ap.add_argument('--input-order', default='bgr')
+    ap.add_argument('--input-norm', default='0,255', type=parse_norm,
+                    metavar='MEAN,STD',
+                    help='the network takes (pixel - MEAN) / STD')
     ap.add_argument('--fl', action='append', default=[],
                     help='NAME=FL: a tensor\'s fixed point, outright')
     a = ap.parse_args()
     g = ir.load(a.onnx)
     c, h, w = g.in_shape
-    imgs = load_images(sorted(glob.glob(os.path.join(a.calib, '*'))), h, w)
+    imgs = load_images(sorted(glob.glob(os.path.join(a.calib, '*'))), h, w,
+                       a.input_norm)
     stats = ir.calibrate(a.onnx, g, imgs)
-    # the input as the chip has it: u8 pixels, not pixels / 255
-    stats[g.input] = (255.0, 255.0)
+    # the input as the chip has it: pixel - mean
+    r = max(a.input_norm[0], 255 - a.input_norm[0])
+    stats[g.input] = (r, r)
     fixed = {k: int(v) for k, v in (f.split('=') for f in a.fl)}
     m, fls, flw = compile_graph(
         g, stats, a.input_order, fixed,
-        name=os.path.splitext(os.path.basename(a.onnx))[0])
+        name=os.path.splitext(os.path.basename(a.onnx))[0],
+        norm=a.input_norm)
     data = xmv1.write(m)
     open(a.out, 'wb').write(data)
     nd = sum(1 for L in m.layers() if L.dpu)
