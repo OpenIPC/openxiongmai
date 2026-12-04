@@ -35,6 +35,7 @@
 #define NN_DROP 0xc0046302
 
 #define MAX_NODES 128
+#define MAX_IN_C 512 /* the input's channels */
 #define MAX_SEGS 32
 #define MAX_IN 2
 #define ABSENT 0x7fff
@@ -94,7 +95,8 @@ struct xmv200_nn {
   uint32_t in_c, in_h, in_w, in_off;
   int in_fl;
   float in_scale, in_mean[3];
-  int in_shift, in_mean_i[3]; /* q = (pix - mean) >> shift (<< -shift) */
+  /* q = (pix - mean) >> shift (<< -shift); past three channels, one mean */
+  int in_shift, in_mean_i[3];
   uint8_t *file; /* the file: the CPU layers' constants */
   int cached; /* the work area and outputs: flushed around the CPU */
   int fd;
@@ -288,7 +290,9 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
     r_quant(&r, &nn->in_fl);
     r_u32(&r);
   }
-  if (nn->in_c < 1 || nn->in_c > 3 || nn->in_w > 2048 || !nn->in_h)
+  /* a picture's one or three planes; any tensor, for a single layer's
+   * checks (tools/xmdpu/probe.py) */
+  if (nn->in_c < 1 || nn->in_c > MAX_IN_C || nn->in_w > 2048 || !nn->in_h)
     return -1;
   /* the outputs */
   nn->n_out = 0;
@@ -490,7 +494,10 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
   nn->in_shift = (e - 1) - nn->in_fl;
   if (nn->in_shift < -7 || nn->in_shift > 7)
     return -1;
-  for (uint32_t c = 0; c < nn->in_c; c++) {
+  if (nn->in_c > 3 &&
+      (nn->in_mean[1] != nn->in_mean[0] || nn->in_mean[2] != nn->in_mean[0]))
+    return -1;
+  for (uint32_t c = 0; c < nn->in_c && c < 3; c++) {
     const float m = nn->in_mean[c];
 
     if (!isfinite(m) || m != floorf(m) || m < 0 || m > 255)
@@ -754,7 +761,7 @@ static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
 
   for (uint32_t c = 0; c < nn->in_c; c++) {
     int8_t *dst = (int8_t *)nn->pool.virt + nn->in_off + c * nn->in_h * pitch;
-    const int mean = nn->in_mean_i[c];
+    const int mean = nn->in_mean_i[c < 3 ? c : 0];
     int8_t row[2048];
 
     for (uint32_t y = 0; y < nn->in_h; y++) {
