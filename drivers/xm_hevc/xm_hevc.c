@@ -27,6 +27,13 @@
  *    jobs can run in line mode (word 13: the line block at 0x21010000 paces
  *    the engine with the capture, mode 1 in word 14) or continue into a next
  *    output buffer when one fills (mode 4, words 15 and 16).
+ *  - xm8521dv200 (the XM8521DV200 DVR's hevc.ko): the v3 engine with an
+ *    84-byte job (0x40544805, the list at word 20) and an 80-byte wait
+ *    (0xc0504802), reset by a plain 0x4806 (no key, held 100 us), and the
+ *    block at 0x21010000 set up with each job: with word 16 set, from words
+ *    13..15 (a base address and a picture's size); a picture whose
+ *    +0x1000c reads non-zero then fails, and is counted for
+ *    query_8x8_dec_err_cnt(), which venc.ko asks for.
  */
 
 #include <linux/delay.h>
@@ -50,6 +57,7 @@
 #define HEVC_LOCK 0x4803
 #define HEVC_UNLOCK 0x4804
 #define HEVC_RESET 0x40044806
+#define HEVC_RESET_DVR 0x4806 /* the XM8521DV200's: no key */
 
 #ifndef HEVC_DEFAULT_LAYOUT
 #define HEVC_DEFAULT_LAYOUT "v3"
@@ -72,6 +80,8 @@ struct hevc_layout {
 	unsigned int start;	/* the register that starts a picture */
 	unsigned int status, length; /* register offsets */
 	u32 reset_pulse;	/* first value of the reset register */
+	bool dvr;		/* the XM8521DV200's: no key, the 0x21010000
+				 * block with each job */
 };
 
 static const struct hevc_layout layouts[] = {
@@ -79,6 +89,8 @@ static const struct hevc_layout layouts[] = {
 	 0x1d8, 5},
 	{"v1", 0x40484805, 0xc0444802, 18, 17, 17, 350, 0x04000000, 0, 0x74,
 	 0xf8, 6},
+	{"xm8521dv200", 0x40544805, 0xc0504802, 21, 20, 20, 189, 0, 1, 0x58,
+	 0x1d8, 5, true},
 };
 static const struct hevc_layout *L;
 
@@ -88,6 +100,11 @@ static const struct hevc_layout *L;
 #define JOB_MODE 14 /* v1: 1 line mode, 3 a mode the done status stands for,
 		     * 4 continue into the next output buffer */
 #define OUT_LEN 11 /* bytes written */
+/* xm8521dv200: the 0x21010000 block's set-up */
+#define JOB_BLK_BASE 13
+#define JOB_BLK_H 14
+#define JOB_BLK_W 15
+#define JOB_BLK_ON 16
 
 #define MAX_REGS 350
 struct hevc_entry {
@@ -97,7 +114,22 @@ struct hevc_entry {
 static void __iomem *regs, *line, *reset_reg;
 static struct hevc_entry *list;	/* the job's list, as copied */
 static u32 shadow[MAX_REGS], dirty[MAX_REGS];
-static u32 now[18];			/* the running job's record */
+static u32 now[21];			/* the running job's record */
+static u32 dec_err_cnt; /* xm8521dv200: pictures the block failed */
+
+/* the XM8521DV200's hevc.ko exports these for its venc.ko */
+u32 query_8x8_dec_err_cnt(void)
+{
+	return dec_err_cnt;
+}
+EXPORT_SYMBOL(query_8x8_dec_err_cnt);
+
+int clear_8x8_dec_err_cnt(void)
+{
+	dec_err_cnt = 0;
+	return 0;
+}
+EXPORT_SYMBOL(clear_8x8_dec_err_cnt);
 static bool done, failed, itf;
 static unsigned int irqs_unhandled;
 static DECLARE_WAIT_QUEUE_HEAD(waitq);
@@ -201,7 +233,17 @@ static void hevc_finish(u32 status, bool ok)
 
 static irqreturn_t hevc_irq_v3(void)
 {
-	u32 st = rd(0x58);
+	u32 st;
+
+	/* xm8521dv200: the block at 0x21010000 */
+	if (L->dvr && readl(line + 0x0c)) {
+		if (now[JOB_BLK_ON]) {
+			failed = true;
+			dec_err_cnt++;
+		}
+		writel(0, line + 0x0c);
+	}
+	st = rd(0x58);
 
 	if (st == 2) {
 		itf = true;
@@ -294,7 +336,7 @@ static irqreturn_t hevc_irq(int irq, void *dev)
 
 static long hevc_job(void __user *arg)
 {
-	u32 job[18];
+	u32 job[21];
 	unsigned int i;
 
 	if (copy_from_user(job, arg, L->job_words * 4)) {
@@ -317,6 +359,39 @@ static long hevc_job(void __user *arg)
 		}
 	memcpy(now, job, L->out_words * 4);
 	now[OUT_LEN] = now[OUT_LEN + 1] = 0;
+	if (L->dvr) {
+		/* the block at 0x21010000: off, or set up from the job */
+		if (!job[JOB_BLK_ON]) {
+			writel(1, line + 0x00);
+			writel(0, line + 0x04);
+			writel(0, line + 0x10);
+			writel(0, line + 0x0c);
+		} else {
+			u32 w = ALIGN(job[JOB_BLK_W], 16), h = job[JOB_BLK_H];
+			u32 a = job[JOB_BLK_BASE], sz = h * job[JOB_BLK_W];
+
+			writel(0, line + 0x00);
+			writel(0, line + 0x04);
+			writel(0, line + 0x0c);
+			writel(0, line + 0x10);
+			writel(h, line + 0x20);
+			writel(w, line + 0x24);
+			writel(a, line + 0x28);
+			a += w * 16;
+			writel(a, line + 0x2c);
+			a += w * 8;
+			writel(a, line + 0x30);
+			writel(0x80, line + 0x34);
+			writel(0x80, line + 0x38);
+			writel(0x80, line + 0x3c);
+			a += w * 8;
+			writel(a, line + 0x40);
+			a += sz;
+			writel(a, line + 0x44);
+			a += sz / 4;
+			writel(a, line + 0x48);
+		}
+	}
 	if (L->start == 0) {
 		if (job[JOB_LINE]) {
 			writel(job[JOB_LINE], line + 0x00);
@@ -357,7 +432,11 @@ static long hevc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	void __user *uarg = (void __user *)arg;
 	u32 key;
 
-	if (cmd == HEVC_RESET) {
+	if (L->dvr && cmd == HEVC_RESET_DVR) {
+		hevc_reset();
+		return 0;
+	}
+	if (!L->dvr && cmd == HEVC_RESET) {
 		if (copy_from_user(&key, uarg, 4))
 			return -EFAULT;
 		if (key != L->key) {
@@ -438,16 +517,16 @@ static int __init xm_hevc_init(void)
 		if (!strcmp(layout, layouts[i].name))
 			L = &layouts[i];
 	if (!L) {
-		pr_err("hevc: layout is v3 or v1\n");
+		pr_err("hevc: layout is v3, v1 or xm8521dv200\n");
 		return -EINVAL;
 	}
 	sema_init(&engine, 1);
 	list = kmalloc(MAX_REGS * sizeof(*list), GFP_KERNEL);
 	regs = ioremap(HEVC_BASE, 0x10000);
 	reset_reg = ioremap(HEVC_RESET_REG, 4);
-	if (L->start == 0)
+	if (L->start == 0 || L->dvr)
 		line = ioremap(HEVC_LINE_BASE, 0x100);
-	if (!list || !regs || !reset_reg || (L->start == 0 && !line)) {
+	if (!list || !regs || !reset_reg || ((L->start == 0 || L->dvr) && !line)) {
 		hevc_unmap();
 		return -ENOMEM;
 	}

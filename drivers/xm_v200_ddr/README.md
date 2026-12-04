@@ -4,6 +4,10 @@
 
 Timer 7 (0x100D2020, IRQ 86) fires every half second (12000000 counts of the 24 MHz timer clock, as the vendor loads it), and the DDR controller's byte counters (0x2005C010: read and write for 4 ports) are taken and restarted. `/proc/umap/ddr` shows each port's MB/s, and the DDR's peak computed from its PLL. `DDR_CHIP=v200` stops the counters while they are read, as the XM530V200's `ddr.ko` does.
 
+The DVRs' (`DDR_CHIP=xm8521dv200`, `xm8520d`):
+- **XM8521DV200:** its `ddr.ko` is the XM530V200's, with the counters at `0x2004C010`.
+- **XM8520D:** an older one, for the XM530's DDR controller. It uses the same timer at IRQ 95, with the counters at `0x100B2010`, stopped while read. Of each port's pair it shows the first as written and the second as read, and it shows no `Total` peak.
+
 If its interrupt cannot be had, the timer it started is stopped again before the module fails to load.
 
 ## XM232 (`DDR_CHIP=xm232`, `xm232_ddr.c`)

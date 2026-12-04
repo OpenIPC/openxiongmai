@@ -13,3 +13,8 @@
 The encoder is at 0x21100000, IRQ 78.
 
 Only the owner can give the encoder back and gate its clock (`-EPERM` otherwise).
+
+## XM8521DV200 (`JPEG_CHIP=xm8521dv200`)
+
+The XM8521DV200 DVR's `jpeg.ko` is this one with the encoder's registers moved: done at `+0x30`, error bits at `+0x34`, the picture's registers cleared from `+0x20`. Its reset holds 100 us, and it has no clock switch. Under the vendor DVR application (Sofia) in qemu-bench's xm8521dv200, snapshots came out with `open_jpeg` in place of `jpeg.ko`.
+

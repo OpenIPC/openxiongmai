@@ -30,6 +30,17 @@ The ioctls take a 56-byte record `{chn, ms, a, b, c, d, stride, width, height, -
 | `0x40384106` | that frame back |
 | `0x40384107` | bind to `{a id, b dev, c chn}`, while the depth is 0 |
 
-Frames handed back are checked to be VB's (`vb_find_buf`); `var.ko` takes them on trust.
+Frames handed back are checked to be VB's (`vb_find_buf`); `var.ko` takes them on trust. `vb_find_buf` is a weak reference: with a `vb.ko` that does not export it (the XM8520D's), frames are taken on trust here too.
+
+Where else it differs from `var.ko`: a get that times out returns -ETIMEDOUT. `var.ko` returns -ERESTARTSYS without a signal, which user space sees as errno 512. As in `var.ko`, binding while a queue depth is set logs a message and returns -EPERM, and an unknown ioctl is logged and returns 0.
 
 A frame whose NV12 picture (stride x height x 3/2) does not fit its buffer, or over 8192 a side, is not given to the engine.
+
+## XM8520D (`VAR_CHIP=xm8520d`)
+
+The XM8520D DVR ships `xm_var.ko`, which is `var.ko`'s source built for the DVR. It has the same engine at 0x36000000, the same ioctls and 56-byte record, the same lists and the same 64 channels, but its interrupt is IRQ 118. Its vb descriptors are 64 bytes, but the words used here (address, size, stride, width, height, pts, binding) are at the same offsets. The DVR's loader does not load it, and nothing in the application uses it. It is here for anyone who needs it.
+
+In qemu-bench's xm8520d, it was loaded by hand under the vendor DVR app with the other open modules, and compared with `xm_var.ko`:
+- **Load:** both took IRQ 118 and created `/dev/var` with the same minor.
+- **ioctls:** a test program ran rotate, enable, depth, get, bind, disable, reset and an unknown command. The results and `/proc/umap/var` were the same, apart from the timed-out get above and the `/proc` header line.
+- **Not tested:** rotation itself. qemu has no model of the engine.

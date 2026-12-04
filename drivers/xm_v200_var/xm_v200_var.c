@@ -31,7 +31,12 @@
  *   0x40384106  that frame back
  *   0x40384107  bind to {a id, b dev, c chn}, while the depth is 0
  * Frames back from user space are checked to be VB's (vb_find_buf); var.ko
- * takes them on trust.
+ * takes them on trust. vb_find_buf is weak: with a vb.ko that lacks it (the
+ * XM8520D's), frames are taken on trust here too.
+ *
+ * VAR_CHIP=xm8520d is the XM8520D DVR's xm_var.ko: the same engine and
+ * interface on IRQ 118. Its vb descriptors are 64 bytes, but the words used
+ * here are at the same places.
  */
 
 #include <linux/delay.h>
@@ -52,12 +57,16 @@
 
 int vb_get_buf(u32 list, u32 size, void **buf, int ms);
 int vb_put_buf(u32 list, void *buf);
-void *vb_find_buf(u32 addr);
+void *vb_find_buf(u32 addr) __weak;
 int vo_get_buf(u32 dev, u32 chn, void **buf);
 int vo_put_buf(u32 dev, u32 chn, void *buf, int show);
 
 #define VAR_BASE	0x36000000
+#ifdef VAR_XM8520D
+#define VAR_IRQ		118
+#else
 #define VAR_IRQ		93
+#endif
 #define R_DIR		0x00
 #define R_SRC_W		0x04
 #define R_SRC_H		0x08
@@ -408,7 +417,9 @@ static long var_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case VAR_BIND:
 		mutex_lock(&var_lock);
 		if (c->depth) {
-			ret = -EBUSY;
+			/* var.ko's message and -1 (-EPERM) */
+			pr_err("var: bind/unbind need depth is 0\n");
+			ret = -EPERM;
 		} else {
 			c->bind[0] = r.a;
 			c->bind[1] = r.b;
@@ -417,9 +428,13 @@ static long var_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&var_lock);
 		return ret;
 	case VAR_RELEASE:
-		b = vb_find_buf(r.buf);
-		if (!b)
-			return -EINVAL;
+		if (vb_find_buf) {
+			b = vb_find_buf(r.buf);
+			if (!b)
+				return -EINVAL;
+		} else {
+			b = (void *)(uintptr_t)r.buf;
+		}
 		return vb_put_buf(0, b);
 	case VAR_GET:
 		ret = var_get(c, &r);
@@ -427,8 +442,9 @@ static long var_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return ret;
 		return copy_to_user(u, &r, sizeof(r)) ? -EFAULT : 0;
 	}
-	pr_err("var: ioctl cmd %x error\n", cmd);
-	return -ENOTTY;
+	/* as var.ko: logged, and not an error */
+	pr_err("var_ioctl: cmd error\n");
+	return 0;
 }
 
 static int var_open(struct inode *inode, struct file *file)

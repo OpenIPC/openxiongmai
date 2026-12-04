@@ -1,0 +1,1858 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The XM8521DV200 DVR's video output (/dev/vo): a drop-in for the vendor
+ * xm_vo.ko. Two display devices (0: HDMI, VGA, AHD or CVBS; 1 the second
+ * output), each with a video layer of 16 channels, an image (GUI) layer, a
+ * cursor and colour controls; HDMI hot-plug and EDID; and write-back (WBC),
+ * which captures a display into VB buffers for encoding.
+ *
+ * Each channel has three NV12 buffers carved from its device's video layer
+ * MMZ block (or, for "dev 2", the picture-in-picture channels, their own
+ * block on device 0). They are DVR vb descriptors, shared with vpss, vi and
+ * vdec through vo_get_buf()/vo_put_buf(); the frame interrupt shows the
+ * older of the next two filled ones.
+ *
+ * ioctls take an 80-byte record {dev, chn, timeout, -, values from word 4}:
+ *
+ *   0x4f00      forget everything
+ *   0x40504f01  a device: background, interface (0x20 HDMI, 4 VGA, 2 AHD,
+ *               1 CVBS, 0x40 LCD), sync (vo_sync_name[]), the user timing
+ *   0x40504f02  a channel: -, x, y, w, h, -, priority (its buffers)
+ *   0x40504f03 / 04  a channel on / off (dev 2: its block freed)
+ *   0x40504f05  the video layer: w, h, x, y, display w, h
+ *   0x40504f06  the image layer: format (0 ARGB1555, 1 ARGB8888), address,
+ *               w, h, x, y, display w, h, effect;  07 on, 08 off
+ *   0x40504f09  the cursor: format, x, y, w, h, effect;  0a on, 0b off,
+ *               0c its picture {user pointer, bytes}
+ *   0x40504f0d / 0e  a channel shown / hidden
+ *   0x40504f0f  the WBC's source;  0x40504f10 its attributes {-, w, h, a,
+ *               b, src fps, dst fps};  0x4f11 / 0x4f12 WBC on / off
+ *   0x40504f13  the WBC queue's depth;  0x40504f14 a captured frame
+ *               (waiting timeout ms);  0x40504f15 one back
+ *   0x40504f16  the device's channels forgotten
+ *   0x40504f17  where the WBC sends frames {mode (15: a VO channel), dev,
+ *               chn}
+ *   0x40504f18  a channel's buffers black
+ *   0x40504f19 / 1a  colour of device 0 / 1: luma, saturation, contrast,
+ *               hue (0..100, 50 neutral)
+ *   0x40504f1b  a channel buffer for user space;  0x40504f1c shown
+ *   0x824c4f1e  the EDID block (588 bytes)
+ *
+ * Registers at 0x31000000 (576 KiB): device n at n * 0x20000 (+0 update
+ * strobe, +0x10 background, +0x40 + 4 * chn the buffer shown, +0xc0 +
+ * 0x80 * chn the channels, +0x4000.. timing, +0x4044 frame interrupt,
+ * +0x5000 the layer's scaler, +0x6000 image layer, +0x8000 its scaler,
+ * +0x9000 cursor, +0xa000 its picture, +0xc000 / +0xd000 / +0xe000 hue,
+ * luma and saturation, contrast); +0x44000 / +0x45000 HDMI, +0x55000 /
+ * +0x57000 VGA and the DACs, +0x65000 CVBS, +0x70000.. WBC, +0x80000
+ * output routing. The clock divider and HDMI reset are at 0x20000000
+ * (+0x4c, +0x158), the pins at 0x10020000.
+ *
+ * Where it differs from xm_vo.ko: setting the video layer a second time
+ * works (xm_vo.ko looks its block up by an empty name and fails); the WBC
+ * 25 -> 11 fps pattern has its 11 frames (xm_vo.ko's table entry has a
+ * bit past the 25th, so 10); a signal while waiting for a WBC frame
+ * returns -ERESTARTSYS (xm_vo.ko goes on to take one off an empty queue).
+ */
+
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/sched.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/time.h>
+#include <linux/timer.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#define VO_BASE 0x31000000
+#define VO_SIZE 0x90000
+#define CRG_BASE 0x20000000
+#define MUX_BASE 0x10020000
+#define IRQ_DEV0 58
+#define IRQ_DEV1 60
+#define IRQ_WBC 61
+#define IRQ_HDMI 88
+
+#define N_DEV 2
+#define N_CHN 16
+#define N_BUF 3
+
+#define BUF_FREE 0
+#define BUF_TAKEN 1 /* being filled */
+#define BUF_FULL 2
+#define BUF_SHOWN 3
+
+#define INTF_CVBS 0x01
+#define INTF_AHD 0x02
+#define INTF_VGA 0x04
+#define INTF_HDMI 0x20
+#define INTF_LCD 0x40
+#define INTF_MIPI 0x80
+
+#define WBC_TO_VO 15
+
+/* The DVR vb descriptor (72 bytes), as vb.ko lays it out */
+struct vb_buf {
+	struct list_head list;
+	u32 all[2];
+	u32 phys, size;
+	u32 stride, width, height;
+	u32 pix;
+	u32 ref, w11;
+	u64 pts;
+	u32 bind_id, bind_dev, bind_chn;
+	u32 valid;
+};
+
+/* vb.ko, mmz.ko and the kernel */
+int vb_get_buf(u32 list, u32 size, struct vb_buf **out, int ms);
+int vb_put_buf(u32 list, struct vb_buf *b);
+int vb_flush_dcache(u32 phys, void *virt, u32 size);
+int mmz_alloc(const char *name, u32 size, u32 *phys);
+int mmz_free(u32 phys, u32 *size);
+void clk_get_pts(u64 *pts);
+
+/* A channel buffer: the descriptor, then xm_vo.ko's own two words */
+struct vo_buf {
+	struct vb_buf d;
+	u32 state;
+	u32 frame; /* the frame it was last taken off the screen in */
+};
+
+struct vo_chn {
+	u32 attr[7]; /* stride, x, y, w, h, -, priority */
+	u32 alloc, en, show;
+	struct vo_buf buf[N_BUF];
+	u32 pip_virt; /* dev 2's block, mapped */
+	u32 cur; /* the buffer shown */
+};
+
+/* A device, word for word as xm_vo.ko keeps it (/proc reads it so) */
+struct vo_dev {
+	u32 w0;
+	u32 tot_frm, dup_frm;
+	u32 w3[2];
+	u32 recv_frm[N_CHN];
+	u32 pub[15]; /* background, interface, sync, the user timing */
+	u32 vl[6]; /* w, h, x, y, display w, h */
+	u32 img[9]; /* format, address, w, h, x, y, display w, h, effect */
+	u32 cur_attr[6]; /* format, x, y, w, h, effect */
+	u32 vl_phys, vl_virt, vl_size, vl_used;
+	u32 w61;
+	struct vo_chn chn[N_CHN];
+	u32 w1214;
+	u32 img_en, cur_en;
+	u32 frame; /* frame interrupts */
+} __aligned(8);
+
+/* The EDID and what is read from it */
+struct vo_edid {
+	u8 raw[256];
+	u32 w64[64];
+	u32 max_clk; /* MHz */
+	u32 vsdb; /* an HDMI vendor block seen */
+	u32 uhd[4]; /* its 4K modes: 1, 2, 3, 4 */
+	u32 vact[4], hact[4], pclk[4]; /* detailed timings, pclk in 10 kHz */
+	u32 plug;
+};
+
+static struct vo_dev vo[N_DEV];
+static spinlock_t vo_lock[N_DEV];
+static DEFINE_SPINLOCK(hdmi_lock);
+static struct vo_edid edid;
+
+static struct {
+	spinlock_t lock;
+	struct vb_buf *last, *now, *next; /* (kept by a reset) */
+	u32 attr[7]; /* -, w, h, a, b, src fps, dst fps */
+	u32 last_sec, last_usec, frm_time;
+	u32 vb_succ, vb_fail, send_cnt;
+	u32 last_addr, now_addr, next_addr;
+	u32 src;
+	u32 buf_size;
+	u32 en;
+	u32 mode, dev, chn;
+	struct list_head queue;
+	u32 count, depth;
+	wait_queue_head_t wq;
+} wbc;
+
+static u32 csc[2][4]; /* luma, saturation, contrast, hue: HDMI, VGA */
+static atomic_t vo_dev_open;
+static void __iomem *regs, *crg, *mux;
+static struct timer_list hdmi_timer;
+
+static int hdmi;
+module_param(hdmi, int, 0444);
+MODULE_PARM_DESC(hdmi, "1: HDMI hot-plug and EDID");
+static int lcd;
+module_param(lcd, int, 0444);
+MODULE_PARM_DESC(lcd, "accepted for xm_vo.ko's sake, unused");
+
+/* round(256 * sin(d)), d = 0..180 degrees */
+static const int sintab[181] = {
+	0, 4, 9, 13, 18, 22, 27, 31, 36, 40, 44, 49, 53, 58, 62, 66, 71, 75,
+	79, 83, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136,
+	139, 143, 147, 150, 154, 158, 161, 165, 168, 171, 175, 178, 181, 184,
+	187, 190, 193, 196, 199, 202, 204, 207, 210, 212, 215, 217, 219, 222,
+	224, 226, 228, 230, 232, 234, 236, 237, 239, 241, 242, 243, 245, 246,
+	247, 248, 249, 250, 251, 252, 253, 254, 254, 255, 255, 255, 256, 256,
+	256, 256, 256, 256, 256, 255, 255, 255, 254, 254, 253, 252, 251, 250,
+	249, 248, 247, 246, 245, 243, 242, 241, 239, 237, 236, 234, 232, 230,
+	228, 226, 224, 222, 219, 217, 215, 212, 210, 207, 204, 202, 199, 196,
+	193, 190, 187, 184, 181, 178, 175, 171, 168, 165, 161, 158, 154, 150,
+	147, 143, 139, 136, 132, 128, 124, 120, 116, 112, 108, 104, 100, 96,
+	92, 88, 83, 79, 75, 71, 66, 62, 58, 53, 49, 44, 40, 36, 31, 27, 22, 18,
+	13, 9, 4, 0,
+};
+
+static const char *const vo_sync_name[] = {
+	"PAL", "NTSC", "960H_PAL", "960H_NTSC", "1080P24", "1080P25",
+	"1080P30", "720P50", "720P60", "720P30", "720P15", "1080P50",
+	"1080P60", "576P50", "480P60", "720P25", "800x600_60", "1024x768_60",
+	"1280x1024_60", "1366x768_60", "1440x900_60", "1280x800_60",
+	"1680x1050_60", "1920x2160_30", "1600x1200_60", "1920x1200_60",
+	"2560x1440_30", "2560x1440_60", "2560x1600_60", "3840x2160_25",
+	"3840x2160_30", "3840x2160_15", "3840x2160_60", "600x1024_60",
+	"800x1280_60", "1024x600_60", "USER",
+};
+
+static inline void W(u32 off, u32 v)
+{
+	writel(v, regs + off);
+}
+
+static inline u32 R(u32 off)
+{
+	return readl(regs + off);
+}
+
+static inline void crg_w(u32 off, u32 v)
+{
+	writel(v, crg + off);
+}
+
+static inline void mux_w(u32 off, u32 v)
+{
+	writel(v, mux + off);
+}
+
+/* The device's pixel clock divider: device 0 bits 0..5, 1 bits 8..13 */
+static void vo_clk_div(u32 dev, u32 div)
+{
+	u32 v;
+
+	crg_w(0, 1);
+	v = readl(crg + 0x4c);
+	if (dev)
+		v = (v & ~0x3f00) | div << 8;
+	else
+		v = (v & ~0x3f) | div;
+	crg_w(0x4c, v);
+	crg_w(0, 0);
+}
+
+#include "vo_timing.h"
+
+/*
+ * The WBC's frame-rate pattern: n of s frames, bit s - 1 the first
+ * (xm_vo.ko's frtc_table, a Euclidean rhythm)
+ */
+static u32 frc_mask(u32 s, u32 n)
+{
+	u32 q, r, g, m = 0, i = 0, k;
+
+	if (!n || n > s)
+		return 0;
+	q = s / n;
+	r = s % n;
+	g = frc_mask(n, r);
+	for (k = 0; k < n; k++) {
+		m |= 1u << (s - 1 - i);
+		i += q + ((g >> (n - 1 - k)) & 1);
+	}
+	return m;
+}
+
+static u32 gcd(u32 a, u32 b)
+{
+	while (b) {
+		u32 t = a % b;
+
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+static int sin_deg(int d)
+{
+	return d < 0 ? -sintab[-d] : sintab[d];
+}
+
+/* The contrast curve: 65 points, 50 a straight line */
+static void vo_con(int c, u32 dev)
+{
+	u32 lut[65];
+	int k;
+
+	memset(lut, 0, sizeof(lut));
+	if (c < 50) {
+		u32 u = 0x20, v;
+
+		for (k = 0; k <= 64; k++) {
+			v = (50 - c) * 2 + (u >> 6);
+			u += 0xff - (50 - c) * 4;
+			lut[k] = v > 0xfe ? 0xff : v;
+		}
+	} else {
+		int v;
+
+		if (c > 99)
+			c = 100;
+		c -= 50;
+		for (k = 0; k <= 64; k++) {
+			v = 0;
+			if (4 * k >= 2 * c) {
+				v = (k * 0x3fc - c * 0x1fe) / (0xff - c * 4);
+				if (v > 0xfe)
+					v = 0xff;
+			}
+			lut[k] = v;
+		}
+	}
+	for (k = 0; k <= 64; k++)
+		W((dev ? 0x12000 : 0xe000) + k * 4, lut[k]);
+}
+
+static void vo_hue(int hue, u32 dev)
+{
+	int v = 180 * hue / 50 - 180, si, co;
+	u32 b = dev ? 0x10000 : 0xc000;
+
+	if (v > 179)
+		v = 180;
+	if (v < -180)
+		v = -180;
+	si = sin_deg(v);
+	if (v + 90 <= 0)
+		co = -sintab[-(v + 90)];
+	else if (v + 90 <= 180)
+		co = sintab[v + 90];
+	else
+		co = -sintab[270 - v];
+	W(b + 0x18, co);
+	W(b + 0x1c, si);
+	W(b + 0x28, -si);
+	W(b + 0x2c, co);
+}
+
+static void vo_csc(u32 dev, const u32 *a)
+{
+	u32 b = dev ? 0x11000 : 0xd000;
+	u32 sat = (a[1] << 8) / 50;
+
+	memcpy(csc[dev], a, 4 * sizeof(u32));
+	W(b, (int)(a[0] << 8) / 50);
+	if (sat > 0x3fe)
+		sat = 0x3ff;
+	W(b + 4, sat);
+	W(b + 8, sat);
+	vo_con(a[2], dev);
+	vo_hue(a[3], dev);
+}
+
+static inline u64 buf_pts(struct vo_buf *b)
+{
+	return b->d.pts;
+}
+
+static int buf_index(struct vo_chn *c, void *buf)
+{
+	int i;
+
+	for (i = 0; i < N_BUF; i++)
+		if (buf == &c->buf[i])
+			return i;
+	return -1;
+}
+
+int vo_get_buf(u32 dev, u32 chn, void **buf)
+{
+	struct vo_dev *v;
+	struct vo_chn *c;
+	unsigned long flags;
+	u64 best = ~0ull;
+	int i, pick = -1;
+
+	dev &= 1;
+	if (chn >= N_CHN)
+		return -1;
+	v = &vo[dev];
+	c = &v->chn[chn];
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	if (!c->en)
+		goto fail;
+	*buf = NULL;
+	for (i = 0; i < N_BUF; i++) {
+		struct vo_buf *b = &c->buf[i];
+
+		if (b->state != BUF_FREE)
+			continue;
+		/* taken off the screen this frame and the scan not yet past
+		 * the line the timing names */
+		if (b->frame == v->frame &&
+		    R((dev << 17) + 0x4028) >= R((dev << 17) + 0x4020))
+			continue;
+		if (buf_pts(b) < best) {
+			best = buf_pts(b);
+			pick = i;
+		}
+	}
+	if (pick < 0)
+		goto fail;
+	*buf = &c->buf[pick];
+	c->buf[pick].state = BUF_TAKEN;
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return 0;
+fail:
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return -1;
+}
+EXPORT_SYMBOL(vo_get_buf);
+
+int vo_put_buf(u32 dev, u32 chn, void *buf, int show)
+{
+	struct vo_chn *c;
+	unsigned long flags;
+	int i;
+
+	dev &= 1;
+	if (chn >= N_CHN)
+		return -1;
+	c = &vo[dev].chn[chn];
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	i = buf_index(c, buf);
+	if (i < 0) {
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return -1;
+	}
+	if (show) {
+		c->buf[i].state = BUF_FULL;
+		clk_get_pts(&c->buf[i].d.pts);
+	} else {
+		c->buf[i].state = BUF_FREE;
+	}
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return 0;
+}
+EXPORT_SYMBOL(vo_put_buf);
+
+int vo_wbc_release_frame(struct vb_buf *b)
+{
+	vb_put_buf(0, b);
+	return 0;
+}
+EXPORT_SYMBOL(vo_wbc_release_frame);
+
+/*
+ * Once a frame: each channel moves on to the older of its next two filled
+ * buffers.
+ */
+static irqreturn_t vo_display_int(int irq, void *id)
+{
+	u32 dev = (u32)(uintptr_t)id, d = dev << 17, shown = 0;
+	struct vo_dev *v = &vo[dev];
+	unsigned long flags;
+	int n;
+
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	if (!R(d + 0x4044)) {
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return IRQ_NONE;
+	}
+	v->frame++;
+	W(d + 0x4044, 0);
+	for (n = 0; n < N_CHN; n++) {
+		struct vo_chn *c = &v->chn[n];
+		struct vo_buf *a, *b;
+		int step = 0;
+
+		if (!c->en)
+			continue;
+		a = &c->buf[(c->cur + 1) % N_BUF];
+		b = &c->buf[(c->cur + 2) % N_BUF];
+		if (a->state == BUF_FULL && buf_pts(a) != ~0ull)
+			step = (b->state == BUF_FULL && buf_pts(a) > buf_pts(b)) ? 2 : 1;
+		else if (b->state == BUF_FULL && buf_pts(b) != ~0ull)
+			step = 2;
+		if (!step)
+			continue;
+		c->buf[c->cur].state = BUF_FREE;
+		c->buf[c->cur].frame = v->frame;
+		c->cur = (c->cur + step) % N_BUF;
+		c->buf[c->cur].state = BUF_SHOWN;
+		W(d + 0x40 + 4 * n, c->cur);
+		shown |= 1 << n;
+		v->recv_frm[n]++;
+	}
+	v->tot_frm++;
+	if (!shown)
+		v->dup_frm++;
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return IRQ_HANDLED;
+}
+
+/* A WBC buffer back to where it came from (vb_buf's bind id: 8 list 1,
+ * 7 list 2, else 0) */
+static void wbc_put_vb(struct vb_buf *b)
+{
+	vb_put_buf(b->bind_id == 8 ? 1 : b->bind_id == 7 ? 2 : 0, b);
+}
+
+static struct vb_buf *wbc_pop(void)
+{
+	struct vb_buf *b = list_first_entry(&wbc.queue, struct vb_buf, list);
+
+	list_del(&b->list);
+	wbc.count--;
+	return b;
+}
+
+/* The WBC finished a frame: pass it on and give it the next buffer */
+static irqreturn_t vo_wbc_int(int irq, void *id)
+{
+	struct vb_buf *done;
+	unsigned long flags;
+	struct timeval tv;
+	u32 wh;
+
+	do_gettimeofday(&tv);
+	spin_lock_irqsave(&wbc.lock, flags);
+	if (!R(0x7104c)) {
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		return IRQ_NONE;
+	}
+	W(0x7104c, 0);
+	done = wbc.now;
+	wbc.last = wbc.now;
+	wbc.now = wbc.next;
+	wbc.next = NULL;
+	if (done) {
+		if (done->valid == 1) {
+			done->pix = 0;
+			done->bind_chn = wbc.chn;
+			done->bind_id = wbc.mode;
+			done->bind_dev = wbc.dev;
+			done->width = wbc.attr[1];
+			done->height = wbc.attr[2];
+			if (wbc.mode == WBC_TO_VO) {
+				vo_put_buf(wbc.dev, wbc.chn, done, 1);
+			} else if (wbc.depth) {
+				list_add_tail(&done->list, &wbc.queue);
+				if (++wbc.count > wbc.depth)
+					wbc_put_vb(wbc_pop());
+				wake_up_interruptible(&wbc.wq);
+			} else {
+				wbc_put_vb(done);
+			}
+			wbc.send_cnt++;
+		} else if (wbc.mode == WBC_TO_VO) {
+			vo_put_buf(wbc.dev, wbc.chn, done, 0);
+		} else {
+			vb_put_buf(0, done);
+		}
+	}
+	if (wbc.now)
+		wbc.now->valid = R(0x73200) != R(0x73208);
+	if (wbc.en && atomic_read(&vo_dev_open) > 0) {
+		int ret;
+
+		if (wbc.mode == WBC_TO_VO)
+			ret = vo_get_buf(wbc.dev, wbc.chn, (void **)&wbc.next);
+		else
+			ret = vb_get_buf(0, wbc.buf_size, &wbc.next, 0);
+		if (ret)
+			wbc.vb_fail++;
+		else
+			wbc.vb_succ++;
+	}
+	if (wbc.next) {
+		u32 p = wbc.next->phys + 0x80000000;
+
+		wh = wbc.attr[1] * wbc.attr[2];
+		W(0x73000, p >> 4);
+		W(0x73010, (p + wh) >> 4);
+		W(0x73080, (p + wh - wbc.attr[1]) >> 4);
+		W(0x73090, (p + wh - wbc.attr[1] + wh / 2) >> 4);
+		W(0x73058, wh >> 4);
+		W(0x7305c, wh >> 5);
+		W(0x73034, 1);
+	} else {
+		W(0x73034, 0);
+	}
+	wbc.last_addr = wbc.last ? wbc.last->phys : 0;
+	wbc.now_addr = wbc.now ? wbc.now->phys : 0;
+	wbc.next_addr = wbc.next ? wbc.next->phys : 0;
+	wbc.frm_time = tv.tv_usec - wbc.last_usec +
+		       1000000 * (tv.tv_sec - wbc.last_sec);
+	wbc.last_sec = tv.tv_sec;
+	wbc.last_usec = tv.tv_usec;
+	spin_unlock_irqrestore(&wbc.lock, flags);
+	return IRQ_HANDLED;
+}
+
+/*
+ * A scaler's step for in -> out pixels: the ratio in lowest terms brought
+ * near 1024, its integer and remainder parts, and the reciprocal; 0 when
+ * the ratio is not supported.
+ */
+struct wbc_step {
+	u32 out, in, whole, rem, recip, ok;
+};
+
+static void wbc_ratio(u32 in, u32 out, struct wbc_step *s)
+{
+	u32 g, m;
+
+	if (in == out) {
+		*s = (struct wbc_step){ 0x400, 0x400, 1, 0, 256, 1 };
+		return;
+	}
+	g = gcd(in, out);
+	s->out = out / g;
+	s->in = in / g;
+	if (s->in <= 0x400) {
+		m = 0x400 / s->in;
+		s->in *= m;
+		s->out *= m;
+		if (s->in < 0x400) {
+			s->in *= 2;
+			s->out *= 2;
+		}
+	}
+	s->whole = s->in / s->out;
+	s->recip = ((s->out >> 1) + 0x40000) / s->out;
+	s->rem = s->in % s->out;
+	s->ok = s->out * s->recip <= 0x40000;
+}
+
+static int vo_wbc_set_attr(const u32 *a)
+{
+	struct wbc_step h, v;
+	unsigned long flags;
+	u32 dev, sw, sh, size;
+
+	/* (8192 a side: the size stays in 32 bits) */
+	if (a[1] > 8192 || a[2] > 8192)
+		return -1;
+	size = 3 * a[2] * a[1] / 2;
+	if (wbc.en) {
+		pr_err("vo: vo_wbc_set_attr need disable\n");
+		return -1;
+	}
+	spin_lock_irqsave(&wbc.lock, flags);
+	memcpy(wbc.attr, a, sizeof(wbc.attr));
+	if (!wbc.buf_size) {
+		wbc.buf_size = size;
+	} else if (size > wbc.buf_size) {
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		pr_err("vo: too large size\n");
+		return -1;
+	}
+	W(0x73054, 1);
+	W(0x73038, 0);
+	W(0x73000, 0);
+	W(0x73010, 0);
+	W(0x73080, 0);
+	W(0x73090, 0);
+	W(0x73020, a[1] >> 4);
+	W(0x73024, a[1] >> 4);
+	W(0x73028, a[1] >> 4);
+	W(0x7302c, a[1] >> 4);
+	W(0x73030, (4 * a[3]) | (2 * a[4]) | a[3]);
+	W(0x71000, a[5] - 1);
+	W(0x71004, frc_mask(a[5], a[6]));
+	W(0x71044, 2);
+	W(0x71040, 1);
+	dev = (wbc.src >> 1) & 1;
+	sw = vo[dev].vl[4];
+	sh = vo[dev].vl[5];
+	if (sw > 16 * a[1] || sh > 4 * a[2]) {
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		pr_err("vo: not support destsize\n");
+		return -1;
+	}
+	wbc_ratio(sw, a[1], &h);
+	wbc_ratio(sh, a[2], &v);
+	W(0x70008, v.out);
+	W(0x7000c, v.in);
+	W(0x70010, v.whole);
+	W(0x70014, v.rem);
+	W(0x70018, v.recip);
+	W(0x7001c, v.ok);
+	W(0x70020, h.out);
+	W(0x70024, h.in);
+	W(0x70028, h.whole);
+	W(0x7002c, h.rem);
+	W(0x70030, h.recip);
+	W(0x70034, h.ok);
+	W(0x70000, 1);
+	W(0x72000, 0);
+	W(0x72004, a[1]);
+	W(0x72008, 0);
+	W(0x72010, a[2]);
+	spin_unlock_irqrestore(&wbc.lock, flags);
+	return 0;
+}
+
+/* The CEA extension's HDMI vendor block: maximum TMDS clock, 4K modes */
+static void edid_cea(void)
+{
+	const u8 *e = edid.raw;
+	u32 off = 0, after = 0, n = 10, uhd[4], vsdb = edid.vsdb;
+	u32 max_clk = edid.max_clk, k;
+
+	memcpy(uhd, edid.uhd, sizeof(uhd));
+	for (;;) {
+		u32 hdr = e[132 + off], len = (hdr & 0x1f) + 1;
+
+		if (132 + off + 9 >= sizeof(edid.raw))
+			break;
+		if (hdr >> 5 != 3) {
+			off += len;
+			if (after == 1)
+				break;
+			after = 0;
+		} else if (e[133 + off] != 3) {
+			/* (xm_vo.ko steps over other vendors' blocks only
+			 * when they are HDMI Forum's) */
+			after = 1;
+			if (e[133 + off] == 0xd8)
+				off += len;
+		} else {
+			u32 clk = 5 * e[139 + off], fl = e[140 + off], lat = 0;
+			u32 p, cnt;
+
+			if (fl & 0x80)
+				lat += 2;
+			if (fl & 0x40)
+				lat += 2;
+			if (!(fl & 0x20)) {
+				memcpy(edid.uhd, uhd, sizeof(uhd));
+				edid.max_clk = clk;
+				edid.vsdb = 1;
+				return;
+			}
+			lat += 2;
+			p = off + 140 + lat;
+			cnt = p < sizeof(edid.raw) ? e[p] >> 5 : 0;
+			for (k = 1; k <= cnt && p + k < sizeof(edid.raw); k++)
+				if (e[p + k] >= 1 && e[p + k] <= 4)
+					uhd[e[p + k] - 1] = e[p + k];
+			max_clk = clk;
+			vsdb = 1;
+			off += len;
+			after = 1;
+		}
+		if (!--n)
+			break;
+	}
+	memcpy(edid.uhd, uhd, sizeof(uhd));
+	edid.vsdb = vsdb;
+	edid.max_clk = max_clk;
+}
+
+/*
+ * HDMI DDC, one step per call: 0 asks for the EDID's first block, 1 takes
+ * it and asks for the second, 2 takes that and reads it.
+ */
+static void hdmi_timer_fn(unsigned long step)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&hdmi_lock, flags);
+	if (step == 0) {
+		W(0x4513c, 0);
+		W(0x45138, 0);
+		W(0x45134, 0);
+	} else if (step == 1) {
+		for (i = 0; i < 128; i++)
+			edid.raw[i] = R(0x45140);
+		W(0x4513c, 0);
+		W(0x45138, 128);
+		W(0x45134, 0);
+	} else if (step == 2) {
+		for (i = 128; i < 256; i++)
+			edid.raw[i] = R(0x45140);
+		if (edid.raw[128] == 2)
+			edid_cea();
+		for (i = 0; i < 4; i++) {
+			const u8 *t = edid.raw + 54 + 18 * i;
+
+			edid.pclk[i] = t[0] | t[1] << 8;
+			if (edid.pclk[i]) {
+				edid.hact[i] = t[2] + 16 * (t[4] & 0xf0);
+				edid.vact[i] = t[5] + 16 * (t[7] & 0xf0);
+			}
+		}
+	}
+	spin_unlock_irqrestore(&hdmi_lock, flags);
+}
+
+static void hdmi_step(unsigned long step, unsigned long when)
+{
+	hdmi_timer.data = step;
+	hdmi_timer.expires = when;
+	if (!timer_pending(&hdmi_timer))
+		add_timer(&hdmi_timer);
+}
+
+static irqreturn_t vo_hdmi_int(int irq, void *id)
+{
+	unsigned long flags;
+	u32 v;
+
+	spin_lock_irqsave(&hdmi_lock, flags);
+	v = R(0x45320);
+	if (v & 2) {
+		W(0x45320, v | 2);
+		if (v & 0x80) {
+			edid.plug = 1;
+			hdmi_step(0, jiffies + 50);
+		} else {
+			memset(&edid, 0, sizeof(edid));
+		}
+	}
+	if (R(0x45304) & 4) {
+		W(0x45304, 4);
+		if (!R(0x45138))
+			hdmi_step(1, jiffies);
+		else if (R(0x45138) == 128)
+			hdmi_step(2, jiffies);
+	}
+	spin_unlock_irqrestore(&hdmi_lock, flags);
+	return IRQ_HANDLED;
+}
+
+/* Wait for the device's buffers held by vpss and the others; 0 or -1 */
+static int wait_taken(u32 dev)
+{
+	int n, i, tries = 0;
+
+	for (n = 0; n < N_CHN; n++) {
+		struct vo_chn *c = &vo[dev].chn[n];
+
+		if (c->en || c->show) {
+			pr_err("vo: reset video layer error dev%d chn %d enable\n",
+			       dev, n);
+			return -1;
+		}
+		for (i = 0; i < N_BUF; i++)
+			while (c->buf[i].state == BUF_TAKEN) {
+				if (schedule_timeout_interruptible(msecs_to_jiffies(10)) ||
+				    tries++ > 200)
+					return -1;
+			}
+	}
+	return 0;
+}
+
+/* 0x40504f01: a device's interface and timing */
+static int vo_set_pub_attr(const u32 *r)
+{
+	u32 dev = r[0], d = dev << 17, intf = r[5], sync = r[6];
+	unsigned long flags, hflags;
+	int i;
+
+	if (dev > 1) {
+		pr_err("vo: not support dev %d\n", dev);
+		return -1;
+	}
+	if (!dev) {
+		W(0x80064, 0);
+		udelay(50);
+		W(0x80064, 1);
+		udelay(50);
+	}
+	memset(csc, 0, sizeof(csc));
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	spin_lock_irqsave(&hdmi_lock, hflags);
+	memcpy(vo[dev].pub, r + 4, sizeof(vo[dev].pub));
+	W(d + 0x4018, 0);
+	if (intf & INTF_HDMI) {
+		W(0x80000, dev);
+		crg_w(0x158, 0);
+		udelay(1);
+		crg_w(0x158, 1);
+		udelay(2);
+		W(0x456c0, 4);
+		W(0x45730, 15);
+		W(0x4512c, 0x73);
+		W(0x45130, 1);
+		W(0x45300, 4);
+	}
+	if (intf & INTF_VGA) {
+		mux_w(0x168, 0x400);
+		mux_w(0x16c, 0x400);
+		W(0x80004, dev);
+		W(0x57004, 0x41f);
+		W(0x80018, 0);
+		W(0x57008, 4);
+		W(0x55080, 16);
+		W(0x55084, 128);
+		W(0x55088, 128);
+	}
+	if (intf & INTF_AHD) {
+		W(0x80008, dev);
+		W(0x57004, 0x41f);
+		W(0x80014, 4);
+		W(0x57008, 4);
+	}
+	if (intf & INTF_CVBS) {
+		W(0x80008, dev);
+		W(0x57004, 0x41f);
+		W(0x80014, 6);
+		W(0x57008, 4);
+	}
+	vo_set_timing(dev, intf, sync);
+	W(d + 0x10, r[4]);
+	W(d, 1);
+	W(d + 0x4018, 1);
+	spin_unlock_irqrestore(&hdmi_lock, hflags);
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	/* the HDMI PHY's PLLs */
+	for (i = 12; ; ) {
+		if ((R(0x456a4) & 1) && (R(0x456bc) & 1))
+			break;
+		schedule_timeout_interruptible(msecs_to_jiffies(10));
+		if (!--i) {
+			pr_err("vo: set_pub_attr timeout\n");
+			break;
+		}
+	}
+	W(0x456d0, 7);
+	W(0x456f8, 0x70);
+	W(0x45338, 0);
+	W(0x456fc, 0x99);
+	W(0x45700, 0x99);
+	schedule_timeout_interruptible(msecs_to_jiffies(100));
+	W(0x45338, 1);
+	schedule_timeout_interruptible(msecs_to_jiffies(100));
+	W(0x456c8, 0);
+	schedule_timeout_interruptible(msecs_to_jiffies(100));
+	W(0x456c8, 15);
+	if (intf & (INTF_VGA | INTF_LCD)) {
+		mux_w(0x168, 0xc2);
+		mux_w(0x16c, 0xc2);
+	}
+	return 0;
+}
+
+/* The scaler step for in -> out lines or pixels: total, in, half, recip */
+static void layer_ratio(u32 in, u32 out, u32 *s)
+{
+	u32 g, m;
+
+	if (in == out) {
+		s[0] = s[1] = s[2] = 0x400;
+		s[3] = 256;
+		return;
+	}
+	g = gcd(in, out);
+	m = 0x400 / (out / g);
+	s[0] = m * (out / g);
+	s[2] = (s[0] + 1) / 2;
+	s[1] = m * (in / g);
+	s[3] = (s[2] + 0x40000) / s[0];
+}
+
+/* a device's video-layer block unmapped and given back */
+static void layer_free(struct vo_dev *v)
+{
+	u32 size;
+
+	if (v->vl_virt)
+		iounmap((void __iomem *)(uintptr_t)v->vl_virt);
+	if (v->vl_phys)
+		mmz_free(v->vl_phys, &size);
+	v->vl_virt = v->vl_phys = v->vl_size = v->vl_used = 0;
+}
+
+/* 0x40504f05: the video layer, its block allocated the first time */
+static int vo_set_layer(const u32 *r)
+{
+	u32 dev = r[0], w = r[4], h = r[5], dw = r[8], dh = r[9];
+	u32 phys = 0, size, hs[4], vs[4];
+	void __iomem *virt = NULL;
+	struct vo_dev *v;
+	unsigned long flags;
+	char name[32];
+
+	if (dev > 1)
+		return -1;
+	v = &vo[dev];
+	if (!dw || !dh || w > 0x1000 || (dw != w && w > 0xa80)) {
+		pr_err("vo: set_video_layer_attr error [%d, %d][%d, %d, %d, %d]\n",
+		       r[4], r[5], r[6], r[7], r[8], r[9]);
+		return -1;
+	}
+	if (v->vl_size) {
+		if (v->vl_size < 3 * ((3 * h * w) >> 1)) {
+			pr_err("vo: too large size\n");
+			return -1;
+		}
+	} else {
+		u32 a = (w + 383) & 0xfffffe80;
+
+		snprintf(name, sizeof(name), "vo_v_layer[%d]", dev);
+		size = a * 3 * h + ((a * 3 * h) >> 1);
+		if (mmz_alloc(name, size, &phys)) {
+			pr_err("vo: can't malloc memory\n");
+			return -1;
+		}
+		virt = ioremap(phys, size);
+	}
+	if (wait_taken(dev)) {
+		/* a block just allocated goes back */
+		if (virt)
+			iounmap(virt);
+		if (phys)
+			mmz_free(phys, &size);
+		return -1;
+	}
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	memcpy(v->vl, r + 4, sizeof(v->vl));
+	if (!v->vl_size) {
+		v->vl_phys = phys;
+		v->vl_size = size;
+		v->vl_virt = (u32)(uintptr_t)virt;
+	}
+	v->vl_used = 0;
+	memset(v->chn, 0, sizeof(v->chn));
+	layer_ratio(w, dw, hs);
+	layer_ratio(h, dh, vs);
+	/* (device 0's scaler, whichever device: as xm_vo.ko) */
+	W(0x5028, w);
+	W(0x5000, hs[0]);
+	W(0x5004, hs[1]);
+	W(0x5008, hs[2]);
+	W(0x500c, hs[3]);
+	W(0x5010, vs[0]);
+	W(0x5014, vs[1]);
+	W(0x5018, vs[2]);
+	W(0x501c, vs[3]);
+	W(0x502c, 1);
+	W(0x4040, 1);
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return 0;
+}
+
+static void buf_black(void *p, u32 stride, u32 h)
+{
+	if (!p || !stride || !h)
+		return;
+	memset(p, 0x10, stride * h);
+	if ((stride * h) >> 1)
+		memset(p + stride * h, 0x80, (stride * h) >> 1);
+}
+
+/* 0x40504f02: a channel's window and buffers; dev 2 a PIP channel on
+ * device 0 with its own block */
+static int vo_set_chn_attr(u32 *r)
+{
+	u32 pdev = r[0], dev = pdev & 1, n = r[1], stride, h = r[8], size;
+	u32 reg = (dev << 17) + (n << 7), base, i;
+	struct vo_dev *v = &vo[dev];
+	struct vo_chn *c;
+	unsigned long flags;
+	void *virt;
+	char name[32];
+
+	if (n >= N_CHN)
+		return -1;
+	c = &v->chn[n];
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	stride = (r[7] + 15) & ~15;
+	r[4] = stride;
+	if (!memcmp(c->attr, r + 4, sizeof(c->attr))) {
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	}
+	if (c->show) {
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		pr_err("vo: set chn attr error dev%d chn %d show\n", pdev, n);
+		return -1;
+	}
+	size = (stride * 3 * h) >> 1;
+	if (!c->alloc) {
+		u32 pip_phys = 0;
+
+		if (pdev == 2) {
+			void __iomem *p;
+
+			/* (xm_vo.ko allocates and maps with the lock held) */
+			spin_unlock_irqrestore(&vo_lock[dev], flags);
+			snprintf(name, sizeof(name), "vo_pip_chn[%d]", n);
+			if (mmz_alloc(name, 3 * size, &pip_phys)) {
+				pr_err("vo: can't malloc pip chn memory\n");
+				return -1;
+			}
+			p = ioremap(pip_phys, 3 * size);
+			spin_lock_irqsave(&vo_lock[dev], flags);
+			c->pip_virt = (u32)(uintptr_t)p;
+		} else if (3 * size > v->vl_size - v->vl_used) {
+			spin_unlock_irqrestore(&vo_lock[dev], flags);
+			pr_err("vo: chn %d out of buf\n", n);
+			return -1;
+		}
+		for (i = 0; i < N_BUF; i++) {
+			struct vb_buf *d = &c->buf[i].d;
+
+			d->stride = stride;
+			d->height = h;
+			d->size = size;
+			if (pdev == 2) {
+				d->phys = pip_phys + i * size;
+			} else {
+				d->phys = v->vl_phys + v->vl_used;
+				v->vl_used += size;
+			}
+		}
+	} else {
+		if (pdev == 2) {
+			spin_unlock_irqrestore(&vo_lock[dev], flags);
+			pr_err("vo: pip chn need reset\n");
+			return -1;
+		}
+		if (v->vl_used == 3 * c->buf[0].d.size) {
+			/* the only channel: its buffers made over */
+			v->vl_used = 0;
+			for (i = 0; i < N_BUF; i++) {
+				struct vb_buf *d = &c->buf[i].d;
+
+				d->phys = v->vl_phys + i * size;
+				d->stride = stride;
+				d->height = h;
+				d->size = size;
+			}
+			v->vl_used = 3 * size;
+		} else if (size > c->buf[0].d.size) {
+			spin_unlock_irqrestore(&vo_lock[dev], flags);
+			pr_err("vo: chn %d need reset\n", n);
+			return -1;
+		}
+	}
+	if (pdev == 2)
+		base = c->buf[0].d.phys;
+	else
+		base = v->vl_phys;
+	virt = (void *)(uintptr_t)(pdev == 2 ? c->pip_virt : v->vl_virt);
+	for (i = 0; i < N_BUF; i++)
+		buf_black(virt ? virt + c->buf[i].d.phys - base : NULL,
+			  stride, h);
+	c->alloc = 1;
+	memcpy(c->attr, r + 4, sizeof(c->attr));
+	W(reg + 0xf4, 0);
+	W(reg + 0xdc, stride);
+	W(reg + 0xd8, stride);
+	W(reg + 0xe0, r[5]);
+	W(reg + 0xe8, r[6]);
+	W(reg + 0xe4, r[5] + r[7] - 1);
+	W(reg + 0xec, r[6] + h - 1);
+	W(reg + 0xfc, stride * h);
+	for (i = 0; i < N_BUF; i++) {
+		W(reg + 0xc0 + 4 * i, c->buf[i].d.phys);
+		W(reg + 0xcc + 4 * i, c->buf[i].d.phys + stride * h);
+	}
+	W((dev << 17) + 0x40 + 4 * n, 0);
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return 0;
+}
+
+/* 0x40504f04: a channel off; a PIP channel's block freed */
+static int vo_chn_disable(const u32 *r)
+{
+	u32 dev = r[0] & 1, n = r[1], size;
+	struct vo_chn *c;
+	unsigned long flags;
+
+	if (n >= N_CHN)
+		return -1;
+	c = &vo[dev].chn[n];
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	if (r[0] != 2) {
+		c->en = 0;
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	}
+	size = 3 * c->buf[0].d.size;
+	if (c->show) {
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		pr_err("vo: pip chn is show\n");
+		return -1;
+	}
+	if (size) {
+		u32 phys = c->buf[0].d.phys;
+		void __iomem *p = (void __iomem *)(uintptr_t)c->pip_virt;
+
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		if (p)
+			iounmap(p);
+		if (mmz_free(phys, &size)) {
+			pr_err("vo: mmz_free pip_chn error\n");
+			return -1;
+		}
+		spin_lock_irqsave(&vo_lock[dev], flags);
+	}
+	memset(c, 0, sizeof(*c));
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	return 0;
+}
+
+/* 0x40504f0d / 0e: shown or hidden at the next frame; waits for it */
+static int vo_chn_show(const u32 *r, bool show)
+{
+	u32 dev = r[0] & 1, n = r[1], d = dev << 17;
+	struct vo_chn *c;
+	unsigned long flags;
+	int tries = 12;
+
+	if (n >= N_CHN)
+		return -1;
+	c = &vo[dev].chn[n];
+	if (show ? c->show == 1 : !c->show)
+		return 0;
+	spin_lock_irqsave(&vo_lock[dev], flags);
+	if (!show || c->en == 1) {
+		c->show = show;
+		W(d + (n << 7) + 0xf0, show);
+		W(d, 1);
+	}
+	spin_unlock_irqrestore(&vo_lock[dev], flags);
+	while (R(d) == 1) {
+		if (schedule_timeout_interruptible(msecs_to_jiffies(10)) ||
+		    !--tries) {
+			pr_err("vo dev[%d] chn[%d] %s timeout out\n", dev, n,
+			       show ? "show" : "hide");
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* 0x40504f14: a captured frame, waiting up to r[2] ms */
+static int vo_wbc_get(u32 *r)
+{
+	struct vb_buf *b, *out = NULL;
+	unsigned long flags;
+	long t;
+
+	t = msecs_to_jiffies(r[2]);
+	if (!wbc.count) {
+		t = wait_event_interruptible_timeout(wbc.wq, wbc.count, t);
+		if (t < 0)
+			return -ERESTARTSYS;
+	}
+	if (!t)
+		return -ERESTARTSYS;
+	spin_lock_irqsave(&wbc.lock, flags);
+	if (!wbc.count) {
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		return -ERESTARTSYS;
+	}
+	b = wbc_pop();
+	spin_unlock_irqrestore(&wbc.lock, flags);
+	if (wbc.mode) {
+		/* a copy in a buffer of the caller's own */
+		u32 size = 3 * wbc.attr[2] * wbc.attr[1] / 2;
+
+		vb_get_buf(0, size, &out, r[2]);
+		if (out) {
+			void __iomem *src = ioremap(b->phys, size);
+			void __iomem *dst = ioremap(out->phys, size);
+
+			if (src && dst) {
+				vb_flush_dcache(b->phys, (void __force *)src, size);
+				memcpy_fromio((void __force *)dst, src, size);
+			}
+			if (src)
+				iounmap(src);
+			if (dst)
+				iounmap(dst);
+			out->stride = b->stride;
+			out->width = b->width;
+			out->height = b->height;
+			out->pts = b->pts;
+		}
+		wbc_put_vb(b);
+	} else {
+		out = b;
+	}
+	if (!out)
+		return -1;
+	r[4] = out->phys;
+	r[5] = out->phys + out->height * out->width;
+	r[6] = r[5];
+	r[7] = wbc.attr[0];
+	r[8] = out->stride;
+	r[9] = out->width;
+	r[10] = out->height;
+	r[12] = (u32)out->pts;
+	r[13] = (u32)(out->pts >> 32);
+	r[14] = (u32)(uintptr_t)out;
+	return 0;
+}
+
+static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	void __user *u = (void __user *)arg;
+	unsigned long flags;
+	u32 r[21], dev, d;
+	int ret = 0, i;
+
+	memset(r, 0, sizeof(r));
+	if (u && cmd != 0x824c4f1e && copy_from_user(r, u, sizeof(r))) {
+		pr_err("vo_ioctl: copy_from_user error.\n");
+		return -1;
+	}
+	dev = r[0];
+	d = (dev & 1) << 17;
+	switch (cmd) {
+	case 0x4f00:
+		/* (theirs keeps the blocks and finds them again by name) */
+		for (i = 0; i < N_DEV; i++)
+			layer_free(&vo[i]);
+		memset(vo, 0, sizeof(vo));
+		spin_lock_init(&vo_lock[0]);
+		spin_lock_init(&vo_lock[1]);
+		memset(&wbc.attr, 0, sizeof(wbc) - offsetof(typeof(wbc), attr));
+		INIT_LIST_HEAD(&wbc.queue);
+		init_waitqueue_head(&wbc.wq);
+		mux_w(0xd40, 1);
+		W(0x80020, 1);
+		W(0x80038, 4);
+		return 0;
+	case 0x40504f01:
+		return vo_set_pub_attr(r);
+	case 0x40504f02:
+		return vo_set_chn_attr(r);
+	case 0x40504f03:
+		if (r[1] >= N_CHN)
+			return -1;
+		spin_lock_irqsave(&vo_lock[dev & 1], flags);
+		vo[dev & 1].chn[r[1]].en = 1;
+		spin_unlock_irqrestore(&vo_lock[dev & 1], flags);
+		return 0;
+	case 0x40504f04:
+		return vo_chn_disable(r);
+	case 0x40504f05:
+		return vo_set_layer(r);
+	case 0x40504f06:
+		if (dev > 1 || !r[10] || !r[11])
+			return -1;
+		d = dev << 17;
+		spin_lock_irqsave(&vo_lock[dev], flags);
+		memcpy(vo[dev].img, r + 4, sizeof(vo[dev].img));
+		W(d + 0x6038, r[4]);
+		W(d + 0x6014, r[6] * (r[4] ? 4 : 2));
+		W(d + 0x6010, r[6] / (r[4] ? 1 : 2));
+		W(d + 0x600c, r[7]);
+		W(d + 0x6028, r[5]);
+		W(d + 0x6018, r[8]);
+		W(d + 0x6020, r[9]);
+		W(d + 0x601c, r[8] + r[10] - 1);
+		W(d + 0x6024, r[9] + r[11] - 1);
+		W(d + 0x6044, 1);
+		W(d + 0x603c, (r[12] >> 8) & 0xff);
+		W(d + 0x6040, (r[12] >> 16) & 0xff);
+		W(d + 0x6000, 1);
+		W(d + 0x8000, r[6] == r[10] ? 0x400 : (r[6] << 10) / r[10] - 1);
+		W(d + 0x8004, (r[7] << 10) / r[11]);
+		W(d + 0x8040, 1);
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	case 0x40504f07:
+	case 0x40504f08:
+		if (dev > 1)
+			return -1;
+		d = dev << 17;
+		spin_lock_irqsave(&vo_lock[dev], flags);
+		vo[dev].img_en = cmd == 0x40504f07;
+		W(d + 0x6004, vo[dev].img_en);
+		W(d + 0x6000, 1);
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	case 0x40504f09:
+		if (dev > 1)
+			return -1;
+		d = dev << 17;
+		spin_lock_irqsave(&vo_lock[dev], flags);
+		memcpy(vo[dev].cur_attr, r + 4, sizeof(vo[dev].cur_attr));
+		W(d + 0x9038, 0);
+		W(d + 0x9010, r[5]);
+		W(d + 0x9018, r[6]);
+		W(d + 0x9014, r[5] + r[7] - 1);
+		W(d + 0x901c, r[6] + r[8] - 1);
+		W(d + 0x9034, 1);
+		W(d + 0x902c, (r[9] >> 8) & 0xff);
+		W(d + 0x9030, 0);
+		W(d + 0x9024, (r[9] >> 24) & 0xf);
+		W(d + 0x9028, r[9] >> 28);
+		W(d + 0x9000, 1);
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	case 0x40504f0a:
+	case 0x40504f0b:
+		if (dev > 1)
+			return -1;
+		d = dev << 17;
+		spin_lock_irqsave(&vo_lock[dev], flags);
+		vo[dev].cur_en = cmd == 0x40504f0a;
+		W(d + 0x9004, vo[dev].cur_en);
+		W(d + 0x9000, 1);
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	case 0x40504f0c: {
+		u32 len = r[5], *pic;
+
+		if (dev > 1 || !r[4] || len > 0x800)
+			return -1;
+		d = dev << 17;
+		pic = kzalloc(len + 4, GFP_KERNEL);
+		if (!pic) {
+			pr_err("vo: kmalloc failed\n");
+			return -1;
+		}
+		if (copy_from_user(pic, (void __user *)(uintptr_t)r[4], len)) {
+			kfree(pic);
+			pr_err("vo: copy_from_user error.\n");
+			return -1;
+		}
+		W(d + 0x9008, 1);
+		for (i = 0; i < len; i += 4)
+			W(d + 0xa000 + i, pic[i / 4]);
+		W(d + 0x9008, 0);
+		kfree(pic);
+		return 0;
+	}
+	case 0x40504f0d:
+	case 0x40504f0e:
+		return vo_chn_show(r, cmd == 0x40504f0d);
+	case 0x40504f0f:
+		spin_lock_irqsave(&wbc.lock, flags);
+		wbc.src = r[4];
+		W(0x80010, r[4]);
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		return 0;
+	case 0x40504f10:
+		return vo_wbc_set_attr(r + 4);
+	case 0x4f11:
+	case 0x4f12:
+		spin_lock_irqsave(&wbc.lock, flags);
+		wbc.en = cmd == 0x4f11;
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		/* off: until the WBC lets go of its buffers */
+		for (i = 6; cmd == 0x4f12 && i; i--) {
+			if (!(wbc.last_addr | wbc.now_addr | wbc.next_addr))
+				break;
+			schedule_timeout_interruptible(msecs_to_jiffies(40));
+		}
+		return 0;
+	case 0x40504f13:
+		spin_lock_irqsave(&wbc.lock, flags);
+		while (wbc.count)
+			wbc_put_vb(wbc_pop());
+		wbc.depth = r[4];
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		return 0;
+	case 0x40504f14:
+		ret = vo_wbc_get(r);
+		break;
+	case 0x40504f15:
+		vb_put_buf(0, (struct vb_buf *)(uintptr_t)r[14]);
+		return 0;
+	case 0x40504f16:
+		if (dev > 1 || wait_taken(dev))
+			return -1;
+		spin_lock_irqsave(&vo_lock[dev], flags);
+		memset(vo[dev].chn, 0, sizeof(vo[dev].chn));
+		vo[dev].vl_used = 0;
+		spin_unlock_irqrestore(&vo_lock[dev], flags);
+		return 0;
+	case 0x40504f17:
+		if (wbc.depth) {
+			pr_err("vo: bind/unbind need depth is 0\n");
+			return -1;
+		}
+		spin_lock_irqsave(&wbc.lock, flags);
+		wbc.mode = r[4];
+		wbc.dev = r[5];
+		wbc.chn = r[6];
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		return 0;
+	case 0x40504f18: {
+		struct vo_dev *v = &vo[dev & 1];
+		struct vo_chn *c;
+
+		if (r[1] >= N_CHN)
+			return -1;
+		c = &v->chn[r[1]];
+		spin_lock_irqsave(&vo_lock[dev & 1], flags);
+		for (i = 0; i < N_BUF; i++) {
+			struct vb_buf *b = &c->buf[i].d;
+			void *p;
+
+			if (!b->phys || !b->size)
+				continue;
+			if (dev == 2)
+				p = (void *)(uintptr_t)c->pip_virt +
+				    ((3 * b->height * b->stride) >> 1);
+			else
+				p = (void *)(uintptr_t)v->vl_virt + b->phys -
+				    v->vl_phys;
+			buf_black(p, b->stride, b->height);
+		}
+		spin_unlock_irqrestore(&vo_lock[dev & 1], flags);
+		return 0;
+	}
+	case 0x40504f19:
+	case 0x40504f1a:
+		vo_csc(cmd == 0x40504f1a, r + 4);
+		return 0;
+	case 0x40504f1b: {
+		struct vb_buf *b = NULL;
+
+		ret = vo_get_buf(dev, r[1], (void **)&b);
+		if (ret) {
+			ret = -1;
+			break;
+		}
+		r[4] = b->phys;
+		/* the chroma where the display reads it (theirs multiplies the
+		 * width, which these buffers never had set) */
+		r[5] = b->phys + b->height * b->stride;
+		r[6] = r[5];
+		r[8] = b->stride;
+		r[9] = b->width;
+		r[10] = b->height;
+		r[12] = (u32)b->pts;
+		r[13] = (u32)(b->pts >> 32);
+		r[14] = (u32)(uintptr_t)b;
+		break;
+	}
+	case 0x40504f1c:
+		vo_put_buf(dev, r[1], (void *)(uintptr_t)r[14], 1);
+		return 0;
+	case 0x824c4f1e: {
+		struct vo_edid *e = kmalloc(sizeof(*e), GFP_KERNEL);
+
+		if (!e)
+			return -1;
+		spin_lock_irqsave(&hdmi_lock, flags);
+		*e = edid;
+		spin_unlock_irqrestore(&hdmi_lock, flags);
+		ret = copy_to_user(u, e, sizeof(*e)) ? -1 : 0;
+		kfree(e);
+		if (ret)
+			pr_err("vo_ioctl edid: copy_to_user error.\n");
+		return ret;
+	}
+	default:
+		pr_err("vo_ioctl: cmd error\n");
+		return -1;
+	}
+	if (copy_to_user(u, r, sizeof(r))) {
+		pr_err("vo_ioctl: copy_to_user error.\n");
+		return -1;
+	}
+	return ret;
+}
+
+static int vo_open(struct inode *inode, struct file *file)
+{
+	atomic_inc(&vo_dev_open);
+	return 0;
+}
+
+static int vo_release(struct inode *inode, struct file *file)
+{
+	atomic_dec(&vo_dev_open);
+	return 0;
+}
+
+static const struct file_operations vo_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = vo_ioctl,
+	.open = vo_open,
+	.release = vo_release,
+};
+
+static struct miscdevice vo_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "vo",
+	.fops = &vo_fops,
+};
+
+static const char *intf_mux2(u32 intf)
+{
+	if (intf & INTF_VGA)
+		return "VGA";
+	if (intf & INTF_AHD)
+		return "AHD";
+	if (intf & INTF_CVBS)
+		return "CVBS";
+	return " ";
+}
+
+static const char *sync_name(u32 s)
+{
+	return s < ARRAY_SIZE(vo_sync_name) ? vo_sync_name[s] : "";
+}
+
+static int vo_proc_show(struct seq_file *m, void *p)
+{
+	static const char *const uhd[] = {
+		"3840*2160p 29.97 30Hz, 16:9", "3840*2160p 25Hz, 16:9",
+		"3840*2160p 23.98 24Hz, 16:9",
+		"4096*2160p 23.98 24Hz, 256:135",
+	};
+	int n, c, i;
+
+	seq_printf(m, "[VO] BUILD TIME:[%s %s]\n\n", __DATE__, __TIME__);
+	seq_puts(m, "----------------------------VO DEV ATTR------------------------------------\n");
+	seq_puts(m, "DevId  DevEn  Mux1   Mux2   Mux3   InfSync       BkColor\n");
+	for (n = 0; n < N_DEV; n++)
+		seq_printf(m, "%-5d  %-5s  %-5s  %-5s  %-5s  %-12s  %-7x\n", n,
+			   "Y", vo[n].pub[1] & INTF_HDMI ? "HDMI" : " ",
+			   intf_mux2(vo[n].pub[1]),
+			   vo[n].pub[1] & INTF_MIPI ? "MIPI" : " ",
+			   sync_name(vo[n].pub[2]), vo[n].pub[0]);
+	seq_puts(m, "----------------------------VO CSC ATTR------------------------------------\n");
+	seq_puts(m, "Type  Luma  Saturation  Contrast  Hue\n");
+	seq_printf(m, "%-4s  %-4d  %-10d  %-8d  %-3d\n", "HDMI", csc[0][0],
+		   csc[0][1], csc[0][2], csc[0][3]);
+	seq_printf(m, "%-4s  %-4d  %-10d  %-8d  %-3d\n", "VGA", csc[1][0],
+		   csc[1][1], csc[1][2], csc[1][3]);
+	seq_puts(m, "----------------------------VO IMAGE LAYER ATTR----------------------------\n");
+	seq_puts(m, "DevId  ImgEn  ImgW  ImgH  DispX  DispY  DispW  DispH  Addr      Format    Effect\n");
+	for (n = 0; n < N_DEV; n++) {
+		u32 *a = vo[n].img;
+
+		seq_printf(m, "%-5d  %-5s  %-4d  %-4d  %-5d  %-5d  %-5d  %-5d  %-8x  %-8s  %-6X\n",
+			   n, vo[n].img_en ? "Y" : "N", a[2], a[3], a[4], a[5],
+			   a[6], a[7], a[1], a[0] ? "ARGB8888" : "ARGB1555",
+			   a[8]);
+	}
+	seq_puts(m, "----------------------------VO CURSOR LAYER ATTR---------------------------\n");
+	seq_puts(m, "DevId  X     Y     Width  Height  Format    Effect\n");
+	/* (the image layer's effect, as xm_vo.ko shows it) */
+	for (n = 0; n < N_DEV; n++) {
+		u32 *a = vo[n].cur_attr;
+
+		seq_printf(m, "%-5d  %-4d  %-4d  %-5d  %-6d  %-8s  %-6X\n", n,
+			   a[1], a[2], a[3], a[4],
+			   a[0] ? "ARGB8888" : "ARGB1555", vo[n].img[8]);
+	}
+	seq_puts(m, "----------------------------VO VIDEO LAYER ATTR----------------------------\n");
+	seq_puts(m, "DevId  ImgW  ImgH  DispX  DispY  DispW  DispH  Format\n");
+	for (n = 0; n < N_DEV; n++) {
+		u32 *a = vo[n].vl;
+
+		seq_printf(m, "%-5d  %-4d  %-4d  %-5d  %-5d  %-5d  %-5d  %-6s\n",
+			   n, a[0], a[1], a[2], a[3], a[4], a[5], "SP420");
+	}
+	seq_puts(m, "----------------------------VO CHN ATTR------------------------------------\n");
+	seq_puts(m, "LayerId  ChnId  ChnEn  Show  X     Y     Width  Height  Format  Prior  Addr\n");
+	for (n = 0; n < N_DEV; n++)
+		for (c = 0; c < N_CHN; c++) {
+			struct vo_chn *ch = &vo[n].chn[c];
+
+			if (ch->alloc != 1)
+				continue;
+			seq_printf(m, "%-7d  %-5d  %-5s  %-4s  %-4d  %-4d  %-5d  %-6d  %-6s  %-5d  %-8x\n",
+				   n, c, ch->en ? "Y" : "N",
+				   ch->show ? "Y" : "N", ch->attr[1],
+				   ch->attr[2], ch->attr[3], ch->attr[4],
+				   "SP420", ch->attr[6], ch->buf[0].d.phys);
+		}
+	seq_puts(m, "----------------------------VO DEV INFO------------------------------------\n");
+	seq_puts(m, "Dev  TotFrm    DupFrm\n");
+	for (n = 0; n < N_DEV; n++)
+		seq_printf(m, "%-3d  %-8d  %-8d\n", n, vo[n].tot_frm,
+			   vo[n].dup_frm);
+	seq_puts(m, "----------------------------VO CHN INFO------------------------------------\n");
+	seq_puts(m, "Dev  Chn  RevcFrm   BufState\n");
+	for (n = 0; n < N_DEV; n++)
+		for (c = 0; c < N_CHN; c++) {
+			struct vo_chn *ch = &vo[n].chn[c];
+
+			if (ch->alloc == 1)
+				seq_printf(m, "%-3d  %-3d  %-8d  %-2d  %-2d  %-2d\n",
+					   n, c, vo[n].recv_frm[c],
+					   ch->buf[0].state, ch->buf[1].state,
+					   ch->buf[2].state);
+		}
+	seq_puts(m, "----------------------------VO WBC STATUS----------------------------------\n");
+	seq_puts(m, "FrmTime  FrmRate  VBSucc  VBFail  SendCnt  LastAddr  NowAddr   NextAddr\n");
+	seq_printf(m, "%-7d  %-7d  %-6d  %-6d  %-7d  %-8x  %-8x  %-8x\n",
+		   wbc.frm_time,
+		   wbc.frm_time ? ((wbc.frm_time >> 1) + 1000000) / wbc.frm_time : 0,
+		   wbc.vb_succ, wbc.vb_fail, wbc.send_cnt, wbc.last_addr,
+		   wbc.now_addr, wbc.next_addr);
+	if (!hdmi)
+		return 0;
+	seq_puts(m, "--------------------------------------VO EDID INFO---------------------------------------\n");
+	seq_puts(m, "/*00H:*/ ");
+	for (i = 0; i < 256; i++) {
+		seq_printf(m, "0x%02x,", edid.raw[i]);
+		if (!((i + 1) & 0xf)) {
+			seq_puts(m, "\n");
+			if (i != 255)
+				seq_printf(m, "/*%x0H:*/ ", (i >> 4) + 1);
+		}
+	}
+	seq_puts(m, "--------------------------------------VO EDID VSDB---------------------------------------\n");
+	if (edid.vsdb == 1) {
+		seq_printf(m, "max_clk    %dMHz\n", edid.max_clk);
+		for (i = 0; i < 4; i++)
+			if (edid.uhd[i] >= 1 && edid.uhd[i] <= 4)
+				seq_printf(m, "%s\n", uhd[edid.uhd[i] - 1]);
+	}
+	seq_puts(m, "----------------------------------VO EDID DETAIL TIMEING---------------------------------\n");
+	for (i = 0; i < 4; i++)
+		if (edid.pclk[i] > 30)
+			seq_printf(m, "%d*%d  %d \n", edid.hact[i], edid.vact[i],
+				   edid.pclk[i] / 100);
+	seq_puts(m, "-------------------------------------VO EDID PLUG DETECT---------------------------------\n");
+	if (edid.plug == 1)
+		seq_puts(m, "hdmi plug in\n");
+	else if (!edid.plug)
+		seq_puts(m, "hdmi plug out\n");
+	return 0;
+}
+
+static int vo_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, vo_proc_show, NULL);
+}
+
+static const struct file_operations vo_proc_fops = {
+	.owner = THIS_MODULE,
+	.open = vo_proc_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int __init xm_vo_init(void)
+{
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct vo_dev) != 4872);
+	BUILD_BUG_ON(sizeof(struct vo_edid) != 588);
+	BUILD_BUG_ON(sizeof(struct vb_buf) != 72);
+	spin_lock_init(&vo_lock[0]);
+	spin_lock_init(&vo_lock[1]);
+	spin_lock_init(&wbc.lock);
+	INIT_LIST_HEAD(&wbc.queue);
+	init_waitqueue_head(&wbc.wq);
+	proc_create("umap/vo", 0644, NULL, &vo_proc_fops);
+	regs = ioremap(VO_BASE, VO_SIZE);
+	crg = ioremap(CRG_BASE, 0x1000);
+	mux = ioremap(MUX_BASE, 0x1000);
+	if (!regs || !crg || !mux) {
+		pr_err("VO: ioremap video in base failed!\n");
+		ret = -ENOMEM;
+		goto err_map;
+	}
+	ret = misc_register(&vo_misc);
+	if (ret) {
+		pr_err("VO: register vo device failed!\n");
+		ret = -ENODEV;
+		goto err_map;
+	}
+	ret = request_irq(IRQ_DEV0, vo_display_int, 0, "vo", (void *)0);
+	if (ret) {
+		pr_err("VO: VO_DEV0_IRQ request_irq failed!\n");
+		goto err_misc;
+	}
+	ret = request_irq(IRQ_DEV1, vo_display_int, 0, "vo1", (void *)1);
+	if (ret)
+		goto err_irq0;
+	ret = request_irq(IRQ_WBC, vo_wbc_int, 0, "wbc", NULL);
+	if (ret)
+		goto err_irq1;
+	if (hdmi) {
+		setup_timer(&hdmi_timer, hdmi_timer_fn, 0);
+		/* the DDC and hot-plug pins */
+		mux_w(0x174, 0x82);
+		mux_w(0x178, 0x82);
+		mux_w(0x17c, 0x82);
+		mux_w(0x180, 0x82);
+		ret = request_irq(IRQ_HDMI, vo_hdmi_int, 0, "hdmi", NULL);
+		if (ret) {
+			pr_err("VO: VO_DEV1_IRQ request_irq failed!\n");
+			goto err_wbc;
+		}
+		W(0x4512c, 0x73);
+		W(0x45130, 1);
+		W(0x45300, 4);
+		if (R(0x45320) & 0x80)
+			hdmi_step(0, jiffies + 50);
+	}
+	return 0;
+
+err_wbc:
+	free_irq(IRQ_WBC, NULL);
+err_irq1:
+	free_irq(IRQ_DEV1, (void *)1);
+err_irq0:
+	pr_err("VO: VO_DEV1_IRQ request_irq failed!\n");
+	free_irq(IRQ_DEV0, (void *)0);
+err_misc:
+	misc_deregister(&vo_misc);
+err_map:
+	if (mux)
+		iounmap(mux);
+	if (crg)
+		iounmap(crg);
+	if (regs)
+		iounmap(regs);
+	remove_proc_entry("umap/vo", NULL);
+	return ret;
+}
+
+static void __exit xm_vo_exit(void)
+{
+	int i;
+
+	misc_deregister(&vo_misc);
+	free_irq(IRQ_DEV0, (void *)0);
+	free_irq(IRQ_DEV1, (void *)1);
+	free_irq(IRQ_WBC, NULL);
+	if (hdmi) {
+		free_irq(IRQ_HDMI, NULL);
+		del_timer_sync(&hdmi_timer);
+	}
+	for (i = 0; i < N_DEV; i++)
+		layer_free(&vo[i]);
+	iounmap(mux);
+	iounmap(crg);
+	iounmap(regs);
+	remove_proc_entry("umap/vo", NULL);
+}
+
+module_init(xm_vo_init);
+module_exit(xm_vo_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("XM8521DV200 DVR video output (open xm_vo)");

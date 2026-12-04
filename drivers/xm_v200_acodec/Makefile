@@ -3,7 +3,12 @@ ifneq ($(KERNELRELEASE),)
 # open_acodec.ko: OpenIPC firmware names the open modules that replace
 # vendor blobs open_*, and the module's name is the file's.
 obj-m := open_acodec.o
+# ACODEC_CHIP=xm530: the XM530's (and XM8520D's) codec, xm530_acodec.c
+ifeq ($(ACODEC_CHIP),xm530)
+open_acodec-objs := xm530_acodec.o
+else
 open_acodec-objs := xm_v200_acodec.o
+endif
 # ACODEC_CHIP=v200 (XM530V200; default), xm533, xm535 (D1/D2), xm535w1 or
 # xm232
 ifeq ($(ACODEC_CHIP),xm232)

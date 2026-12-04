@@ -13,6 +13,14 @@ endif
 ifeq ($(DDR_CHIP),v200)
 ccflags-y += -DDDR_V200
 endif
+# the DVRs: DDR_CHIP=xm8521dv200 (the XM530V200's, its counters at
+# 0x2004c000) or xm8520d (the XM530's DDR controller, IRQ 95)
+ifeq ($(DDR_CHIP),xm8521dv200)
+ccflags-y += -DDDR_V200 -DDDR_XM8521DV200
+endif
+ifeq ($(DDR_CHIP),xm8520d)
+ccflags-y += -DDDR_V200 -DDDR_XM8520D
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 

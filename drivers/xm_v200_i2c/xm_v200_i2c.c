@@ -26,6 +26,13 @@
  * build time. The XM232's has the XM533's names and the XM535's timing and
  * resets, leaves the pins as they are, and sets its buses up again after a
  * resume.
+ *
+ * The DVRs' xm_i2c.ko (I2C_CHIP=xm8520d, xm8521dv200) is the same with the
+ * XM535's timing: /dev/xm_i2c, xm_i2c1, xm_i2c2 (and xm_i2c3: four buses on
+ * the XM8520D). Buses 0 and 1 are reset as above, buses 2 and 3 by a bit
+ * each of 0x20000098 (low for bus 2's 1, bus 3's 0); the resets hold 100 us,
+ * a FIFO reset 1 us, and the status is polled every 10 us, as the
+ * XM530V200's. They have no ioctl 4.
  */
 
 #include <linux/delay.h>
@@ -40,7 +47,11 @@
 #define I2C_BASE 0x10000000
 #define PINMUX_BASE 0x10020000
 #define RESET_BASE 0x20000090 /* in the clock block, a register per bus */
+#if defined(I2C_CHIP_XM8520D)
+#define N_BUS 4
+#else
 #define N_BUS 3
+#endif
 
 #define I2C_CTRL 0x00
 #define I2C_ADDR 0x0c
@@ -69,6 +80,12 @@ struct pin {
 	u8 val;
 };
 
+/* a bus reset: assert, then release, at RESET_BASE + off */
+struct reset {
+	u16 off;
+	u32 assert, release;
+};
+
 struct chip {
 	const char *names[N_BUS];
 	u32 timing[7];
@@ -77,7 +94,54 @@ struct chip {
 	struct pin pins[N_BUS][2];
 };
 
-#if defined(I2C_CHIP_XM232)
+/* The resets, the delays and the messages: the cameras', or the DVRs' */
+#if defined(I2C_CHIP_XM8520D) || defined(I2C_CHIP_XM8521DV200)
+#define I2C_DVR 1
+static const struct reset resets_of[N_BUS] = {
+	{0x0, 0xa9b10000, 1},
+	{0x4, 0xa9b10001, 1},
+	{0x8, 2, 3},
+#if N_BUS > 3
+	{0x8, 1, 3},
+#endif
+};
+#define RESET_US 100
+#define FIFO_US 1
+#define POLL_US 10
+#else
+#define I2C_DVR 0
+static const struct reset resets_of[N_BUS] = {
+	{0x0, 0xa9b10000, 1},
+	{0x4, 0xa9b10001, 1},
+	{0x8, 0xa9b10002, 1},
+};
+#define RESET_US 100
+#define FIFO_US 1
+#define POLL_US 10
+#endif
+
+#if defined(I2C_CHIP_XM8520D)
+static const struct chip chip = {
+	{"xm_i2c", "xm_i2c1", "xm_i2c2", "xm_i2c3"},
+	{0xa8, 0xa8, 0xa8, 0xa8, 0xa8, 0x50, 0xfc},
+	true,
+	true,
+	{{{0x80, 0x82}, {0x88, 0x82}},
+	 {{0x400, 0x82}, {0x404, 0x82}},
+	 {{0x480, 0x82}, {0x488, 0x82}},
+	 {{0x500, 0x82}, {0x508, 0x82}}},
+};
+#elif defined(I2C_CHIP_XM8521DV200)
+static const struct chip chip = {
+	{"xm_i2c", "xm_i2c1", "xm_i2c2"},
+	{0xa8, 0xa8, 0xa8, 0xa8, 0xa8, 0x50, 0xfc},
+	true,
+	true,
+	{{{0x28, 0x84}, {0x30, 0x84}},
+	 {{0x2c, 0x84}, {0x34, 0x84}},
+	 {{0x38, 0x84}, {0x3c, 0x84}}},
+};
+#elif defined(I2C_CHIP_XM232)
 static const struct chip chip = {
 	{"xm_i2c", "xm_i2c1", "xm_i2c2"},
 	{0xa8, 0xa8, 0xa8, 0xa8, 0xa8, 0x50, 0xfc},
@@ -131,17 +195,24 @@ static void wr(int bus, unsigned int off, u32 v)
 	writel(v, bus_regs[bus] + off);
 }
 
+/* udelay() takes no more than 2 ms on ARM */
+static void reset_delay(void)
+{
+	mdelay(RESET_US / 1000);
+	udelay(RESET_US % 1000);
+}
+
 /* caller holds i2c_lock */
 static void bus_setup(int bus)
 {
 	int i;
 
 	if (chip.reset) {
-		writel(0xa9b10000 | bus, resets + bus * 4);
-		udelay(100);
-		writel(1, resets + bus * 4);
+		writel(resets_of[bus].assert, resets + resets_of[bus].off);
+		reset_delay();
+		writel(resets_of[bus].release, resets + resets_of[bus].off);
 	}
-	udelay(100);
+	reset_delay();
 	for (i = 0; i < 7; i++)
 		wr(bus, I2C_TIMING + i * 4, chip.timing[i]);
 }
@@ -151,9 +222,9 @@ static void fifo_reset(int bus, u32 bit)
 	u32 c = rd(bus, I2C_CTRL);
 
 	wr(bus, I2C_CTRL, c | bit);
-	udelay(1);
+	udelay(FIFO_US);
 	wr(bus, I2C_CTRL, c & ~bit);
-	udelay(1);
+	udelay(FIFO_US);
 }
 
 static void push(int bus, u32 v, int n)
@@ -169,7 +240,7 @@ static bool wait_status(int bus, u32 bit)
 	for (i = 0; i < 0x1001; i++) {
 		if (rd(bus, I2C_STATUS) & bit)
 			return true;
-		udelay(10);
+		udelay(POLL_US);
 	}
 	return false;
 }
@@ -178,8 +249,11 @@ static bool wait_status(int bus, u32 bit)
  * unless it still has its timing (as the vendor's); caller holds the lock */
 static int fail(int bus, const char *what, u8 dev, u32 reg)
 {
-	pr_err("i2c%d %s dev %#x reg %#x timeout %#x\n", bus, what, dev, reg,
-	       rd(bus, I2C_STATUS));
+	if (I2C_DVR)
+		pr_err("i2c_%s timeout %#x\n", what, rd(bus, I2C_STATUS));
+	else
+		pr_err("i2c%d %s dev %#x reg %#x timeout %#x\n", bus, what,
+		       dev, reg, rd(bus, I2C_STATUS));
 	wr(bus, I2C_CTRL, 1);
 	wr(bus, I2C_INT_CLEAR, 0xffff);
 	if (rd(bus, I2C_TIMING) != chip.timing[0])
@@ -221,7 +295,8 @@ static int i2c_xfer_read(int bus, u8 dev, u32 reg, int rb, int vb, u32 *val)
 	wr(bus, I2C_TX, 0);
 	wr(bus, I2C_CTRL, 0xb);
 	if (!wait_status(bus, ST_SENT)) {
-		ret = fail(bus, "read", dev, reg);
+		/* the DVRs' module reports this phase as a write */
+		ret = fail(bus, I2C_DVR ? "write" : "read", dev, reg);
 		goto out;
 	}
 	wr(bus, I2C_INT_CLEAR, ST_SENT);
@@ -283,8 +358,8 @@ static long i2c_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (bus < 0)
 		return -1;
-	/* the bus reset takes no record */
-	if (cmd == I2C_IOC_INIT) {
+	/* the bus reset takes no record; the DVRs' have none */
+	if (cmd == I2C_IOC_INIT && !I2C_DVR) {
 		mutex_lock(&i2c_lock);
 		bus_setup(bus);
 		mutex_unlock(&i2c_lock);
@@ -311,7 +386,10 @@ static long i2c_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		return 0;
 	}
-	pr_err("i2c: command error %#x\n", cmd);
+	if (I2C_DVR)
+		pr_err("xm_i2c command error!\n");
+	else
+		pr_err("i2c: command error %#x\n", cmd);
 	return -1;
 }
 
@@ -360,10 +438,12 @@ static int __init xm_v200_i2c_init(void)
 
 	for (i = 0; i < N_BUS; i++)
 		bus_regs[i] = ioremap(I2C_BASE + i * 0x1000, 0x1000);
-	pinmux = ioremap(PINMUX_BASE, 0x200);
-	resets = ioremap(RESET_BASE, 4 * N_BUS);
-	if (!bus_regs[0] || !bus_regs[1] || !bus_regs[2] || !pinmux ||
-	    !resets) {
+	pinmux = ioremap(PINMUX_BASE, 0x600);
+	resets = ioremap(RESET_BASE, 0x10);
+	for (i = 0; i < N_BUS; i++)
+		if (!bus_regs[i])
+			break;
+	if (i < N_BUS || !pinmux || !resets) {
 		i2c_unmap();
 		return -ENOMEM;
 	}

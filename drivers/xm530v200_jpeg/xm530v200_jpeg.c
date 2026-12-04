@@ -15,6 +15,10 @@
  *
  * The encoder is at 0x21100000, IRQ 78: +0x3c 3 when a picture is done,
  * +0x40 the error bits.
+ *
+ * JPEG_CHIP=xm8521dv200: the XM8521DV200 DVR's jpeg.ko, the same with its
+ * registers moved (+0x30 done, +0x34 the error bits, the picture's
+ * registers from +0x20) and the reset held 100 us.
  */
 
 #include <linux/delay.h>
@@ -39,6 +43,18 @@
 #define JPEG_GIVE 0x4a05
 #define JPEG_RESET 0x4a06
 
+#ifdef JPEG_XM8521DV200
+#define R_DONE 0x30
+#define R_ERR 0x34
+#define R_CLR 0x20 /* the registers cleared after a picture, from */
+#define RESET_US 100
+#else
+#define R_DONE 0x3c
+#define R_ERR 0x40
+#define R_CLR 0x24
+#define RESET_US 100
+#endif
+
 static unsigned int switch_en;
 module_param(switch_en, uint, 0444);
 
@@ -57,7 +73,8 @@ static struct file *owner;
 static void jpeg_reset(void)
 {
 	writel(6, sys + 0x120);
-	udelay(100);
+	mdelay(RESET_US / 1000);
+	udelay(RESET_US % 1000);
 	writel(7, sys + 0x120);
 	memset(hw, 0, sizeof(hw));
 	memset(cfg, 0, sizeof(cfg));
@@ -86,20 +103,20 @@ static irqreturn_t jpeg_interrupt(int irq, void *dev)
 	u32 err;
 	int i;
 
-	if (readl(regs + 0x3c) == 3) {
+	if (readl(regs + R_DONE) == 3) {
 		writel(0, regs);
-		writel(0, regs + 0x24);
+		writel(0, regs + R_CLR);
 		set_bit(0, &status);
 		wake_up_interruptible(&jpeg_wq);
 	}
-	err = readl(regs + 0x40);
+	err = readl(regs + R_ERR);
 	if (err) {
 		pr_err("JPEG_MIS_ERR: %x\n", err);
 		writel(0, regs);
-		writel(0, regs + 0x30);
-		writel(0, regs + 0x34);
-		writel(0, regs + 0x24);
-		writel(0, regs + 0x28);
+		writel(0, regs + R_CLR + 0x8);
+		writel(0, regs + R_CLR + 0xc);
+		writel(0, regs + R_CLR);
+		writel(0, regs + R_CLR + 0x4);
 		for (i = 0; i < 5; i++)
 			if (err & 1u << i)
 				set_bit(2 + i, &status);

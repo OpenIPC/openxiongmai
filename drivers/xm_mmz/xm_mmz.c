@@ -27,13 +27,12 @@
  * space. Its interface is a subset of this one (ioctls 0-3, mmz_alloc and
  * mmz_free) and it has no mmap: user space maps the zone through /dev/mem.
  *
- * allocator=list is the V200 series' mmz.ko (XM530V200, XM533, XM535): the
- * same blocks and marker, but a block is freed on its own (mmz_free(phys,
- * &size), ioctl 2) and the next block takes the first space it fits in,
- * from mmz_start; names may repeat, and a name finds its first block. The
- * vendor keeps free spans in its list; the space between two blocks is the
- * same span. Built with MMZ_ALLOCATOR=list it is the default, as those
- * chips' loaders pass only mmz_start and mmz_size.
+ * allocator=list is the V200 series' mmz.ko (XM530V200, XM533, XM535, the
+ * XM8520D and XM8521DV200): the same blocks and marker, but a block is freed
+ * on its own (mmz_free(phys, &size), ioctl 2). Its zone is a list of nodes,
+ * used and free (list_nodes()), and /proc/umap/mmz lists them all. Built
+ * with MMZ_ALLOCATOR=list it is the default, as those chips' loaders pass
+ * only mmz_start and mmz_size.
  *
  * MMZ_CHIP=xm232 is the XM232's mmz.ko, allocator=list with frame
  * compression: its records are 48 bytes, the 44 and a compressed address,
@@ -81,6 +80,16 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+
+/* (the XM510's 3.0 kernel has neither) */
+#ifndef list_next_entry
+#define list_next_entry(pos, member) \
+	list_entry((pos)->member.next, typeof(*(pos)), member)
+#endif
+#ifndef list_prev_entry
+#define list_prev_entry(pos, member) \
+	list_entry((pos)->member.prev, typeof(*(pos)), member)
+#endif
 #include <asm/cacheflush.h>
 #include <asm/outercache.h>
 
@@ -114,6 +123,7 @@ struct mmz_block {
 	u32 phys, size;
 	bool cached;
 	bool marked; /* the overrun marker was written */
+	bool free; /* allocator=list: a free node of the zone */
 	u32 base, room; /* the span it takes: phys, guarded(size) but for
 			 * a compressed block */
 	u32 comp; /* a compressed block's address, 0 for none */
@@ -208,6 +218,21 @@ static u32 guarded(u32 size)
 	return ALIGN(size + (MMZ_MARKER ? sizeof(mmz_marker) : 0), PAGE_SIZE);
 }
 
+/*
+ * allocator=list (but on XM232, whose module lists its nodes another way)
+ * keeps the V200 series' node list: the whole zone in nodes, used and free,
+ * in address order. A block takes the first free node it fits in, and what
+ * is left of that node, a page or more, becomes a free node of its own
+ * with size 0. A freed node keeps its size (and so its marker check), loses
+ * its name, and joins the free nodes next to it. A reset leaves one free
+ * node, the zone.
+ */
+static bool list_nodes(void)
+{
+	return use_list && !MMZ_XM232_ENABLED;
+}
+
+/* A name finds its first node, a free one (nameless) included, as theirs */
 static struct mmz_block *find_name(const char *name)
 {
 	struct mmz_block *b;
@@ -237,7 +262,7 @@ static struct mmz_block *find_phys(u32 phys)
 	struct mmz_block *b;
 
 	list_for_each_entry (b, &blocks, list)
-		if (phys >= b->phys && phys - b->phys < b->size)
+		if (!b->free && phys >= b->phys && phys - b->phys < b->size)
 			return b;
 	return find_cma(phys);
 }
@@ -262,6 +287,76 @@ static bool guard_marker(u32 phys, u32 size, bool write)
 	return ok;
 }
 
+/* The marker after a new block at phys, noted on it if it was written */
+static void mark_block(const char *name, u32 phys, u32 size)
+{
+	struct mmz_block *b;
+	unsigned long flags;
+
+	if (!guard_marker(phys, size, true)) {
+		pr_warn("mmz: no overrun marker for name[%s]\n", name);
+		return;
+	}
+	spin_lock_irqsave(&mmz_lock, flags);
+	list_for_each_entry (b, &blocks, list)
+		if (!b->free && b->phys == phys) {
+			b->marked = true;
+			break;
+		}
+	spin_unlock_irqrestore(&mmz_lock, flags);
+}
+
+/* A block from the node list (list_nodes()): the first free node with room */
+static int node_alloc(const char *name, u32 size, u32 *phys, bool cached,
+		      bool quiet)
+{
+	struct mmz_block *b, *rest;
+	unsigned long flags;
+	u32 room = guarded(size);
+	bool found = false;
+
+	rest = kzalloc(sizeof(*rest), GFP_KERNEL);
+	if (!rest) {
+		pr_err("mmz: kmalloc failed\n");
+		return -1;
+	}
+	spin_lock_irqsave(&mmz_lock, flags);
+	/* a size the zone cannot hold may wrap room: no node takes it */
+	if (size <= mmz_size)
+		list_for_each_entry (b, &blocks, list)
+			if (b->free && b->room >= room) {
+				found = true;
+				break;
+			}
+	if (!found) {
+		spin_unlock_irqrestore(&mmz_lock, flags);
+		kfree(rest);
+		if (!quiet)
+			pr_err("mmz: out of memory %s %x\n", name, room);
+		return -1;
+	}
+	if (b->room - room >= PAGE_SIZE) {
+		rest->free = true;
+		rest->base = rest->phys = b->base + room;
+		rest->room = b->room - room;
+		list_add(&rest->list, &b->list);
+		b->room = room;
+		rest = NULL;
+	}
+	memset(b->name, 0, sizeof(b->name));
+	strncpy(b->name, name, MMZ_NAME_LEN - 1);
+	b->free = false;
+	b->phys = b->base;
+	b->size = size;
+	b->cached = cached;
+	b->marked = false;
+	*phys = b->base;
+	spin_unlock_irqrestore(&mmz_lock, flags);
+	kfree(rest);
+	mark_block(name, *phys, size);
+	return 0;
+}
+
 /*
  * A block, or with comp a compressed one: 6/8 of the size (rounded up to
  * 16 bytes first), at the first multiple of 12 bytes in its span, which
@@ -278,6 +373,8 @@ static int zone_alloc(const char *name, u32 size, u32 *phys, bool cached,
 
 	if (!size)
 		return -1;
+	if (list_nodes() && !comp)
+		return node_alloc(name, size, phys, cached, quiet);
 	if (comp) {
 		if (size > mmz_size)
 			return -1;
@@ -343,19 +440,8 @@ static int zone_alloc(const char *name, u32 size, u32 *phys, bool cached,
 	at = start;
 
 	/* From locals: once the lock is dropped a reset may free b */
-	if (!MMZ_MARKER) {
-		/* nothing to write */
-	} else if (guard_marker(at, size, true)) {
-		spin_lock_irqsave(&mmz_lock, flags);
-		list_for_each_entry (b, &blocks, list)
-			if (b->phys == at) {
-				b->marked = true;
-				break;
-			}
-		spin_unlock_irqrestore(&mmz_lock, flags);
-	} else {
-		pr_warn("mmz: no overrun marker for name[%s]\n", name);
-	}
+	if (MMZ_MARKER)
+		mark_block(name, at, size);
 	*phys = at;
 	return 0;
 }
@@ -634,18 +720,45 @@ int mmz_free(u32 phys, u32 *size)
 		return 0;
 	spin_lock_irqsave(&mmz_lock, flags);
 	list_for_each_entry (b, &blocks, list)
-		if (b->phys == phys) {
+		if (!b->free && b->phys == phys) {
 			found = b;
-			list_del(&b->list);
 			break;
 		}
+	if (found && size)
+		*size = found->size;
+	if (found && list_nodes()) {
+		struct mmz_block *n;
+
+		/* a free node, joined by the free one after, then the one
+		 * before */
+		memset(found->name, 0, sizeof(found->name));
+		found->free = true;
+		if (found->list.next != &blocks) {
+			n = list_next_entry(found, list);
+			if (n->free) {
+				found->room += n->room;
+				list_del(&n->list);
+				kfree(n);
+			}
+		}
+		if (found->list.prev != &blocks) {
+			n = list_prev_entry(found, list);
+			if (n->free) {
+				n->room += found->room;
+				list_del(&found->list);
+				kfree(found);
+			}
+		}
+		spin_unlock_irqrestore(&mmz_lock, flags);
+		return 0;
+	}
+	if (found)
+		list_del(&found->list);
 	spin_unlock_irqrestore(&mmz_lock, flags);
 	if (!found) {
 		pr_err("mmz: not find phyaddr %#x\n", phys);
 		return -1;
 	}
-	if (size)
-		*size = found->size;
 	kfree(found);
 	return 0;
 }
@@ -671,14 +784,28 @@ int mmz_get_addr(const char *name, u32 *size, u32 *phys)
 }
 EXPORT_SYMBOL(mmz_get_addr);
 
-static void reset_blocks(void)
+/* Forget every block; refill: with list_nodes(), the zone as one free node
+ * again (a reset; not on unload) */
+static void reset_blocks(bool refill)
 {
-	struct mmz_block *b, *n;
+	struct mmz_block *b, *n, *zone = NULL;
 	unsigned long flags;
 	LIST_HEAD(gone);
 
+	if (refill && list_nodes()) {
+		zone = kzalloc(sizeof(*zone), GFP_KERNEL);
+		if (zone) {
+			zone->free = true;
+			zone->base = zone->phys = mmz_start;
+			zone->room = mmz_size;
+		} else {
+			pr_err("mmz: kmalloc failed\n");
+		}
+	}
 	spin_lock_irqsave(&mmz_lock, flags);
 	list_splice_init(&blocks, &gone);
+	if (zone)
+		list_add(&zone->list, &blocks);
 	reset_at = jiffies;
 	/* a block forgotten before is held again: whatever ran meanwhile may
 	 * have left the hardware writing to it */
@@ -714,7 +841,7 @@ static long mmz_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	int ret;
 
 	if (cmd == MMZ_IOC_RESET) {
-		reset_blocks();
+		reset_blocks(true);
 		return 0;
 	}
 	/* A command the vendor module does not have, another record size or
@@ -1004,6 +1131,19 @@ static int mmz_seq_show(struct seq_file *s, void *unused)
 	for (i = 0; i < n; i++) {
 		bool over = false;
 
+		if (list_nodes()) {
+			/* every node, a free one too, with its span; the marker
+			 * is looked for after its size, 0 for a node left over
+			 * from a block */
+			over = !guard_marker(copy[i].phys, copy[i].size, false);
+			seq_printf(s, "%#-10x\t%#-10x(%5dk)\t%d\t%s\n",
+				   copy[i].base, copy[i].room,
+				   (int)(copy[i].room >> 10), over,
+				   copy[i].name);
+			if (!copy[i].free)
+				used += copy[i].room;
+			continue;
+		}
 		if (copy[i].vaddr)
 			over = memcmp(copy[i].vaddr + copy[i].size, mmz_marker,
 				      sizeof(mmz_marker));
@@ -1038,14 +1178,14 @@ static int mmz_seq_show(struct seq_file *s, void *unused)
 #endif
 	seq_puts(s, "-------------------------------------------------------"
 		    "--------------\n");
-#ifdef MMZ_XM232
-	seq_printf(s, "SIZE: %#x(%dk)  USED: %#x(%dk)  FREE: %#x(%dk)\n",
-		   mmz_size, mmz_size >> 10, used, used >> 10, mmz_size - used,
-		   (mmz_size - used) >> 10);
-#else
-	seq_printf(s, "FREE: %#-10x(%5dk)\n", mmz_size - used,
-		   (mmz_size - used) >> 10);
-#endif
+	if (use_list || MMZ_XM232_ENABLED) /* the V200 series' summary, XM232's */
+		seq_printf(s,
+			   "SIZE: %#x(%dk)  USED: %#x(%dk)  FREE: %#x(%dk)\n",
+			   mmz_size, mmz_size >> 10, used, used >> 10,
+			   mmz_size - used, (mmz_size - used) >> 10);
+	else
+		seq_printf(s, "FREE: %#-10x(%5dk)\n", mmz_size - used,
+			   (mmz_size - used) >> 10);
 	/* An addition to the vendor's layout, after it: what CMA holds,
 	 * blocks a reset forgot included */
 	if (use_cma)
@@ -1171,6 +1311,8 @@ static int __init xm_mmz_init(void)
 		mmz_pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
 		mmz_pdev->dev.dma_mask = &mmz_pdev->dev.coherent_dma_mask;
 	}
+	if (list_nodes())
+		reset_blocks(true); /* the zone, one free node */
 	umap_mkdir();
 	if (!proc_create("umap/mmz", 0444, NULL, &mmz_proc_fops))
 		pr_err("mmz: create mmz proc fail!\n");
@@ -1204,7 +1346,7 @@ static void __exit xm_mmz_exit(void)
 #endif
 	misc_deregister(&mmz_misc);
 	remove_proc_entry("umap/mmz", NULL);
-	reset_blocks();
+	reset_blocks(false);
 	if (use_cma) {
 		/* nothing maps a block now: a mapping holds /dev/mmz open */
 		cancel_delayed_work_sync(&reap_work);
