@@ -608,6 +608,11 @@ static void vi_reset(void)
 	int c;
 
 	spin_lock_irqsave(&vi_lock, flags);
+	/* the queued frames back first (theirs forgets them); the ones the
+	 * engine holds stay with it */
+	for (c = 0; c < N_CHN; c++)
+		if (chns[c].q.next)
+			queue_flush(&chns[c]);
 	memset(chns, 0, sizeof(chns));
 	memset(devs, 0, sizeof(devs));
 	memset(lines, 0, sizeof(lines));
@@ -626,7 +631,8 @@ static int chn_attr(u32 c, const u32 *r)
 	u32 dw = r[9], dh = r[10], mirror = r[11], flip = r[12];
 	u32 hdiv = 0, vdiv, vmul, hs, vs, size, d;
 
-	if (dw > w || dh > h || !dw || !dh)
+	/* (8192 a side: the sizes below stay in 32 bits) */
+	if (dw > w || dh > h || !dw || !dh || w > 8192 || h > 8192)
 		return -1;
 	if (devs[0][0]) {
 		/* multiplexed: only 1, 2 or 4 across, 1, 2 or 4 down */
@@ -767,7 +773,7 @@ static int chn_crop(u32 c, const u32 *r)
 	u32 en = r[4], x = r[5], y = r[6], w = r[7], h = r[8];
 	u32 hm, vm, x0, x1, y0, y1, size;
 
-	if (x + w > ch->dstw || y + h > ch->dsth) {
+	if (x > ch->dstw || w > ch->dstw - x || y > ch->dsth || h > ch->dsth - y) {
 		pr_err("vi: crop out of range\n");
 		return -1;
 	}

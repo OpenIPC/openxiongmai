@@ -361,10 +361,10 @@ static int zone_alloc(const char *name, u32 size, u32 *phys, bool cached,
 	unsigned long flags;
 	u32 at, room, start;
 
-	if (list_nodes() && !comp)
-		return node_alloc(name, size, phys, cached, quiet);
 	if (!size)
 		return -1;
+	if (list_nodes() && !comp)
+		return node_alloc(name, size, phys, cached, quiet);
 	if (comp) {
 		if (size > mmz_size)
 			return -1;

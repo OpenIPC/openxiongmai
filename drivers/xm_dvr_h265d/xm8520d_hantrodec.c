@@ -354,8 +354,11 @@ static long ReserveDecoder(hantrodec_t *dev, struct file *filp,
 
 	/* lock a Core that has specific format */
 	if (wait_event_interruptible(hw_queue,
-				     GetDecCoreAny(&Core, dev, filp, format) != 0))
+				     GetDecCoreAny(&Core, dev, filp, format) != 0)) {
+		/* the semaphore's slot back, or later reservations block */
+		up(&dec_core_sem);
 		return -ERESTARTSYS;
+	}
 
 	return Core;
 }

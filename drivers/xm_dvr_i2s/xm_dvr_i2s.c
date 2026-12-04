@@ -170,7 +170,8 @@ static u32 ahd_tx[3], ahd_overrun, ahd_full, ahd_afull;
 static DEFINE_SPINLOCK(pin_lock);
 static struct miscdevice devs[N_DEV];
 static s16 ahd_buf[960];
-static s16 blk_buf[BLK_MAX];
+/* each block its own scratch: their interrupts can run at once */
+static s16 blk_bufs[ARRAY_SIZE(blocks)][BLK_MAX];
 
 static u32 i2s_rd(u32 off)
 {
@@ -366,6 +367,7 @@ static irqreturn_t blk_int(int irq, void *data)
 {
 	const struct i2s_block *b = data;
 	u32 base = b->off, tx = i2s_rd(base + B_TX), rx = i2s_rd(base + B_RX);
+	s16 *blk_buf = blk_bufs[b - blocks];
 	unsigned long flags;
 	int i;
 
@@ -486,8 +488,11 @@ static ssize_t ai_read(struct file *file, char __user *buf, size_t count,
 	if (file->f_flags & O_NONBLOCK) {
 		if (kfifo_is_empty(&ch->fifo))
 			return -EAGAIN;
-	} else if (wait_event_interruptible(ch->wq,
-					    kfifo_len(&ch->fifo) >= count)) {
+	}
+	/* no more than the FIFO holds, or the wait never ends */
+	count = min_t(size_t, count, kfifo_size(&ch->fifo));
+	if (!(file->f_flags & O_NONBLOCK) &&
+	    wait_event_interruptible(ch->wq, kfifo_len(&ch->fifo) >= count)) {
 		return -ERESTARTSYS;
 	}
 	tmp = kmalloc(count, GFP_KERNEL);
@@ -565,8 +570,10 @@ static ssize_t ao_write(struct file *file, const char __user *buf,
 	if (file->f_flags & O_NONBLOCK) {
 		if (kfifo_is_full(&ch->fifo))
 			return -EAGAIN;
-	} else if (wait_event_interruptible(ch->wq,
-					    kfifo_avail(&ch->fifo) >= count)) {
+	}
+	count = min_t(size_t, count, kfifo_size(&ch->fifo));
+	if (!(file->f_flags & O_NONBLOCK) &&
+	    wait_event_interruptible(ch->wq, kfifo_avail(&ch->fifo) >= count)) {
 		return -ERESTARTSYS;
 	}
 	tmp = kmalloc(count, GFP_KERNEL);

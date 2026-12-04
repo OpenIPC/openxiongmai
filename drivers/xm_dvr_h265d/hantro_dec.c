@@ -686,8 +686,11 @@ long ReserveDecoder(hantrodec_t *dev, struct file* filp, unsigned long format) {
 
   /* lock a core that has specific format*/
   if(wait_event_interruptible(hw_queue,
-                              GetDecCoreAny(&core, dev, filp, format) != 0 ))
+                              GetDecCoreAny(&core, dev, filp, format) != 0 )) {
+    /* the semaphore's slot back, or later reservations block */
+    up(&dec_core_sem);
     return -ERESTARTSYS;
+  }
 
 #if 0
   if(IS_G1(dev->hw_id[core])) {
@@ -846,6 +849,9 @@ long DecFlushRegs(hantrodec_t *dev, struct core_desc *core) {
   PDEBUG("hantrodec: id = %d, type = %d, size = %d, reg_id = %d\n",
                     core->id, core->type, core->size, core->reg_id);
 
+  /* the caller's ID and type checked before they index anything */
+  if (id >= MAX_SUBSYS_NUM || type >= HW_CORE_MAX)
+    return -EINVAL;
   if (type == HW_VC8000D && !vpu_subsys[id].submodule_hwregs[type])
     type = HW_VC8000DJ;
   if (dev->client_type[id] == DWL_CLIENT_TYPE_BO_AV1_DEC)
@@ -936,6 +942,9 @@ long DecWriteRegs(hantrodec_t *dev, struct core_desc *core)
   PDEBUG("hantrodec: id = %d, type = %d, size = %d, reg_id = %d\n",
           core->id, core->type, core->size, core->reg_id);
 
+  /* the caller's ID and type checked before they index anything */
+  if (id >= MAX_SUBSYS_NUM || type >= HW_CORE_MAX)
+    return -EINVAL;
   if (type == HW_VC8000D && !vpu_subsys[id].submodule_hwregs[type])
     type = HW_VC8000DJ;
   if (dev->client_type[id] == DWL_CLIENT_TYPE_BO_AV1_DEC)
@@ -946,7 +955,8 @@ long DecWriteRegs(hantrodec_t *dev, struct core_desc *core)
       type >= HW_CORE_MAX ||
       !vpu_subsys[id].submodule_hwregs[type] ||
       (core->size & 0x3) ||
-      core->reg_id * 4 + core->size > vpu_subsys[id].submodule_iosize[type])
+      core->size > vpu_subsys[id].submodule_iosize[type] ||
+      core->reg_id > (vpu_subsys[id].submodule_iosize[type] - core->size) / 4)
     return -EINVAL;
 
   ret = copy_from_user(dec_regs[id], core->regs, core->size);
@@ -979,7 +989,8 @@ long DecWriteApbFilterRegs(hantrodec_t *dev, struct core_desc *core)
       core->type >= HW_CORE_MAX ||
       !vpu_subsys[id].submodule_hwregs[core->type] ||
       (core->size & 0x3) ||
-      core->reg_id * 4 + core->size > vpu_subsys[id].submodule_iosize[core->type] + 4)
+      core->size > vpu_subsys[id].submodule_iosize[core->type] + 4 ||
+      core->reg_id > (vpu_subsys[id].submodule_iosize[core->type] + 4 - core->size) / 4)
     return -EINVAL;
 
   ret = copy_from_user(apbfilter_regs[id], core->regs, core->size);
@@ -1006,6 +1017,9 @@ long DecReadRegs(hantrodec_t *dev, struct core_desc *core)
   PDEBUG("hantrodec: id = %d, type = %d, size = %d, reg_id = %d\n",
           core->id, core->type, core->size, core->reg_id);
 
+  /* the caller's ID and type checked before they index anything */
+  if (id >= MAX_SUBSYS_NUM || type >= HW_CORE_MAX)
+    return -EINVAL;
   if (type == HW_VC8000D && !vpu_subsys[id].submodule_hwregs[type])
     type = HW_VC8000DJ;
   if (dev->client_type[id] == DWL_CLIENT_TYPE_BO_AV1_DEC)
@@ -1016,7 +1030,8 @@ long DecReadRegs(hantrodec_t *dev, struct core_desc *core)
       type >= HW_CORE_MAX ||
       !vpu_subsys[id].submodule_hwregs[type] ||
       (core->size & 0x3) ||
-      core->reg_id * 4 + core->size > vpu_subsys[id].submodule_iosize[type])
+      core->size > vpu_subsys[id].submodule_iosize[type] ||
+      core->reg_id > (vpu_subsys[id].submodule_iosize[type] - core->size) / 4)
     return -EINVAL;
 
   /* read specific registers from hardware */
@@ -1046,6 +1061,9 @@ long DecRefreshRegs(hantrodec_t *dev, struct core_desc *core)
   PDEBUG("hantrodec: id = %d, type = %d, size = %d, reg_id = %d\n",
                     core->id, core->type, core->size, core->reg_id);
 
+  /* the caller's ID and type checked before they index anything */
+  if (id >= MAX_SUBSYS_NUM || type >= HW_CORE_MAX)
+    return -EINVAL;
   if (type == HW_VC8000D && !vpu_subsys[id].submodule_hwregs[type])
     type = HW_VC8000DJ;
   if (dev->client_type[id] == DWL_CLIENT_TYPE_BO_AV1_DEC)
@@ -1449,6 +1467,8 @@ static long hantrodec_ioctl(struct file *filp, unsigned int cmd,
 
       return -EFAULT;
     }
+    if (core.type >= HW_CORE_MAX)
+      return -EINVAL;
 
     if (core.type == HW_SHAPER) {
       u32 asic_id;
@@ -2148,6 +2168,18 @@ static int CheckHwId(hantrodec_t * dev) {
 
  Return type     : int
 ------------------------------------------------------------------------------*/
+/* subsystem i's submodules below j, mapped before a later one failed */
+static void UnreserveSubsys(int i, int j) {
+  while (--j >= 0) {
+    if (!vpu_subsys[i].submodule_iosize[j] || !hantrodec_data.hwregs[i][j])
+      continue;
+    iounmap((void *)hantrodec_data.hwregs[i][j]);
+    release_mem_region(vpu_subsys[i].base_addr + vpu_subsys[i].submodule_offset[j],
+                       vpu_subsys[i].submodule_iosize[j]);
+    vpu_subsys[i].submodule_hwregs[j] = hantrodec_data.hwregs[i][j] = NULL;
+  }
+}
+
 static int ReserveIO(void) {
   int i, j;
   long int hwid;
@@ -2170,6 +2202,7 @@ static int ReserveIO(void) {
                                 vpu_subsys[i].submodule_iosize[j],
                                 "hantrodec0")) {
           pr_info("hantrodec: failed to reserve HW %d regs\n", j);
+          UnreserveSubsys(i, j);
           return -EBUSY;
         }
 
@@ -2189,6 +2222,7 @@ static int ReserveIO(void) {
           pr_info("hantrodec: failed to ioremap HW %d regs\n", j);
           release_mem_region(vpu_subsys[i].base_addr + vpu_subsys[i].submodule_offset[j],
                              vpu_subsys[i].submodule_iosize[j]);
+          UnreserveSubsys(i, j);
           return -EBUSY;
         } else {
           if (vpu_subsys[i].has_apbfilter[j]) {

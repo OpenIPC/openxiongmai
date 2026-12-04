@@ -181,6 +181,9 @@ static struct vpss_grp *grps;
 static atomic_t open_count = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(vpss_wq);
 static struct task_struct *thread;
+/* the worker's frame against a reset of the groups and the ISP's
+ * references */
+static DEFINE_MUTEX(run_lock);
 static u32 frc[MAX_FPS][MAX_FPS];
 
 #define RW(n) (((u32 __iomem *)regs) + (n))
@@ -948,9 +951,11 @@ static int vpss_thread_fn(void *data)
 			continue;
 		}
 		in = p;
+		mutex_lock(&run_lock);
 		g = in->bind_dev;
 		if (in->bind_id != BIND_VPSS || g < 0 || g >= N_GRP) {
 			pic_drop(in);
+			mutex_unlock(&run_lock);
 			continue;
 		}
 		G = grps[g].w;
@@ -962,12 +967,14 @@ static int vpss_thread_fn(void *data)
 		if (!G[G_CREATED] || !G[G_START] ||
 		    G[G_W] * G[G_H] < in->stride * in->height) {
 			pic_drop(in);
+			mutex_unlock(&run_lock);
 			continue;
 		}
 		mutex_lock(&grps[g].lock);
 		if (!vpss_run(g, in))
 			pic_drop(in);
 		mutex_unlock(&grps[g].lock);
+		mutex_unlock(&run_lock);
 	}
 	return 0;
 }
@@ -1057,7 +1064,8 @@ static int vpss_set_chn_attr(u32 g, u32 c, const u32 *a)
 	/* COMP8 on channel 0, COMP2 on 2, RGB888 on 3 only */
 	if (c >= N_CHN || (a[0] == PIX_COMP8 && c != 0) ||
 	    (a[0] == PIX_COMP2 && c != 2) || (a[0] == PIX_RGB888 && c != 3) ||
-	    !a[1] || !a[2]) {
+	    !a[1] || !a[2] || a[1] > 8192 || a[2] > 8192) {
+		/* (8192 a side: buffer sizes stay in 32 bits) */
 		pr_err("vpss: set chn attr %d %d is error", g, c);
 		return -1;
 	}
@@ -1172,7 +1180,9 @@ static long vpss_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case VPSS_RESET:
+		mutex_lock(&run_lock);
 		vpss_info_init();
+		mutex_unlock(&run_lock);
 		return 0;
 	case VPSS_START:
 	case VPSS_STOP:
@@ -1295,8 +1305,10 @@ static long vpss_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&grps[g].lock);
 		return 0;
 	case VPSS_CHN_CROP:
-		if (r[5] + r[7] > grps[g].w[C_W + C_STRIDE * c] ||
-		    r[6] + r[8] > grps[g].w[C_H + C_STRIDE * c]) {
+		if (r[5] > grps[g].w[C_W + C_STRIDE * c] ||
+		    r[7] > grps[g].w[C_W + C_STRIDE * c] - r[5] ||
+		    r[6] > grps[g].w[C_H + C_STRIDE * c] ||
+		    r[8] > grps[g].w[C_H + C_STRIDE * c] - r[6]) {
 			pr_err("vpss: set chn crop error\n");
 			return -1;
 		}
@@ -1510,9 +1522,14 @@ static int __init xm_vpss_init(void)
 		goto misc;
 	}
 	thread = kthread_run(vpss_thread_fn, NULL, "vpss");
-	if (IS_ERR(thread))
+	if (IS_ERR(thread)) {
+		ret = PTR_ERR(thread);
 		thread = NULL;
+		goto irq;
+	}
 	return 0;
+irq:
+	free_irq(VPSS_IRQ, NULL);
 misc:
 	misc_deregister(&vpss_misc);
 proc:

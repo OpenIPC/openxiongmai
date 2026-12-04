@@ -147,8 +147,11 @@ static int __init xm_ir_init(void)
 	void __iomem *mux;
 	int ret;
 
-	if (gpio - GPIO_FIRST < 0 || gpio - GPIO_FIRST > 15)
+	/* (theirs logs it and programs the pin anyway) */
+	if (gpio - GPIO_FIRST < 0 || gpio - GPIO_FIRST > 15) {
 		pr_info("invalid ir gpio %d\n", gpio);
+		return -EINVAL;
+	}
 	regs = ioremap(IR_BASE, 0x40);
 	if (!regs)
 		return -ENOMEM;

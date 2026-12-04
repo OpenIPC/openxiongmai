@@ -158,7 +158,9 @@ static int CheckEncIrq(hantroenc_t *dev, u32 *core_info, u32 *irq_status)
 	u8 core_type = (u8)(*core_info & 0x0F);
 	u8 subsys_idx = (u8)(*core_info >> 4);
 
-	if (subsys_idx > total_subsys_num - 1) {
+	/* (a core type past the tables, as a bad subsystem: theirs reads past
+	 * them) */
+	if (subsys_idx > total_subsys_num - 1 || core_type >= CORE_MAX) {
 		*core_info = -1;
 		*irq_status = 0;
 		return 1;

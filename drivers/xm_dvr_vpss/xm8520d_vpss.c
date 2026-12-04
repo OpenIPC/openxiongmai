@@ -165,6 +165,9 @@ static struct vpss_chn_q queues[N_GRP][N_CHN];
 static DECLARE_WAIT_QUEUE_HEAD(vpss_wq);
 static atomic_t open_count = ATOMIC_INIT(0);
 static struct task_struct *thread;
+/* the worker's frame against a reset of the groups and the ISP's
+ * references */
+static DEFINE_MUTEX(run_lock);
 static u32 frc[MAX_FPS][MAX_FPS];
 
 #define CW(g, c, k) (grps[g][G_CHN(c) + (k)])
@@ -603,6 +606,7 @@ static int vpss_thread(void *arg)
 			schedule_timeout_interruptible(1);
 			continue;
 		}
+		mutex_lock(&run_lock);
 		g = in->bind_dev;
 		if (in->bind_id == 8 && g < N_GRP) {
 			u32 *G = grps[g];
@@ -622,6 +626,7 @@ static int vpss_thread(void *arg)
 			in->bind_id = in->bind_dev = in->bind_chn = 0;
 			vb_put_buf(0, in);
 		}
+		mutex_unlock(&run_lock);
 	}
 	return 0;
 }
@@ -723,7 +728,9 @@ static int chn_attr(u32 g, u32 c, const u32 *a)
 		return -1;
 	}
 	/* channels 0..3 SP420 only */
-	if ((c <= 3 && a[0] != PIX_SP420) || !a[1] || !a[2]) {
+	/* (8192 a side: buffer sizes stay in 32 bits) */
+	if ((c <= 3 && a[0] != PIX_SP420) || !a[1] || !a[2] ||
+	    a[1] > 8192 || a[2] > 8192) {
 		pr_err("vpss: grp %u chn attr is invalid\n", g);
 		return -1;
 	}
@@ -825,7 +832,9 @@ static long vpss_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case VPSS_RESET:
+		mutex_lock(&run_lock);
 		vpss_info_init();
+		mutex_unlock(&run_lock);
 		return 0;
 	case VPSS_START:
 	case VPSS_STOP:
@@ -908,8 +917,8 @@ static long vpss_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			mutex_unlock(&locks[g]);
 			return 0;
 		case VPSS_CHN_CROP:
-			if (r[5] + r[7] > CW(g, c, C_W) ||
-			    r[6] + r[8] > CW(g, c, C_H)) {
+			if (r[5] > CW(g, c, C_W) || r[7] > CW(g, c, C_W) - r[5] ||
+			    r[6] > CW(g, c, C_H) || r[8] > CW(g, c, C_H) - r[6]) {
 				pr_err("vpss: crop out of range\n");
 				return -1;
 			}

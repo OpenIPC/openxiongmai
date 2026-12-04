@@ -146,6 +146,27 @@ static bool listed(struct vb_buf *b)
 	return b->list.next != LIST_POISON1 && b->list.next;
 }
 
+/* a buffer the request can have: on list 0 one at least size big */
+static bool has_fit(u32 list, u32 size)
+{
+	struct vb_buf *c;
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&vb_lock, flags);
+	if (list) {
+		ok = !list_empty(&lists[list]);
+	} else {
+		list_for_each_entry (c, &lists[0], list)
+			if (c->size >= size) {
+				ok = true;
+				break;
+			}
+	}
+	spin_unlock_irqrestore(&vb_lock, flags);
+	return ok;
+}
+
 int vb_get_buf(u32 list, u32 size, struct vb_buf **out, int ms)
 {
 	struct vb_buf *b = NULL, *c;
@@ -161,13 +182,13 @@ int vb_get_buf(u32 list, u32 size, struct vb_buf **out, int ms)
 	l = &lists[list];
 	if (ms > 0) {
 		long left = wait_event_interruptible_timeout(
-			waits[list], !list_empty(l), msecs_to_jiffies(ms));
+			waits[list], has_fit(list, size), msecs_to_jiffies(ms));
 
 		if (!left)
 			return VB_ERESTART;
 		/* a signal: theirs goes on and tries the list */
 	} else if (ms < 0) {
-		if (wait_event_interruptible(waits[list], !list_empty(l)))
+		if (wait_event_interruptible(waits[list], has_fit(list, size)))
 			return VB_ERESTART;
 	}
 
@@ -214,9 +235,17 @@ int vb_put_buf(u32 list, struct vb_buf *b)
 	}
 	spin_lock_irqsave(&vb_lock, flags);
 #ifdef DVR_VB_XM8521DV200
-	if (list == 0 && --b->ref) {
-		spin_unlock_irqrestore(&vb_lock, flags);
-		return 0;
+	if (list == 0) {
+		/* a buffer nobody holds: put back twice */
+		if (!b->ref) {
+			spin_unlock_irqrestore(&vb_lock, flags);
+			pr_err("VB: buffer %#x is not held\n", b->phys);
+			return -1;
+		}
+		if (--b->ref) {
+			spin_unlock_irqrestore(&vb_lock, flags);
+			return 0;
+		}
 	}
 #endif
 	if (listed(b)) {
@@ -284,6 +313,14 @@ static int vb_create(void)
 
 	mutex_lock(&create_lock);
 	spin_lock_irqsave(&vb_lock, flags);
+	/* not while a client holds one: it would be freed under it */
+	list_for_each_entry (b, &all_bufs, all)
+		if (!listed(b)) {
+			spin_unlock_irqrestore(&vb_lock, flags);
+			mutex_unlock(&create_lock);
+			pr_err("VB: a buffer is in use, the pools stay\n");
+			return -EBUSY;
+		}
 	list_splice_init(&all_bufs, &gone);
 	for (k = 0; k < N_LISTS; k++)
 		INIT_LIST_HEAD(&lists[k]);
@@ -393,6 +430,9 @@ static long vb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		if (copy_to_user(uarg, &r, sizeof(r))) {
 			pr_err("vb_ioctl: copy_to_user error.\n");
+			/* the buffer back, not lost */
+			if (!ret)
+				vb_put_buf(r.list, b);
 			return -1;
 		}
 		return ret;

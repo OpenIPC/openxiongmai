@@ -822,7 +822,8 @@ static int osd_bitmap_tiled(struct osd_block *b, const u8 __user *src,
 static int osd_bitmap_rows(struct osd_block *b, const u8 __user *src, u32 len)
 {
 	u32 bpp = b->a.fmt == FMT_COMP_1BIT ? 1 : 2, w = b->a.w, h = b->a.h;
-	u32 row = bpp * w / 8, stride = comp_stride(b->a.fmt, w), y;
+	/* a row's last byte may be partly used */
+	u32 row = DIV_ROUND_UP(bpp * w, 8), stride = comp_stride(b->a.fmt, w), y;
 	u8 __iomem *d = b->virt;
 
 	if (len < row * h) {

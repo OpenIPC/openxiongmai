@@ -53,6 +53,7 @@ module_param(SDA, uint, 0444);
 #define PIN_LEVEL BIT(13)
 #define EDGE_US 1
 #define MAX_LEN 1024
+#define EEPROM_SIZE 2048 /* an AT24C16 */
 #define PAGE 16
 
 static void __iomem *scl_reg, *sda_reg;
@@ -331,6 +332,9 @@ static long at_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			pr_info("\tat24c16_ERROR: WRONG copy from user \n");
 			return -1;
 		}
+		/* (theirs takes any address; the wire keeps 11 bits of it) */
+		if (b.addr >= EEPROM_SIZE)
+			return -1;
 		mutex_lock(&at_lock);
 		if (cmd == 7)
 			write_byte(b.dev, b.addr, b.val);
@@ -378,6 +382,8 @@ static long at_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			pr_info("ERROR: Too Many: %d <TABLE_READ>\n", t.n);
 			return -1;
 		}
+		if (t.addr >= EEPROM_SIZE || (t.n & 0xff) > EEPROM_SIZE - t.addr)
+			return -1;
 		mutex_lock(&at_lock);
 		/* theirs counts the bytes in a u8: 256 writes none */
 		for (ret = 0; ret < (t.n & 0xff); ret++)

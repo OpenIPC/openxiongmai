@@ -649,8 +649,12 @@ static int vo_wbc_set_attr(const u32 *a)
 {
 	struct wbc_step h, v;
 	unsigned long flags;
-	u32 dev, sw, sh, size = 3 * a[2] * a[1] / 2;
+	u32 dev, sw, sh, size;
 
+	/* (8192 a side: the size stays in 32 bits) */
+	if (a[1] > 8192 || a[2] > 8192)
+		return -1;
+	size = 3 * a[2] * a[1] / 2;
 	if (wbc.en) {
 		pr_err("vo: vo_wbc_set_attr need disable\n");
 		return -1;
@@ -972,6 +976,18 @@ static void layer_ratio(u32 in, u32 out, u32 *s)
 	s[3] = (s[2] + 0x40000) / s[0];
 }
 
+/* a device's video-layer block unmapped and given back */
+static void layer_free(struct vo_dev *v)
+{
+	u32 size;
+
+	if (v->vl_virt)
+		iounmap((void __iomem *)(uintptr_t)v->vl_virt);
+	if (v->vl_phys)
+		mmz_free(v->vl_phys, &size);
+	v->vl_virt = v->vl_phys = v->vl_size = v->vl_used = 0;
+}
+
 /* 0x40504f05: the video layer, its block allocated the first time */
 static int vo_set_layer(const u32 *r)
 {
@@ -1006,8 +1022,14 @@ static int vo_set_layer(const u32 *r)
 		}
 		virt = ioremap(phys, size);
 	}
-	if (wait_taken(dev))
+	if (wait_taken(dev)) {
+		/* a block just allocated goes back */
+		if (virt)
+			iounmap(virt);
+		if (phys)
+			mmz_free(phys, &size);
 		return -1;
+	}
 	spin_lock_irqsave(&vo_lock[dev], flags);
 	memcpy(v->vl, r + 4, sizeof(v->vl));
 	if (!v->vl_size) {
@@ -1307,9 +1329,9 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	d = (dev & 1) << 17;
 	switch (cmd) {
 	case 0x4f00:
+		/* (theirs keeps the blocks and finds them again by name) */
 		for (i = 0; i < N_DEV; i++)
-			if (vo[i].vl_virt)
-				iounmap((void __iomem *)(uintptr_t)vo[i].vl_virt);
+			layer_free(&vo[i]);
 		memset(vo, 0, sizeof(vo));
 		spin_lock_init(&vo_lock[0]);
 		spin_lock_init(&vo_lock[1]);
@@ -1516,7 +1538,9 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		r[4] = b->phys;
-		r[5] = b->phys + b->height * b->width;
+		/* the chroma where the display reads it (theirs multiplies the
+		 * width, which these buffers never had set) */
+		r[5] = b->phys + b->height * b->stride;
 		r[6] = r[5];
 		r[8] = b->stride;
 		r[9] = b->width;
@@ -1821,8 +1845,7 @@ static void __exit xm_vo_exit(void)
 		del_timer_sync(&hdmi_timer);
 	}
 	for (i = 0; i < N_DEV; i++)
-		if (vo[i].vl_virt)
-			iounmap((void __iomem *)(uintptr_t)vo[i].vl_virt);
+		layer_free(&vo[i]);
 	iounmap(mux);
 	iounmap(crg);
 	iounmap(regs);

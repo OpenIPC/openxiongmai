@@ -20,6 +20,8 @@ Loading writes 0xd2 at address 0 and 0xd4 at 1, and fails unless 1 reads back 0x
 
 A page transfer takes at most 1024 bytes and must end by address 1024; anything else is -1 with the vendor's message. A page write goes single bytes to the next 16-byte boundary, then whole pages, then single bytes.
 
-One deliberate difference. For a write that starts unaligned and fits inside its 16-byte page, the vendor module moves its address and buffer back by the overshoot. It then writes the bytes before the caller's data into the EEPROM. This driver writes the caller's bytes at the caller's addresses.
+Byte and table transfers past the EEPROM's 2048 bytes are refused (-1). The vendor module takes them, and the wire's 11 bits wrap them onto other bytes.
+
+One other deliberate difference. For a write that starts unaligned and fits inside its 16-byte page, the vendor module moves its address and buffer back by the overshoot. It then writes the bytes before the caller's data into the EEPROM. This driver writes the caller's bytes at the caller's addresses.
 
 In qemu-bench's xm8521dv200 (an EEPROM on pins 131/130), the AHB88X08R-LM-V3 board's `at24c.ko` and this one left the same EEPROM contents and returned and printed the same for byte, page, table and pointer calls and out-of-range ones. On the xm8520d, with no EEPROM, both refused to load the same way.

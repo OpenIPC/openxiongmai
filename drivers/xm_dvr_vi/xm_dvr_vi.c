@@ -583,6 +583,14 @@ struct vi_chn_attr {
 	u32 src_fps, dst_fps, scan;
 };
 
+/* a frame's bytes as captured: COMP2 packs to 4 and carries 32 bytes more */
+static u32 frame_size(u32 pix, u32 w, u32 h)
+{
+	if (pix == PIX_COMP2)
+		return ((3 * h * ALIGN(w, 4)) >> 1) + 32;
+	return (3 * h * ALIGN(w, 16)) >> 1;
+}
+
 static int vi_set_chn_attr(u32 c, const u32 *a)
 {
 	const struct vi_chn_attr *at = (const void *)a;
@@ -595,7 +603,9 @@ static int vi_set_chn_attr(u32 c, const u32 *a)
 	udelay(1);
 	wr(R_RESET, 0x1ff);
 	udelay(1);
-	if (at->dstw > at->capw || at->dsth != at->caph) {
+	/* (8192 a side: the sizes below stay in 32 bits) */
+	if (at->dstw > at->capw || at->dsth != at->caph ||
+	    at->capw > 8192 || at->caph > 8192) {
 		spin_unlock_irqrestore(&vi_lock, flags);
 		pr_err("vi: not support destsize [%d, %d]->[%d, %d]\n",
 		       at->capw, at->caph, at->dstw, at->dsth);
@@ -622,10 +632,10 @@ static int vi_set_chn_attr(u32 c, const u32 *a)
 		wr(R_WIDE, v & ~(1u << c));
 	v = rd(R_COMP_EN);
 	if (at->pix == PIX_COMP2) {
-		ch->size = ((3 * at->dsth * ALIGN(at->dstw, 4)) >> 1) + 32;
+		ch->size = frame_size(PIX_COMP2, at->dstw, at->dsth);
 		wr(R_COMP_EN, v | 1u << comp_bit[c]);
 	} else {
-		ch->size = (3 * at->dsth * ALIGN(at->dstw, 16)) >> 1;
+		ch->size = frame_size(at->pix, at->dstw, at->dsth);
 		wr(R_COMP_EN, v & ~(1u << comp_bit[c]));
 	}
 	ch->tp[5] = 0;
@@ -927,7 +937,8 @@ static long vi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case VI_CROP: {
 		u32 st = store_off[c], w, h;
 
-		if (r[5] + r[7] > ch->dstw || r[6] + r[8] > ch->dsth) {
+		if (r[5] > ch->dstw || r[7] > ch->dstw - r[5] ||
+		    r[6] > ch->dsth || r[8] > ch->dsth - r[6]) {
 			printk("vi: crop out of range\n");
 			return -1;
 		}
@@ -940,7 +951,7 @@ static long vi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		wr(st + S_ARM, 0);
 		w = r[4] ? r[7] : ch->dstw;
 		h = r[4] ? r[8] : ch->dsth;
-		ch->size = (3 * h * ALIGN(w, 16)) >> 1;
+		ch->size = frame_size(ch->pix, w, h);
 		wr(P(c) + P_LINES34, (3 * h) >> 2);
 		spin_unlock_irqrestore(&vi_lock, flags);
 		return 0;
