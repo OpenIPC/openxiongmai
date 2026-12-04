@@ -157,7 +157,7 @@ int main(int argc, char **argv) {
   const char *dir = NULL;
   float thr = 0.6f;
   uint8_t *in;
-  const uint8_t *planes[3];
+  const uint8_t **planes;
 
   while ((opt = getopt(argc, argv, "n:u:d:t:")) != -1)
     switch (opt) {
@@ -195,6 +195,9 @@ int main(int argc, char **argv) {
     }
     fclose(f);
   }
+  planes = calloc(c, sizeof(*planes));
+  if (!in || !planes)
+    return 1;
   for (uint32_t i = 0; i < c; i++)
     planes[i] = in + i * h * w;
   for (int r = 0; r < runs; r++) {

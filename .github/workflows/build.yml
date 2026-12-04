@@ -53,6 +53,40 @@ jobs:
         run: make -C tools/xmv200-tunings check
 
   #
+  # xmdpu
+  #
+  # The V200 accelerator's compiler (tools/xmdpu) on the build machine: the
+  # register-image encoder against the vendor's compiled person detector
+  # (from OpenIPC/firmware's xmdpu-models package, checked by sha256), and a
+  # small network with every operation compiled, loaded by the runtime's
+  # own parser (host_check) and simulated against FP32.
+  #
+  xmdpu:
+    name: xmdpu compiler and simulator
+    runs-on: ubuntu-latest
+    env:
+      VENDOR_DPU_URL: https://raw.githubusercontent.com/OpenIPC/firmware/0c1069feac3a1b03bbd72425ad1e8fa5879e3e7f/general/package/xmdpu-models/files/pd_s_d1_xmdpu1_0.dpu
+      VENDOR_DPU_SHA256: 59bbd352331828b70cd3f0f0593bf55eaa4b08acecee82c859960f868e16b0fb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python packages
+        run: pip install numpy==2.2.6 onnx==1.17.0 onnxruntime==1.20.1 pillow==11.1.0
+      - name: host_check (libxmv200 nn.c's parse and validate)
+        run: gcc -Wall -Wno-unused-function -I libraries/libxmv200 -o tools/xmdpu/host_check tools/xmdpu/host_check.c -lm
+      - name: the encoder against the vendor's register images
+        run: |
+          curl -fsSL -o /tmp/vendor.dpu "$VENDOR_DPU_URL"
+          echo "$VENDOR_DPU_SHA256  /tmp/vendor.dpu" | sha256sum -c
+          cd tools/xmdpu
+          python3 test_vendor.py /tmp/vendor.dpu
+          ./host_check /tmp/vendor.dpu
+      - name: a network compiled, loaded and simulated
+        run: cd tools/xmdpu && python3 test_compile.py
+
+  #
   libraries-cross-compile:
     name: Libraries cross-compile (XM530)
     runs-on: ubuntu-latest
