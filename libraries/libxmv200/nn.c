@@ -96,6 +96,7 @@ struct xmv200_nn {
   float in_scale, in_mean[3];
   int in_shift, in_mean_i[3]; /* q = (pix - mean) >> shift (<< -shift) */
   uint8_t *file; /* the file: the CPU layers' constants */
+  int cached; /* the work area and outputs: flushed around the CPU */
   int fd;
   uint32_t handle;
 };
@@ -643,18 +644,33 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
   memcpy(&pool, file + 4, 4);
   if (!pool || pool > 64 << 20 || validate(nn, file, pool))
     goto fail;
-  if (xmv200_mmz_alloc(&nn->fw, "nn_fw", (uint32_t)st.st_size, 0) ||
-      xmv200_mmz_alloc(&nn->pool, "nn_pool", pool, 0))
+  /* The register images are written once, here: uncached. The work area
+   * and the outputs, which the CPU reads and writes every run, are cached
+   * where mmz.ko can flush them (open_mmz), else uncached too. */
+  if (xmv200_mmz_alloc(&nn->fw, "nn_fw", (uint32_t)st.st_size, 0))
     goto fail;
-  for (int o = 0; o < nn->n_out; o++) {
-    struct xmv200_nn_tensor *t = &nn->out[o];
+  for (nn->cached = 1; nn->cached >= 0; nn->cached--) {
+    int ok = !xmv200_mmz_alloc(&nn->pool, "nn_pool", pool, nn->cached);
 
-    t->pitch = pitch_of(t->w);
-    snprintf(name, sizeof(name), "nn_out%d", o);
-    if (xmv200_mmz_alloc(&nn->outbuf[o], name, t->c * t->h * t->pitch, 0))
-      goto fail;
-    t->data = (const int8_t *)nn->outbuf[o].virt;
+    for (int o = 0; ok && o < nn->n_out; o++) {
+      struct xmv200_nn_tensor *t = &nn->out[o];
+
+      t->pitch = pitch_of(t->w);
+      snprintf(name, sizeof(name), "nn_out%d", o);
+      ok = !xmv200_mmz_alloc(&nn->outbuf[o], name, t->c * t->h * t->pitch,
+                             nn->cached);
+      t->data = (const int8_t *)nn->outbuf[o].virt;
+    }
+    if (ok && (!nn->cached || !xmv200_mmz_flush(&nn->pool, 0, pool)))
+      break;
+    for (int o = 0; o < XMV200_NN_OUTPUTS; o++)
+      if (nn->outbuf[o].phys)
+        xmv200_mmz_free(&nn->outbuf[o]);
+    if (nn->pool.phys)
+      xmv200_mmz_free(&nn->pool);
   }
+  if (nn->cached < 0)
+    goto fail;
   /* the addresses are known now */
   patch(nn, file);
   copy_out(nn->fw.virt, file, (size_t)st.st_size);
@@ -709,6 +725,26 @@ static int8_t sat8(int32_t v) {
   return (int8_t)(v > 127 ? 127 : v < -128 ? -128 : v);
 }
 
+/* A cached tensor's lines written back and dropped: after the CPU writes
+ * it, so the accelerator reads what was written, and before the CPU reads
+ * what the accelerator wrote. The CPU's writes are always written back at
+ * once, so no line is dirty when the accelerator writes: dropping one never
+ * loses its data. */
+static void sync_range(struct xmv200_nn *nn, const struct xmv200_buf *b,
+                       uint32_t off, uint32_t len) {
+  if (nn->cached)
+    xmv200_mmz_flush(b, off, len);
+}
+
+static void sync_tensor(struct xmv200_nn *nn, const struct nn_node *n) {
+  const uint32_t len = n->c * n->h * pitch_of(n->w);
+
+  if (n->output >= 0)
+    sync_range(nn, &nn->outbuf[n->output], 0, len);
+  else
+    sync_range(nn, &nn->pool, n->out_off, len);
+}
+
 /* u8 pixels to the input tensor: (pix - mean) * scale, at the input's fixed
  * point, rounded */
 static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
@@ -740,6 +776,7 @@ static void put_input(struct xmv200_nn *nn, const uint8_t *const *planes,
       memcpy(dst + y * pitch, row, pitch);
     }
   }
+  sync_range(nn, &nn->pool, nn->in_off, nn->in_c * nn->in_h * pitch);
 }
 
 static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n);
@@ -800,6 +837,9 @@ int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,
           return -1;
     }
   }
+  /* what the accelerator wrote last, for the caller */
+  for (int o = 0; o < nn->n_out; o++)
+    sync_range(nn, &nn->outbuf[o], 0, nn->outbuf[o].size);
   return 0;
 }
 
@@ -808,7 +848,8 @@ int xmv200_nn_run(struct xmv200_nn *nn, const uint8_t *const *planes,
   return xmv200_nn_run_until(nn, planes, stride, MAX_SEGS);
 }
 
-const int8_t *xmv200_nn_pool(const struct xmv200_nn *nn, uint32_t *size) {
+const int8_t *xmv200_nn_pool(struct xmv200_nn *nn, uint32_t *size) {
+  sync_range(nn, &nn->pool, 0, nn->pool.size);
   *size = nn->pool.size;
   return (const int8_t *)nn->pool.virt;
 }
@@ -864,6 +905,7 @@ static int deconv(struct xmv200_nn *nn, struct nn_node *n) {
     free(acc);
     return -1;
   }
+  sync_tensor(nn, s);
   copy_in(in, out_virt(nn, s), s->c * s->h * ip);
   memset(out, 0, n->c * n->h * op);
   for (uint32_t c = 0; c < n->c; c++) {
@@ -891,6 +933,7 @@ static int deconv(struct xmv200_nn *nn, struct nn_node *n) {
   }
   copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
            n->c * n->h * op);
+  sync_tensor(nn, n);
   free(in);
   free(out);
   free(acc);
@@ -912,6 +955,7 @@ static int crop(struct xmv200_nn *nn, struct nn_node *n) {
     free(out);
     return -1;
   }
+  sync_tensor(nn, s);
   copy_in(in, out_virt(nn, s), s->c * s->h * ip);
   memset(out, 0, n->c * n->h * op);
   for (uint32_t c = 0; c < n->c; c++)
@@ -919,6 +963,7 @@ static int crop(struct xmv200_nn *nn, struct nn_node *n) {
       memcpy(out + (c * n->h + y) * op, in + (c * s->h + y) * ip, n->w);
   copy_out((uint8_t *)out_virt(nn, n), (const uint8_t *)out,
            n->c * n->h * op);
+  sync_tensor(nn, n);
   free(in);
   free(out);
   return 0;
