@@ -44,6 +44,10 @@ def pairs(n):
     return (n + 1) // 2
 
 
+# a model's layers unpacked once, for running it on many pictures
+_UNPACKED = {}
+
+
 def unpack_weights(blob, cin, cout, kh, kw, groups=1):
     """The register image's weight order to OIHW int8 (cout, cin/g, kh, kw).
 
@@ -247,7 +251,11 @@ def run_layer(desc, weights, x, x2=None, table=None):
     groups = max(f['groups'], 1)
     cin = f['cin'] * groups
     cout = f['cout'] * groups
-    w = unpack_weights(weights, cin, cout, f['kh'], f['kw'], groups)
+    key = (bytes(weights), cin, cout, f['kh'], f['kw'], groups)
+    w = _UNPACKED.get(key)
+    if w is None:
+        w = _UNPACKED[key] = unpack_weights(weights, cin, cout, f['kh'],
+                                            f['kw'], groups)
     acc = conv_acc(x.astype(np.int64), w, f['stride'], f['pad'], groups)
     bias = bias_of(desc, cout)
     n = int((np.abs(acc + bias[:, None, None]) > 32767).sum())

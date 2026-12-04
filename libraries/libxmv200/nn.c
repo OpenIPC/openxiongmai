@@ -104,7 +104,7 @@ struct xmv200_nn {
   float in_scale, in_mean[3];
   /* q = (pix - mean) >> shift (<< -shift); past three channels, one mean */
   int in_shift, in_mean_i[3];
-  uint8_t *file; /* the file: the CPU layers' constants */
+  uint8_t *file; /* the CPU layers' constants, at their offsets in it */
   int cached; /* the work area and outputs: flushed around the CPU */
   int fd;
   uint32_t handle;
@@ -657,6 +657,8 @@ static void patch(struct xmv200_nn *nn, uint8_t *file) {
   }
 }
 
+static uint8_t *keep_consts(struct xmv200_nn *nn, const uint8_t *file);
+
 int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
   struct xmv200_nn *nn = calloc(1, sizeof(*nn));
   uint8_t *file = NULL;
@@ -719,7 +721,9 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
   /* the addresses are known now */
   patch(nn, file);
   copy_out(nn->fw.virt, file, (size_t)st.st_size);
-  nn->file = file;
+  if (!(nn->file = keep_consts(nn, file)))
+    goto fail;
+  free(file);
   file = NULL;
   nn->fd = open("/dev/nn", O_RDWR);
   if (nn->fd < 0)
@@ -732,6 +736,34 @@ fail:
   free(file);
   xmv200_nn_close(nn);
   return -1;
+}
+
+/* The CPU layers' constants out of the file, into one small buffer, their
+ * offsets moved to it: the file is the accelerator's program as well, most
+ * of it weights already in MMZ, and on a 48 MB board the three megabytes a
+ * YOLOv8n's take are not kept twice. */
+static uint8_t *keep_consts(struct xmv200_nn *nn, const uint8_t *file) {
+  size_t size = 1, at = 0;
+  uint8_t *keep;
+
+  for (int i = 0; i < nn->n_node; i++)
+    if (!nn->node[i].dpu)
+      size += nn->node[i].bias.len + nn->node[i].wts.len;
+  if (!(keep = malloc(size)))
+    return NULL;
+  for (int i = 0; i < nn->n_node; i++) {
+    struct nn_node *n = &nn->node[i];
+
+    if (n->dpu)
+      continue;
+    memcpy(keep + at, file + n->bias.off, n->bias.len);
+    n->bias.off = (uint32_t)at;
+    at += n->bias.len;
+    memcpy(keep + at, file + n->wts.off, n->wts.len);
+    n->wts.off = (uint32_t)at;
+    at += n->wts.len;
+  }
+  return keep;
 }
 
 void xmv200_nn_close(struct xmv200_nn *nn) {
