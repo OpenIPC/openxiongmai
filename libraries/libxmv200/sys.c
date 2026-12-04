@@ -135,13 +135,14 @@ struct mmz_rec {
   char name[32];
   uint32_t size;
   uint32_t phys;
-  uint32_t rsvd;
+  uint32_t vaddr; /* the caller's mapping, for a flush */
 };
 
 #define MMZ_RESET _IO('M', 0)
 #define MMZ_ALLOC _IOWR('M', 1, struct mmz_rec)
 #define MMZ_ALLOC_CACHED _IOWR('M', 4, struct mmz_rec)
 #define MMZ_FREE _IOW('M', 2, struct mmz_rec)
+#define MMZ_FLUSH _IOW('M', 5, struct mmz_rec)
 /* XM232's mmz.ko: the same commands on a 48-byte record (the compressed
  * view's address after it) */
 struct mmz_rec48 {
@@ -190,6 +191,25 @@ void xmv200_mmz_free(struct xmv200_buf *b) {
       break;
     }
   memset(b, 0, sizeof(*b));
+}
+
+int xmv200_mmz_flush(const struct xmv200_buf *b, uint32_t off, uint32_t len) {
+  struct mmz_rec r;
+
+  if (mmz_fd < 0 || !b->virt || off > b->size || len > b->size - off)
+    return -1;
+  if (!len)
+    return 0;
+  memset(&r, 0, sizeof(r));
+  r.phys = b->phys + off;
+  r.size = len;
+  r.vaddr = (uint32_t)(uintptr_t)(b->virt + off);
+  if (mmz48) {
+    struct mmz_rec48 r48 = {r, 0};
+
+    return ioctl(mmz_fd, _IOW('M', 5, struct mmz_rec48), &r48) < 0 ? -1 : 0;
+  }
+  return ioctl(mmz_fd, MMZ_FLUSH, &r) < 0 ? -1 : 0;
 }
 
 int xmv200_mmz_alloc(struct xmv200_buf *b, const char *name, uint32_t size,

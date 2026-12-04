@@ -41,6 +41,11 @@ int xmv200_mmz_alloc(struct xmv200_buf *b, const char *name, uint32_t size,
 /* unmaps a block and gives it back (the V200 series' list allocator frees
  * it; a block from before the last reset is only unmapped) */
 void xmv200_mmz_free(struct xmv200_buf *b);
+/* A block allocated cached: writes back and drops the CPU's cache lines of
+ * [off, off + len), so a device reads what the CPU wrote there and the CPU
+ * then reads what the device writes (open_mmz's flush; -1 where mmz.ko has
+ * none) */
+int xmv200_mmz_flush(const struct xmv200_buf *b, uint32_t off, uint32_t len);
 
 /* vb.ko: the pools VPSS takes its output frames from */
 #define XMV200_VB_MAX_POOLS 32
@@ -429,7 +434,7 @@ const struct xmv200_nn_tensor *xmv200_nn_output(const struct xmv200_nn *nn,
 /* bring-up: the segments up to last only, and the work area */
 int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,
                         uint32_t stride, int last);
-const int8_t *xmv200_nn_pool(const struct xmv200_nn *nn, uint32_t *size);
+const int8_t *xmv200_nn_pool(struct xmv200_nn *nn, uint32_t *size);
 
 #ifdef __cplusplus
 }
