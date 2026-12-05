@@ -20,6 +20,7 @@ OBJECTS = \
 	imx307_cmos.o \
 	imx323_cmos.o \
 	mis2003_cmos.o \
+	q03_cmos.o \
 	ov9732_cmos.o \
 	sc1235_cmos.o \
 	sc2145_cmos.o \

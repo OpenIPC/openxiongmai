@@ -175,6 +175,7 @@ OpenIPC firmware builds these libraries from source: its `xiongmai-opensdk` pack
 | **Silicon Optronics (JX)** | H62 | X123 |
 | | H65 | X123 |
 | | F37 | X123 |
+| | Q03 | X123 |
 | | K03 | X50 |
 | **Imagedesign** | MIS2003 / MIS2006 | X123 |
 | **SuperPix** | SP140A | X123 |
