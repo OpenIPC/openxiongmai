@@ -244,6 +244,9 @@ jobs:
           check libraries/libsns_X123_XM530/libsns_X123_XM530.so \
                 sensor_getlist_sc2239 cmos_init_sensor_exp_function_sc2239 \
                 cmos_init_ae_exp_function_sc2239 cmos_init_awb_exp_function_sc2239
+          check libraries/libsns_X123_XM530/libsns_X123_XM530.so \
+                sensor_getlist_q03 cmos_init_sensor_exp_function_q03 \
+                cmos_init_ae_exp_function_q03 cmos_init_awb_exp_function_q03
           check libraries/libispapp_XM530/libispapp_XM530.so \
                 XM_I2C_Ioctl SysGetProductInfo
           # what majestic, libispapp and the sensor libraries import

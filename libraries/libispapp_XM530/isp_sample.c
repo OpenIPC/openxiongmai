@@ -562,6 +562,20 @@ static void pllSet_3M(XM_PLL_ATTR *pstPllAttr, XM_U8 u8Venc, XM_U8 u8VstdType,
     break;
   case SENSORCLK_27M:
   default:
+    if (gstProductInfo.u32SensorType == SENSOR_CHIP_Q03) {
+      /* the vendor's: the MIPI clock is the Q03's 145.8M bMpDvpclk */
+      pstPllAttr->B_preDiv = 2; // 6 M
+      pstPllAttr->B_Ni = 243;   // 1458M
+      pstPllAttr->B_Vco = 0;
+      pstPllAttr->B_postDiv_mipi = 10;   // 145.8M
+      pstPllAttr->B_postDiv_sen0 = 54;   // 27M
+      pstPllAttr->B_postDiv_sen1 = 54;   // 27M
+      pstPllAttr->B_postDiv_ahd = 20;    // 72.9M
+      pstPllAttr->B_postDiv_isp_bus = 4; // 364.5M
+      pstPllAttr->B_postDiv_h264 = 3;    // 486M
+      pstPllAttr->B_postDiv_h265 = 3;    // 486M
+      break;
+    }
     pstPllAttr->B_preDiv = 3; // 4 M
     pstPllAttr->B_Ni = 486;   // 1944M
     pstPllAttr->B_Vco = 0;
@@ -1858,6 +1872,32 @@ static void GetProductInfo() {
         (1 << stComboDevAttr.mipi_attr.lane) / 2; // sensor输出的mipi
     stComboDevAttr.mipi_attr.delay = 0x01010101;  // mipi内部delay
     break;
+  case SENSOR_CHIP_Q03:
+    gstProductInfo.u8StdType =
+        (gstParamIn.u8Vstd == VSTDNULL) ? PALS : gstParamIn.u8Vstd;
+    gstProductInfo.u8RsltType = P1536_;
+    gstProductInfo.u8SensorClk = SENSORCLK_27M;
+    gstProductInfo.SnsBwide = SENSBWIDE_10BIT;
+    gstProductInfo.bHsyncRecEn = XM_TRUE;
+    gu8PclkEdge = 0;
+    stComboDevAttr.input_mode = SENSCONT_MIPI;
+    stComboDevAttr.mipi_attr.MipiCtrl = 0x001400b8;
+    stComboDevAttr.mipi_attr.lane = MIPI_2LANE;
+    stComboDevAttr.mipi_attr.depth = MIPI_10BIT;
+    /* 25 fps: HTS 1080 x VTS 1350 at 145.8M (the vendor's 4320 clocks a
+     * line) */
+    stComboDevAttr.mipi_attr.snsAllPixs = 4320;
+    stComboDevAttr.mipi_attr.snsAllLine = 1350;
+    stComboDevAttr.mipi_attr.snsActivePixs = 2320;
+    stComboDevAttr.mipi_attr.snsActiveLine = 1304;
+    stComboDevAttr.mipi_attr.bMpDvpclk = 145800000;
+    stComboDevAttr.mipi_attr.bAllPixs = stComboDevAttr.mipi_attr.snsAllPixs;
+    stComboDevAttr.mipi_attr.snsMpOutclk =
+        stComboDevAttr.mipi_attr.bMpDvpclk * au8Bit[gstProductInfo.SnsBwide] /
+        (1 << stComboDevAttr.mipi_attr.lane) /
+        (1 << stComboDevAttr.mipi_attr.lane);
+    stComboDevAttr.mipi_attr.delay = 0x01010101;
+    break;
   case SENSOR_CHIP_APOLLO:
     gstProductInfo.u8StdType =
         (gstParamIn.u8Vstd == VSTDNULL) ? PALS : gstParamIn.u8Vstd;
@@ -2391,6 +2431,17 @@ static XM_S32 GetIspWndRect(XM_U8 u8Fps, RECT_S *pstRect) {
     pstRect->s32Y = 0x4;
     pstRect->u32Width = 2280 + 8;
     pstRect->u32Height = 1280 + 8;
+    break;
+  case SENSOR_CHIP_Q03:
+    /* The sensor sends 2312 x 1296 (0x24-0x26) inside the receiver's 2320 x
+     * 1304. The vendor's window, 2320 x 1304, takes the rest too, which shows
+     * as a magenta right and bottom edge once majestic streams the whole
+     * window; its own application encodes a smaller crop. Same 3,0 start,
+     * so the Bayer phase is the vendor's. */
+    pstRect->s32X = 0x3;
+    pstRect->s32Y = 0x0;
+    pstRect->u32Width = 2304;
+    pstRect->u32Height = 1296;
     break;
   case SENSOR_CHIP_APOLLO:
     pstRect->s32X = 0x01;

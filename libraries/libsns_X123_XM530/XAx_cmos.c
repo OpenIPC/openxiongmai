@@ -567,6 +567,13 @@ int sensor_register_callback(ISP_DEV IspDev) {
     pfn_sensor_getlist = sensor_getlist_sc3335;
     gu8MaxShutterOfst = 4;
     break;
+  case SENSOR_CHIP_Q03:
+    cmos_init_sensor_exp_function_q03(&(stIspRegister.stSnsExp));
+    cmos_init_ae_exp_function_q03(&(stAeRegister.stSnsExp));
+    cmos_init_awb_exp_function_q03(&(stAwbRegister.stSnsExp));
+    pfn_sensor_getlist = sensor_getlist_q03;
+    gu8MaxShutterOfst = 4;
+    break;
 
   default:
 #ifdef DEBUG_ON
@@ -713,6 +720,30 @@ START_TAB:
       if (s32Id == 0x40) {
         gSensorChip = SENSOR_CHIP_IMX323;
         DEBUG("IMX323!\n");
+        goto RET_TAB;
+      }
+      // rescan
+      if (gSensorChip != SENSOR_CHIP_UNKNOW) {
+        u32SnsChipFilt = gSensorChip;
+        gSensorChip = SENSOR_CHIP_UNKNOW;
+        goto START_TAB;
+      }
+    }
+  case SENSOR_CHIP_Q03:
+    if (u32SnsChipFilt != SENSOR_CHIP_Q03) {
+      // SOI Q03: soft reset, then the ID, as the vendor probes it
+      gSnsDevAddr = 0x40;
+      gSnsRegAddrByte = 0x1;
+      gSnsRegDataByte = 0x1;
+      sensor_write_register(0x12, 0x80);
+      sensor_write_register(0x12, 0x80);
+      SysDelay_ms(5);
+      s32Tmp = sensor_read_register(0x0A);
+      s32Tmp = sensor_read_register(0x0A);
+      s32Id = (s32Tmp << 8) | sensor_read_register(0x0B);
+      if (s32Id == 0x0507) {
+        gSensorChip = SENSOR_CHIP_Q03;
+        DEBUG("Q03!\n");
         goto RET_TAB;
       }
       // rescan
