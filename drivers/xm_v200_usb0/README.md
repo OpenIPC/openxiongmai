@@ -37,3 +37,5 @@ In qemu-bench's xm8520d, under the vendor DVR app with the other open modules, t
 - **Matched:** the two root hubs, qemu's hub and the disk behind it, interrupts on IRQ 91, and the PHY registers (both 7).
 - **Disk:** the whole 4 MiB disk read back with the right checksum under both.
 - **Not tested:** a device on the first controller at the same time. qemu refuses one device on each controller (both get port path 1).
+
+Both controllers are also given the core's VBUS-valid override (`GOTGCTL` bits 2 and 3) before they are registered. On the NBD88X09S-KL board (XM8536D, the XM8520D's kernel) the PHY never reports VBUS valid. So 100 ms after a port is powered, the core drops the port power itself and latches "overcurrent changed" (`HPRT0` 0x21403, then 0x20422), and `dwc2` logs "Overcurrent change detected". That happens with or without a device, and nothing enumerates. With the override the port stays powered: a USB stick on the second controller enumerated at high speed and took 2560x1440 H.265 recordings, which read back on a PC. `dwc2`'s core reset at probe keeps the bits. The override was not tried on an XM8520D board.
