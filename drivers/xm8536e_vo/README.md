@@ -53,4 +53,6 @@ After the timing it waits up to 120 ms for the HDMI PHY's two PLLs to lock (+0x4
 - The EDID reads run from a timer, as in `xm_vo.ko`; the CEA parser checks its bounds.
 - The `/proc/umap/vo` layout follows `xm_vo.ko`'s headings, not its every column.
 
-Built against the CI kernel; not run on hardware or in QEMU.
+Tested in qemu-bench's `xm8536e` (not on hardware):
+- In place of the vendor module under the stock DVR application (NBD88X16S-KL-V3 flash): the same console, GUI and wizard, and live view of an IP camera decoding (vdec 949 against 987 frames, 14 fps both).
+- In OpenIPC's `xm8536e_lite` firmware: loaded, unloaded and loaded again by `load_xiongmai` with the other open modules, with no errors.
