@@ -239,7 +239,8 @@ module_param(pllclk, int, 0444);
 MODULE_PARM_DESC(pllclk, "1: leave the display clock on its PLL");
 static int mergecsc;
 module_param(mergecsc, int, 0444);
-MODULE_PARM_DESC(mergecsc, "1: the second CSC's registers are in the merged block");
+MODULE_PARM_DESC(mergecsc,
+		 "1: the second CSC's registers are in the merged block");
 
 static const int sintab[181] = {
 	0, 4, 9, 13, 18, 22, 27, 31, 36, 40, 44, 49, 53, 58, 62, 66, 71, 75,
@@ -314,7 +315,8 @@ static void vo_con(int c, int second)
 		for (k = 0; k <= 64; k++) {
 			v = 0;
 			if (4 * k >= 2 * c) {
-				v = (u32)(k * 0x3fc - c * 0x1fe) / (0xff - c * 4);
+				v = (u32)(k * 0x3fc - c * 0x1fe) /
+				    (0xff - c * 4);
 				if (v > 0xfe)
 					v = 0xff;
 			}
@@ -495,13 +497,14 @@ static int wait_vpss_bufs(struct vo_device *v, u32 d)
 		struct vo_chn *c = &v->chn[n];
 
 		if (c->enabled || c->shown) {
-			pr_err("vo: reset video layer error dev%d chn %d enable\n",
-			       d, n);
+			pr_err("vo: reset video layer error "
+			       "dev%d chn %d enable\n", d, n);
 			return -1;
 		}
 		for (i = 0; i < N_BUF; i++)
 			while (c->buf[i].state == BUF_VPSS) {
-				if (schedule_timeout_interruptible(msecs_to_jiffies(10)))
+				if (schedule_timeout_interruptible(
+					    msecs_to_jiffies(10)))
 					return -1;
 				if (tries++ > 200)
 					return -1;
@@ -546,8 +549,10 @@ static int vo_set_video_layer_attr(u32 d, const u32 *a)
 	unsigned long flags;
 	char name[32];
 
-	if (!dw || !dh || w > 0x1000 || (w != dw && w > 0xa80)) {
-		pr_err("vo: set_video_layer_attr error [%d, %d][%d, %d, %d, %d]\n",
+	if (!w || !h || !dw || !dh || w > 0x1000 || h > 0x1000 ||
+	    (w != dw && w > 0xa80)) {
+		pr_err("vo: set_video_layer_attr error "
+		       "[%d, %d][%d, %d, %d, %d]\n",
 		       w, h, a[2], a[3], dw, dh);
 		return -1;
 	}
@@ -559,6 +564,10 @@ static int vo_set_video_layer_attr(u32 d, const u32 *a)
 			return -1;
 		}
 		virt = ioremap(phys, size);
+		if (!virt) {
+			mmz_free(phys, &size);
+			return -ENOMEM;
+		}
 	} else {
 		if (v->vl_size < (h * w * 3 >> 1) * 3) {
 			pr_err("vo: too large size\n");
@@ -570,8 +579,13 @@ static int vo_set_video_layer_attr(u32 d, const u32 *a)
 			return -1;
 		}
 	}
-	if (wait_vpss_bufs(v, d))
+	if (wait_vpss_bufs(v, d)) {
+		if (!v->vl_size) {
+			iounmap(virt);
+			mmz_free(phys, &size);
+		}
 		return -1;
+	}
 	spin_lock_irqsave(&v->lock, flags);
 	memcpy(v->vl_attr, a, sizeof(v->vl_attr));
 	if (!v->vl_size) {
@@ -626,8 +640,12 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 	void __iomem *base = v->vl_virt;
 	unsigned long flags;
 	char name[32];
-	int i;
+	int i, ret;
 
+	/* the sizes and places the registers and buffers can hold */
+	if (!a[3] || a[3] > 0x1000 || !h || h > 0x1000 || a[1] > 0x1000 ||
+	    a[2] > 0x1000)
+		return -EINVAL;
 	memcpy(attr, a, sizeof(attr));
 	attr[0] = stride;
 	if (pip && !c->configured) {
@@ -637,6 +655,12 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 			return -1;
 		}
 		base = ioremap(phys, size * 3);
+		if (!base) {
+			u32 n;
+
+			mmz_free(phys, &n);
+			return -ENOMEM;
+		}
 		base_phys = phys;
 	}
 	spin_lock_irqsave(&v->lock, flags);
@@ -645,7 +669,7 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 	if (c->shown) {
 		spin_unlock_irqrestore(&v->lock, flags);
 		pr_err("vo: set chn attr error dev%d chn %d show\n", d, chn);
-		return -1;
+		goto drop_pip;
 	}
 	if (!c->configured) {
 		if (pip) {
@@ -659,6 +683,7 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 			struct vo_buf *b = &c->buf[i];
 
 			b->w[W_STRIDE] = stride;
+			b->w[W_WIDTH] = a[3];
 			b->w[W_HEIGHT] = h;
 			b->w[W_SIZE] = size;
 			if (pip) {
@@ -678,6 +703,7 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 
 			b->w[W_PHYS] = v->vl_phys + i * size;
 			b->w[W_STRIDE] = stride;
+			b->w[W_WIDTH] = a[3];
 			b->w[W_HEIGHT] = h;
 			b->w[W_SIZE] = size;
 		}
@@ -703,9 +729,23 @@ static int vo_set_chn_attr(u32 d, u32 chn, const u32 *a)
 		wr(off + 0xcc + i * 4, c->buf[i].w[W_PHYS] + stride * h);
 	}
 	wr(DEV_REGS(d & 1) + REG_SHOWN(chn), 0);
-ok:
 	spin_unlock_irqrestore(&v->lock, flags);
 	return 0;
+ok:
+	spin_unlock_irqrestore(&v->lock, flags);
+	ret = 0;
+	goto drop;
+drop_pip:
+	ret = -1;
+drop:
+	/* a block taken here and not kept */
+	if (phys) {
+		u32 n;
+
+		iounmap(base);
+		mmz_free(phys, &n);
+	}
+	return ret;
 }
 
 static int vo_chn_off(u32 d, u32 chn)
@@ -1108,7 +1148,8 @@ static int vo_wbc_set_attr(const u32 *a)
 		pr_err("vo: vo_wbc_set_attr need disable\n");
 		return -1;
 	}
-	if (!w || !h || a[5] < 1 || a[5] > 30 || a[6] >= 30)
+	if (!w || !h || w > 0x1000 || h > 0x1000 || a[5] < 1 || a[5] > 30 ||
+	    a[6] >= 30)
 		return -1;
 	spin_lock_irqsave(&wbc.lock, flags);
 	memcpy(wbc.attr, a, sizeof(wbc.attr));
@@ -1136,6 +1177,11 @@ static int vo_wbc_set_attr(const u32 *a)
 	wr(0x71040, 1);
 	dw = v->vl_attr[4];
 	dh = v->vl_attr[5];
+	if (!dw || !dh) {
+		spin_unlock_irqrestore(&wbc.lock, flags);
+		pr_err("vo: the source's video layer is not set\n");
+		return -1;
+	}
 	if (dw > w * 16 || dh > h * 4) {
 		spin_unlock_irqrestore(&wbc.lock, flags);
 		pr_err("vo: not support destsize\n");
@@ -1266,18 +1312,21 @@ static irqreturn_t vo_wbc_int(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void wbc_held_add(void *b)
+static bool wbc_held_add(void *b)
 {
 	unsigned long flags;
+	bool added = false;
 	int i;
 
 	spin_lock_irqsave(&wbc.lock, flags);
 	for (i = 0; i < ARRAY_SIZE(wbc.held); i++)
 		if (!wbc.held[i]) {
 			wbc.held[i] = b;
+			added = true;
 			break;
 		}
 	spin_unlock_irqrestore(&wbc.lock, flags);
+	return added;
 }
 
 static bool wbc_held_take(void *b)
@@ -1341,8 +1390,9 @@ static int vo_wbc_get_frame(u32 ms, u32 *a)
 		if (out) {
 			void __iomem *from = ioremap_cached(b[W_PHYS], size);
 			void __iomem *to = ioremap_cached(out[W_PHYS], size);
+			bool copied = from && to;
 
-			if (from && to) {
+			if (copied) {
 				vb_flush_dcache(b[W_PHYS], (void __force *)from,
 						size);
 				memcpy_fromio((void __force *)to, from, size);
@@ -1351,6 +1401,11 @@ static int vo_wbc_get_frame(u32 ms, u32 *a)
 				iounmap(to);
 			if (from)
 				iounmap(from);
+			if (!copied) {
+				vb_put_buf(0, out);
+				vb_put_buf(wbc_list(b), b);
+				return -ENOMEM;
+			}
 			out[W_STRIDE] = b[W_STRIDE];
 			out[W_WIDTH] = b[W_WIDTH];
 			out[W_HEIGHT] = b[W_HEIGHT];
@@ -1361,7 +1416,11 @@ static int vo_wbc_get_frame(u32 ms, u32 *a)
 	}
 	if (!out)
 		return -1;
-	wbc_held_add(out);
+	if (!wbc_held_add(out)) {
+		pr_err("vo: user space holds too many frames\n");
+		vb_put_buf(0, out);
+		return -EBUSY;
+	}
 	frame_to_user(a, out);
 	a[3] = wbc.attr[0];
 	return 0;
@@ -1457,7 +1516,8 @@ static void edid_parse_cea(void)
 			const u8 *p = e + i + 0x8c + skip;
 			int k, len = *p >> 5;
 
-			for (k = 1; k <= len && p + k < e + sizeof(edid.raw); k++)
+			for (k = 1; k <= len && p + k < e + sizeof(edid.raw);
+		     k++)
 				if (p[k] >= 1 && p[k] <= 4)
 					edid.vic_4k[p[k] - 1] = p[k];
 		}
@@ -1491,6 +1551,11 @@ static void edid_timer_fn(unsigned long state)
 	unsigned long flags;
 
 	spin_lock_irqsave(&hdmi_lock, flags);
+	/* a read queued before the sink went */
+	if (!edid.plugged) {
+		spin_unlock_irqrestore(&hdmi_lock, flags);
+		return;
+	}
 	switch (state) {
 	case EDID_START:
 		edid_ask(0);
@@ -1526,6 +1591,7 @@ static irqreturn_t vo_hdmi_int(int irq, void *data)
 			edid.plugged = 1;
 			edid_timer_arm(EDID_START, EDID_DELAY);
 		} else {
+			del_timer(&edid_timer);
 			memset(&edid, 0, sizeof(edid));
 		}
 	}
@@ -1540,16 +1606,60 @@ static irqreturn_t vo_hdmi_int(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* the write-back's frames back to where they came from, before a reset */
+static void wbc_give_back(void)
+{
+	bool to_vo = wbc.bind[0] == 15;
+	unsigned long flags;
+	u32 *bufs[2];
+	int i;
+
+	vo_wbc_off();
+	spin_lock_irqsave(&wbc.lock, flags);
+	while (wbc.done_n)
+		wbc_drop_oldest();
+	for (i = 0; i < ARRAY_SIZE(wbc.held); i++)
+		if (wbc.held[i]) {
+			vb_put_buf(0, wbc.held[i]);
+			wbc.held[i] = NULL;
+		}
+	bufs[0] = wbc.now;
+	bufs[1] = wbc.next;
+	wbc.last = wbc.now = wbc.next = NULL;
+	spin_unlock_irqrestore(&wbc.lock, flags);
+	for (i = 0; i < 2; i++) {
+		if (!bufs[i])
+			continue;
+		if (to_vo)
+			vo_put_buf(wbc.bind[1], wbc.bind[2], bufs[i], 0);
+		else
+			vb_put_buf(0, bufs[i]);
+	}
+}
+
 static void vo_reset(void)
 {
 	unsigned long flags;
-	int i;
+	u32 n;
+	int i, k;
 
+	wbc_give_back();
 	for (i = 0; i < N_DEV; i++) {
 		struct vo_device *v = &vo[i];
 
+		/* the blocks this device took, freed as well as unmapped */
 		if (v->vl_virt)
 			iounmap(v->vl_virt);
+		if (v->vl_size)
+			mmz_free(v->vl_phys, &n);
+		for (k = 0; k < N_CHN; k++) {
+			struct vo_chn *c = &v->chn[k];
+
+			if (!c->pip_virt)
+				continue;
+			iounmap(c->pip_virt);
+			mmz_free(c->buf[0].w[W_PHYS], &n);
+		}
 		spin_lock_irqsave(&v->lock, flags);
 		memset(&v->tot_frm, 0,
 		       sizeof(*v) - offsetof(struct vo_device, tot_frm));
@@ -1620,8 +1730,12 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 	case VO_IOC(0x14):
 		ret = vo_wbc_get_frame(r.ms, r.a);
-		if (copy_to_user(uarg, &r, sizeof(r)))
+		if (copy_to_user(uarg, &r, sizeof(r))) {
+			b = (void *)(uintptr_t)r.a[10];
+			if (!ret && wbc_held_take(b))
+				vb_put_buf(0, b);
 			return -1;
+		}
 		return ret;
 	case VO_IOC(0x15):
 		b = (void *)(uintptr_t)r.a[10];
@@ -1687,7 +1801,11 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (vo_get_buf(d, chn, &b) || !b)
 			return -1;
 		frame_to_user(r.a, b);
-		return copy_to_user(uarg, &r, sizeof(r)) ? -1 : 0;
+		if (copy_to_user(uarg, &r, sizeof(r))) {
+			vo_put_buf(d, chn, b, 0);
+			return -1;
+		}
+		return 0;
 	case VO_IOC(0x1c):
 		vo_put_buf(d, chn, (void *)(uintptr_t)r.a[10], 1);
 		return 0;
@@ -1770,28 +1888,39 @@ static void show_dev(struct seq_file *s, int n)
 
 static int vo_show(struct seq_file *s, void *p)
 {
-	const char *line = "---------------------------------------------------------------------------\n";
+	const char *line = "--------------------------------------"
+			   "-------------------------------------\n";
 	int n, c;
 
 	seq_puts(s, "[VO] openxiongmai xm8536e_vo\n\n");
-	seq_printf(s, "VO DEV ATTR\n%sDevId  DevEn  Mux1   Mux2   Mux3   InfSync       BkColor\n", line);
+	seq_printf(s, "VO DEV ATTR\n%s"
+		   "DevId  DevEn  Mux1   Mux2   Mux3   InfSync       BkColor\n",
+		   line);
 	for (n = 0; n < N_DEV; n++)
 		show_dev(s, n);
-	seq_printf(s, "VO CSC ATTR\n%sType  Luma  Saturation  Contrast  Hue\n", line);
+	seq_printf(s, "VO CSC ATTR\n%s"
+		   "Type  Luma  Saturation  Contrast  Hue\n",
+		   line);
 	for (n = 0; n < 2; n++)
 		seq_printf(s, "%-4s  %-4d  %-10d  %-8d  %-3d\n",
 			   n ? "VGA" : "HDMI", vo_csc[n][0], vo_csc[n][1],
 			   vo_csc[n][2], vo_csc[n][3]);
-	seq_printf(s, "VO IMAGE LAYER ATTR\n%sDevId  ImgEn  ImgW  ImgH  DispX  DispY  DispW  DispH  Addr      Format    Effect\n", line);
+	seq_printf(s, "VO IMAGE LAYER ATTR\n%s"
+		   "DevId  ImgEn  ImgW  ImgH  DispX  DispY  "
+		   "DispW  DispH  Addr      Format    Effect\n",
+		   line);
 	for (n = 0; n < N_DEV; n++) {
 		u32 *a = vo[n].img_attr;
 
-		seq_printf(s, "%-5d  %-5s  %-4d  %-4d  %-5d  %-5d  %-5d  %-5d  %-8x  %-8s  %-6X\n",
+		seq_printf(s, "%-5d  %-5s  %-4d  %-4d  %-5d  %-5d  "
+			   "%-5d  %-5d  %-8x  %-8s  %-6X\n",
 			   n, vo[n].img_en ? "Y" : "N", a[2], a[3], a[4], a[5],
 			   a[6], a[7], a[1], a[0] ? "ARGB8888" : "ARGB1555",
 			   a[8]);
 	}
-	seq_printf(s, "VO CURSOR LAYER ATTR\n%sDevId  X     Y     Width  Height  Format    Effect\n", line);
+	seq_printf(s, "VO CURSOR LAYER ATTR\n%s"
+		   "DevId  X     Y     Width  Height  Format    Effect\n",
+		   line);
 	for (n = 0; n < N_DEV; n++) {
 		u32 *a = vo[n].cur_attr;
 
@@ -1799,45 +1928,61 @@ static int vo_show(struct seq_file *s, void *p)
 			   a[1], a[2], a[3], a[4],
 			   a[0] ? "ARGB8888" : "ARGB1555", a[5]);
 	}
-	seq_printf(s, "VO VIDEO LAYER ATTR\n%sDevId  ImgW  ImgH  DispX  DispY  DispW  DispH  Format\n", line);
+	seq_printf(s, "VO VIDEO LAYER ATTR\n%s"
+		   "DevId  ImgW  ImgH  DispX  DispY  DispW  DispH  Format\n",
+		   line);
 	for (n = 0; n < N_DEV; n++) {
 		u32 *a = vo[n].vl_attr;
 
-		seq_printf(s, "%-5d  %-4d  %-4d  %-5d  %-5d  %-5d  %-5d  %-6s\n",
+		seq_printf(s, "%-5d  %-4d  %-4d  %-5d  "
+			   "%-5d  %-5d  %-5d  %-6s\n",
 			   n, a[0], a[1], a[2], a[3], a[4], a[5], "SP420");
 	}
-	seq_printf(s, "VO CHN ATTR\n%sLayerId  ChnId  ChnEn  Show  X     Y     Width  Height  Format  Prior  Addr\n", line);
+	seq_printf(s, "VO CHN ATTR\n%s"
+		   "LayerId  ChnId  ChnEn  Show  X     Y "
+		   "    Width  Height  Format  Prior  Addr\n",
+		   line);
 	for (n = 0; n < N_DEV; n++)
 		for (c = 0; c < N_CHN; c++) {
 			struct vo_chn *h = &vo[n].chn[c];
 
 			if (!h->configured)
 				continue;
-			seq_printf(s, "%-7d  %-5d  %-5s  %-4s  %-4d  %-4d  %-5d  %-6d  %-6s  %-5d  %-8x\n",
+			seq_printf(s, "%-7d  %-5d  %-5s  %-4s  %-4d  %-4d  "
+				   "%-5d  %-6d  %-6s  %-5d  %-8x\n",
 				   n, c, h->enabled ? "Y" : "N",
 				   h->shown ? "Y" : "N", h->attr[1], h->attr[2],
 				   h->attr[3], h->attr[4], "SP420", h->attr[6],
 				   h->buf[0].w[W_PHYS]);
 		}
-	seq_printf(s, "VO DEV INFO\n%sDev  TotFrm    DupFrm\n", line);
+	seq_printf(s, "VO DEV INFO\n%s"
+		   "Dev  TotFrm    DupFrm\n",
+		   line);
 	for (n = 0; n < N_DEV; n++)
 		seq_printf(s, "%-3d  %-8d  %-8d\n", n, vo[n].tot_frm,
 			   vo[n].dup_frm);
-	seq_printf(s, "VO CHN INFO\n%sDev  Chn  RevcFrm   BufState\n", line);
+	seq_printf(s, "VO CHN INFO\n%s"
+		   "Dev  Chn  RevcFrm   BufState\n",
+		   line);
 	for (n = 0; n < N_DEV; n++)
 		for (c = 0; c < N_CHN; c++) {
 			struct vo_chn *h = &vo[n].chn[c];
 
 			if (h->configured)
-				seq_printf(s, "%-3d  %-3d  %-8d  %-2d  %-2d  %-2d\n",
+				seq_printf(s, "%-3d  %-3d  %-8d  "
+					   "%-2d  %-2d  %-2d\n",
 					   n, c, vo[n].recv_frm[c],
 					   h->buf[0].state, h->buf[1].state,
 					   h->buf[2].state);
 		}
-	seq_printf(s, "VO WBC STATUS\n%sFrmTime  FrmRate  VBSucc  VBFail  SendCnt  LastAddr  NowAddr   NextAddr\n", line);
+	seq_printf(s, "VO WBC STATUS\n%s"
+		   "FrmTime  FrmRate  VBSucc  VBFail  S"
+		   "endCnt  LastAddr  NowAddr   NextAddr\n",
+		   line);
 	seq_printf(s, "%-7d  %-7d  %-6d  %-6d  %-7d  %-8x  %-8x  %-8x\n",
 		   wbc.frm_time,
-		   wbc.frm_time ? (wbc.frm_time / 2 + 1000000) / wbc.frm_time : 0,
+		   wbc.frm_time ?
+			   (wbc.frm_time / 2 + 1000000) / wbc.frm_time : 0,
 		   wbc.vb_ok, wbc.vb_fail, wbc.sent, wbc.last_addr,
 		   wbc.now_addr, wbc.next_addr);
 	if (hdmi) {
@@ -1851,8 +1996,9 @@ static int vo_show(struct seq_file *s, void *p)
 		seq_printf(s, "VO EDID DETAIL TIMEING\n%s", line);
 		for (n = 0; n < 4; n++)
 			if (edid.clock[n] > 30)
-				seq_printf(s, "%d*%d  %d \n", edid.hactive[n],
-					   edid.vactive[n], edid.clock[n] / 100);
+				seq_printf(s, "%d*%d  %d \n",
+					   edid.hactive[n], edid.vactive[n],
+					   edid.clock[n] / 100);
 		seq_printf(s, "VO EDID PLUG DETECT\n%shdmi plug %s\n", line,
 			   edid.plugged ? "in" : "out");
 	}
