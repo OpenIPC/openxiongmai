@@ -21,7 +21,18 @@
 
 extern const ISP_CMOS_GAMMA_S gstIspGamma;
 
-#define Q03_LINES 1350 /* VTS at every frame rate; HTS sets the rate */
+#define Q03_LINES 1350   /* VTS at every frame rate; HTS sets the rate */
+#define Q03_RX_PIXS 4320 /* the receiver's line, as GetProductInfo sets it */
+
+/* What was last written, so a repeat is skipped. A sensor start (its table)
+ * leaves the registers at 25 fps and the gain and exposure at the sensor's
+ * reset values, so cmos_get_ae_default, which AE calls after it, clears the
+ * sensor's; the receiver's line length is set only at process start. */
+static XM_U8 su8Fps = 0xFF;
+static XM_U32 su32AGain = 0xFFFF;
+static XM_U32 su32IntTime = 0xFFFFFFFF;
+static XM_U16 su16FullLines = 0xFFFF;
+static XM_U32 su32RxPixs = Q03_RX_PIXS;
 
 static const ISP_CMOS_AGC_TABLE_S g_stIspAgcTable_q03 = {
     /* bvalid */
@@ -177,6 +188,11 @@ static XM_S32 cmos_get_ae_default(AE_SENSOR_DEFAULT_S *pstAeSnsDft) {
   pstAeSnsDft->u32MinISPDgain = 1 << pstAeSnsDft->u32ISPDgainShift;
 
   pstAeSnsDft->bDelayCfg = XM_TRUE;
+
+  su8Fps = 0xFF;
+  su32AGain = 0xFFFF;
+  su32IntTime = 0xFFFFFFFF;
+  su16FullLines = 0xFFFF;
   return 0;
 }
 
@@ -208,15 +224,15 @@ static XM_VOID cmos_dgain_calc_table(XM_U32 u32InTimes,
 }
 
 static XM_VOID cmos_inttime_update(XM_U32 u32IntTime) {
-  if (gu32ShutNow == u32IntTime)
+  if (su32IntTime == u32IntTime)
     return;
+  su32IntTime = u32IntTime;
   gu32ShutNow = u32IntTime;
   sensor_write_register(0x01, u32IntTime & 0xFF);
   sensor_write_register(0x02, (u32IntTime >> 8) & 0xFF);
 }
 
 static XM_VOID cmos_gains_update(XM_U32 u32Again, XM_U32 u32Dgain) {
-  static XM_U32 su32AGain = 0xFFFF;
   if (su32AGain == u32Again)
     return;
   su32AGain = u32Again;
@@ -226,7 +242,6 @@ static XM_VOID cmos_gains_update(XM_U32 u32Again, XM_U32 u32Dgain) {
 /* 25 and 30 fps (and 20) at 1350 lines, the line length in 0x20/0x21 with
  * the sensor's timing registers that go with it. */
 static XM_VOID cmos_fps_set(XM_U8 u8Fps, AE_SENSOR_DEFAULT_S *pstAeSnsDft) {
-  static XM_U8 su8Fps = 0xFF;
   XM_U32 u32Pixs;
 
   if (su8Fps == u8Fps)
@@ -273,22 +288,28 @@ static XM_VOID cmos_fps_set(XM_U8 u8Fps, AE_SENSOR_DEFAULT_S *pstAeSnsDft) {
     gu16FullLines = Q03_LINES;
   }
   /* The vendor tells the MIPI receiver the longer line only at 20 fps (bit
-   * 31: a line length, in its clocks, rather than a frame length). */
-  if (u8Fps == 20)
+   * 31: a line length, in its clocks, rather than a frame length); 30 fps
+   * keeps the 25 fps one. Leaving 20 fps puts that back. */
+  if (u8Fps != 20)
+    u32Pixs = Q03_RX_PIXS;
+  if (su32RxPixs != u32Pixs) {
+    su32RxPixs = u32Pixs;
     XM_MPI_MIPI_RefreshFV(0, u32Pixs | 0x80000000);
+  }
 }
 
 static XM_VOID cmos_slow_framerate_set(XM_U16 u16FullLines,
                                        AE_SENSOR_DEFAULT_S *pstAeSnsDft) {
-  static XM_U16 preU16FullLine = 0xFFFF;
   XM_U32 u32Lines = u16FullLines;
 
-  if (preU16FullLine == u16FullLines)
+  if (su16FullLines == u16FullLines)
     return;
-  preU16FullLine = u16FullLines;
+  su16FullLines = u16FullLines;
   if (u32Lines >= 4096)
     u32Lines = 4000;
-  pstAeSnsDft->u32MaxIntTime = u32Lines;
+  /* the vendor allows the whole frame here; keep the 4 lines fps_set keeps */
+  pstAeSnsDft->u32MaxIntTime = u32Lines - gu8MaxShutterOfst;
+  gu16FullLines = u32Lines;
   SysDelay_ms(5);
   if (gu32ShutNow > pstAeSnsDft->u32MaxIntTime)
     cmos_inttime_update(pstAeSnsDft->u32MaxIntTime);

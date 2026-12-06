@@ -2433,10 +2433,15 @@ static XM_S32 GetIspWndRect(XM_U8 u8Fps, RECT_S *pstRect) {
     pstRect->u32Height = 1280 + 8;
     break;
   case SENSOR_CHIP_Q03:
+    /* The sensor sends 2312 x 1296 (0x24-0x26) inside the receiver's 2320 x
+     * 1304. The vendor's window, 2320 x 1304, takes the rest too, which shows
+     * as a magenta right and bottom edge once majestic streams the whole
+     * window; its own application encodes a smaller crop. Same 3,0 start,
+     * so the Bayer phase is the vendor's. */
     pstRect->s32X = 0x3;
     pstRect->s32Y = 0x0;
-    pstRect->u32Width = 2320;
-    pstRect->u32Height = 1296 + 8;
+    pstRect->u32Width = 2304;
+    pstRect->u32Height = 1296;
     break;
   case SENSOR_CHIP_APOLLO:
     pstRect->s32X = 0x01;
