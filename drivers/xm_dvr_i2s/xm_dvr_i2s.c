@@ -46,6 +46,9 @@
  * The XM8536E NVR has two xm_i2s.ko, picked by its loader from a board
  * strap:
  *
+ * I2S_CHIP=xm8536d, the XM8536D NVR's xm_i2s.ko: the XM8520D's, without the
+ * pin at 0x44.
+ *
  * I2S_CHIP=xm8536e, its xm_i2s.ko (the internal codec): the XM8521DV200's
  * without the 0x10064000 block and ao1, eleven devices, the HDMI audio at
  * 0x31045000, its pins at 0x208, 0x20c and 0x230, and the codec's volume
@@ -948,7 +951,8 @@ static void hw_init(void)
 
 	for (k = 0; k < 3; k++)
 		writel(0x84, pins + 0x28 + 4 * k);
-	for (k = 0; k < 3; k++)
+	/* the XM8536D's leaves 0x44 alone */
+	for (k = IS_ENABLED(I2S_XM8536D) ? 1 : 0; k < 3; k++)
 		writel(0x88, pins + 0x44 + 4 * k);
 	if (gpio > 0)
 		writel(0x400, pins + 4 * gpio);

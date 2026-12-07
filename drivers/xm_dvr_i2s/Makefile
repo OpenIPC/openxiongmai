@@ -8,6 +8,10 @@ open_i2s-objs := xm_dvr_i2s.o
 ifeq ($(I2S_CHIP),xm8520d)
 ccflags-y += -DI2S_XM8520D
 endif
+# the XM8536D NVR's: the XM8520D's without the pin at 0x44
+ifeq ($(I2S_CHIP),xm8536d)
+ccflags-y += -DI2S_XM8520D -DI2S_XM8536D=1
+endif
 # the XM8536E NVR's: its xm_i2s.ko (the internal codec) or, on the boards
 # with an ES8311, its xm_i2s_ext.ko
 ifeq ($(I2S_CHIP),xm8536e)

@@ -47,6 +47,10 @@ There is no `ao1`, so eleven devices. The codec is `acodec.ko`'s (`open_acodec`,
 Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, `/proc/umap/audio` counted the same kinds of events with this module as with the vendor's. The blocks' and the HDMI audio's registers were the same.
 
 
+## XM8536D (`I2S_CHIP=xm8536d`)
+
+The XM8536D NVR's `xm_i2s.ko` is the XM8520D's without the pin at 0x44 (it sets 0x48 and 0x4c). Tested with the XM8536D's `open_i2c` and `open_vi` as described in `xm_v200_i2c`'s README: the same writes as the vendor modules, and `/proc/umap/audio` counting the same events.
+
 ## XM8536E (`I2S_CHIP=xm8536e`, `xm8536e_ext`)
 
 The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 and 0x164 reading back 0x3010):
