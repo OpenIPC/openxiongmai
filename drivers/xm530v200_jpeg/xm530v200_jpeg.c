@@ -204,7 +204,15 @@ static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (t < 0)
 			return -ERESTARTSYS;
 		if (!t) {
+			/* the engine reset, so a late result cannot end the
+			 * next job's wait
+			 */
 			pr_err("jpeg: timeout\n");
+			mutex_lock(&reg_lock);
+			jpeg_reset();
+			synchronize_irq(JPEG_IRQ);
+			status = 0;
+			mutex_unlock(&reg_lock);
 			return -ETIMEDOUT;
 		}
 		v = status;

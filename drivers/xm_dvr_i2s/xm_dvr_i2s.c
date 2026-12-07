@@ -60,9 +60,11 @@
  * interrupt, capture to ai (only while it is open) and playback from ao; the
  * internal codec's blocks are set up as for 8 kHz and given no interrupt.
  * The codec clocks are dividers in SYS +0x64 (bits 7:0 the ES8311's, 15:8
- * capture, 23:16 playback) for `ai_rate` / `ao_rate`. ioctl 0x40044101
- * {0..100} on ai sets the ES8311's ADC volume (0 is refused), on ao its DAC
- * volume, on hdmi the mute.
+ * capture, 23:16 playback). As theirs, `ai_rate` sets the ES8311's and the
+ * capture divider, and `ao_rate` only the internal codec's playback one:
+ * ai and ao share the ES8311's block, so both run at `ai_rate`. ioctl
+ * 0x40044101 {0..100} on ai sets the ES8311's ADC volume (0 is refused), on
+ * ao its DAC volume, on hdmi the mute.
  */
 
 #include <linux/delay.h>
@@ -624,18 +626,20 @@ static int ai_open(struct inode *inode, struct file *file)
 
 	if (i < 0)
 		return -ENODEV;
+	/* the count and its first open's writes together, against a close */
+	mutex_lock(&ctrl_lock);
 	if (atomic_inc_return(&chns[i].open) != 1)
-		return 0;
+		goto out;
 	fifo_reset(&chns[i]);
 	/* ai0 and ai start their block */
 	if (i == 0 || i == DEV_AI) {
-		mutex_lock(&ctrl_lock);
 		ctrl = i2s_rd(dev_block[i]) & ~0x20u;
 		i2s_wr(dev_block[i], ctrl);
 		mdelay(1);
 		i2s_wr(dev_block[i], ctrl | 0x25);
-		mutex_unlock(&ctrl_lock);
 	}
+out:
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -644,16 +648,16 @@ static int ai_release(struct inode *inode, struct file *file)
 	int i = dev_of(file);
 	u32 ctrl;
 
-	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
+	if (i < 0)
 		return 0;
-	if (i == 0 || i == DEV_AI) {
-		mutex_lock(&ctrl_lock);
+	mutex_lock(&ctrl_lock);
+	if (atomic_dec_and_test(&chns[i].open) && (i == 0 || i == DEV_AI)) {
 		ctrl = i2s_rd(dev_block[i]);
 		if (i < N_AHD)
 			ctrl &= ~1u;
 		i2s_wr(dev_block[i], ctrl & ~4u);
-		mutex_unlock(&ctrl_lock);
 	}
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -702,8 +706,11 @@ static int ao_open(struct inode *inode, struct file *file)
 
 	if (i < 0)
 		return -ENODEV;
-	if (atomic_inc_return(&chns[i].open) != 1)
+	mutex_lock(&ctrl_lock);
+	if (atomic_inc_return(&chns[i].open) != 1) {
+		mutex_unlock(&ctrl_lock);
 		return 0;
+	}
 	b = dev_block[i];
 	if (i == DEV_AO && gpio > 0) {
 		/* the speaker amplifier on */
@@ -716,7 +723,6 @@ static int ao_open(struct inode *inode, struct file *file)
 		writel(0, hdmi + 0x14);
 	}
 	fifo_reset(&chns[i]);
-	mutex_lock(&ctrl_lock);
 	i2s_wr(b, i2s_rd(b) | 3);
 	mutex_unlock(&ctrl_lock);
 	return 0;
@@ -727,8 +733,13 @@ static int ao_release(struct inode *inode, struct file *file)
 	int i = dev_of(file);
 	u32 b;
 
-	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
+	if (i < 0)
 		return 0;
+	mutex_lock(&ctrl_lock);
+	if (!atomic_dec_and_test(&chns[i].open)) {
+		mutex_unlock(&ctrl_lock);
+		return 0;
+	}
 #ifdef I2S_XM8520D
 	if (i == DEV_AO && gpio > 0)
 		writel(0x400, pins + 4 * gpio); /* the amplifier off */
@@ -737,7 +748,6 @@ static int ao_release(struct inode *inode, struct file *file)
 	if (i == DEV_HDMI)
 		writel(0, hdmi + 0xe0);
 	b = dev_block[i];
-	mutex_lock(&ctrl_lock);
 	i2s_wr(b, i2s_rd(b) & ~2u);
 	mutex_unlock(&ctrl_lock);
 	return 0;
@@ -1029,6 +1039,16 @@ static void hw_init(void)
 }
 #endif
 
+/* the interrupting blocks' playback and capture off, as their last closes */
+static void hw_stop(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(blocks); i++)
+		i2s_wr(blocks[i].off + B_CTRL,
+		       i2s_rd(blocks[i].off + B_CTRL) & ~6u);
+}
+
 static void unmap_all(void)
 {
 	if (i2s)
@@ -1114,6 +1134,7 @@ irq:
 	pr_err("audio: request_irq failed!\n");
 	i = N_DEV;
 fifos:
+	hw_stop();
 	while (i--)
 		kfifo_free(&chns[i].fifo);
 unmap:
@@ -1128,6 +1149,7 @@ static void __exit xm_dvr_i2s_exit(void)
 	remove_proc_entry("umap/audio", NULL);
 	for (i = 0; i < N_DEV; i++)
 		misc_deregister(&devs[i]);
+	hw_stop();
 	for (i = 0; i < ARRAY_SIZE(blocks); i++)
 		free_irq(blocks[i].irq, (void *)&blocks[i]);
 #if HAS_AHD

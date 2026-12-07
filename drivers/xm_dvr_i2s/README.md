@@ -69,7 +69,7 @@ The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 a
 | 0x10065000 | 48 | `hdmi` | HDMI playback, the HDMI audio at 0x31045000 |
 | 0x10066000, 0x10067000 | | | the internal codec's blocks, set up for 8 kHz, with no interrupt |
 
-- **Clocks:** the codec clock dividers are bytes of SYS +0x64: bits 7:0 the ES8311's, 15:8 capture, 23:16 playback, for `ai_rate=` and `ao_rate=` (8000; 16000; 32000). `alc=` is taken and not used, as the vendor's.
+- **Clocks:** the codec clock dividers are bytes of SYS +0x64: bits 7:0 the ES8311's, 15:8 capture, 23:16 playback. `ai_rate=` (8000; 16000; 32000) sets the first two and `ao_rate=` the third, as the vendor's: ai and ao share the ES8311's block, so both run at `ai_rate`, and `ao_rate` reaches only the internal codec, which has no device here. `alc=` is taken and not used, as the vendor's.
 - **The ES8311:** its 32 register writes at load, in the vendor's order. The internal codec is set up too, as the vendor's does.
 - **ioctl `0x40044101` {0..100}:** on `ai`, the ES8311's ADC volume (register 0x17; 0 is refused); on `ao`, its DAC volume (0x32); on `hdmi`, the mute.
 - **`/proc/umap/audio`:** as the XM8521DV200's; `ai`'s FIFO-full count rises only when less than 40 bytes fit, as the vendor's.

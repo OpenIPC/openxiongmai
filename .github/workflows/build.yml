@@ -867,11 +867,12 @@ jobs:
             ${CROSS_COMPILE}nm "$vi" | grep -q " __ksymtab_$sym\$" \
               || { echo "$vi does not export $sym" >&2; exit 1; }
           done
-          # XM232's isp.ko and vi_mu.ko exports, and the XM8521DV200's (and XM8536E's) xm_i2c.ko's, which vendor modules link against
+          # XM232's isp.ko and vi_mu.ko exports, the XM8521DV200's (and XM8536E's) xm_i2c.ko's and the XM8536D's xm_vi.ko's, which vendor modules link against
           if [ "${{ matrix.soc }}" = xm530 ]; then
             for e in drivers/xm232_isp/open_isp.ko:isp_register_ops,isp_set_next_ch,isp_set_complete,ib_get_buf,ib_put_buf,vpss_isp_init,vpss_isp_set_attr,vpss_isp_post_deal,vpss_isp_set_val \
                      drivers/xm232_vi_mu/open_vi_mu.ko:vi_get_sensor_type \
-                     $RUNNER_TEMP/xm_v200_i2c-xm8521dv200/open_i2c.ko:i2c_write,i2c_read; do
+                     $RUNNER_TEMP/xm_v200_i2c-xm8521dv200/open_i2c.ko:i2c_write,i2c_read \
+                     $RUNNER_TEMP/xm_dvr_vi-xm8536d/open_vi.ko:reg_vi_base_va,vi_set_chn_win,vi_set_chn_line,vi_release_frame; do
               ko=${e%%:*}
               for sym in $(echo "${e#*:}" | tr , ' '); do
                 ${CROSS_COMPILE}nm "$ko" | grep -q " __ksymtab_$sym\$" \

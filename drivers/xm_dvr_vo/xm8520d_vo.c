@@ -648,10 +648,13 @@ static void edid_cea(void)
 
 	memcpy(uhd, edid.uhd, sizeof(uhd));
 	for (;;) {
-		u32 hdr = e[132 + off], len = (hdr & 0x1f) + 1;
+		u32 hdr, len;
 
+		/* the header and the vendor block's fields inside edid.raw */
 		if (132 + off + 9 >= sizeof(edid.raw))
 			break;
+		hdr = e[132 + off];
+		len = (hdr & 0x1f) + 1;
 		if (hdr >> 5 != 3) {
 			off += len;
 			if (after == 1)
@@ -1278,11 +1281,13 @@ struct panel_cmd12 {
 };
 
 static DEFINE_MUTEX(panel_lock);
+#define PANEL_DELAY_MAX 1000
+#define PANEL_TOTAL_MAX 5000
 
 static int vo_panel_cmds12(void __user *u)
 {
 	struct panel_cmd12 *cmd;
-	u32 n, i;
+	u32 n, i, total;
 	int ret = 0;
 
 	cmd = kmalloc(0xc04, GFP_KERNEL);
@@ -1297,6 +1302,20 @@ static int vo_panel_cmds12(void __user *u)
 	}
 	n = *(u32 *)((u8 *)cmd + 0xc00);
 	if (n > 0x100) {
+		ret = -1;
+		goto out;
+	}
+	/* a panel's start-up waits ms, not minutes: a second each, five in
+	 * all, so one list cannot hold the lock for long
+	 */
+	for (i = 0, total = 0; i < n; i++) {
+		if (cmd[i].delay > PANEL_DELAY_MAX) {
+			ret = -1;
+			goto out;
+		}
+		total += cmd[i].delay;
+	}
+	if (total > PANEL_TOTAL_MAX) {
 		ret = -1;
 		goto out;
 	}
@@ -1783,6 +1802,7 @@ static const struct file_operations vo_proc_fops = {
 
 static int __init xm_vo_init(void)
 {
+	unsigned long flags;
 	int ret;
 
 	BUILD_BUG_ON(sizeof(struct vo_edid) != 588);
@@ -1833,11 +1853,15 @@ static int __init xm_vo_init(void)
 		W(0x4512c, 0x73);
 		W(0x45130, 1);
 		W(0x45300, 4);
-		/* a sink already there: as on a hot-plug */
+		/* a sink already there: as on a hot-plug (under the IRQ's
+		 * lock, so an unplug that came first stands)
+		 */
+		spin_lock_irqsave(&hdmi_lock, flags);
 		if (R(0x45320) & 0x80) {
 			edid.plug = 1;
 			hdmi_step(0, jiffies + 50);
 		}
+		spin_unlock_irqrestore(&hdmi_lock, flags);
 	}
 	return 0;
 
