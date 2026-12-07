@@ -40,3 +40,7 @@ Under the vendor DVR application in qemu-bench's xm8520d, with the other open mo
 - **`/proc/umap/vi`:** channels 0..7 and 12..19 had the same settings as with the vendor module. In the open run the app was changing its preview channels (8..11) when they were read: three stopped, one at 960x1022.
 - **Registers:** the window, scaler, halving, interrupt and store registers of channels 0..4 matched, apart from the buffer addresses.
 
+
+## XM8536D (`VI_CHIP=xm8536d`, `xm8536d_vi.c`)
+
+The XM8536D NVR has no video input, and its `xm_vi.ko` is a stub with the XM8520D's interface: `/dev/xm_vi`, where `0x5600` returns 0, the known commands take their argument and return -1, and others are a "cmd error" returning 0. `/proc/umap/vi` says the chip does not support video input, and `vi_set_chn_win()`, `vi_set_chn_line()` and `vi_release_frame()` return -1. `reg_vi_base_va` (0x30000000, mapped) is exported, as theirs. Loaded under the NBD88X09S-KL's application in qemu-bench's `xm8520d`, it answered as the vendor's and wrote nothing.

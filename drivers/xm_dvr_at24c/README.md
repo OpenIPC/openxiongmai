@@ -25,3 +25,7 @@ Byte and table transfers past the EEPROM's 2048 bytes are refused (-1). The vend
 One other deliberate difference. For a write that starts unaligned and fits inside its 16-byte page, the vendor module moves its address and buffer back by the overshoot. It then writes the bytes before the caller's data into the EEPROM. This driver writes the caller's bytes at the caller's addresses.
 
 In qemu-bench's xm8521dv200 (an EEPROM on pins 131/130), the AHB88X08R-LM-V3 board's `at24c.ko` and this one left the same EEPROM contents and returned and printed the same for byte, page, table and pointer calls and out-of-range ones. On the xm8520d, with no EEPROM, both refused to load the same way.
+
+## XM8536D
+
+The XM8536D NVR's `at24c.ko` is the XM8520D's with its pins built in, SCL 166 and SDA 167: this module's defaults, so it loads with no arguments. In qemu-bench's `xm8520d` (no EEPROM there) under the NBD88X09S-KL's application, both toggled those pins through the same 1048 writes and failed the same check.

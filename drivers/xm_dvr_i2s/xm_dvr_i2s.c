@@ -21,7 +21,7 @@
  * (8000, 16000 or 32000) and 16 bits; codec_ai_init() and codec_ao_init()
  * are exported as theirs.
  *
- * ioctl 0x40045801 {0..100} on ao: the codec's volume (0 mutes); on hdmi:
+ * ioctl 0x40044101 {0..100} on ao: the codec's volume (0 mutes); on hdmi:
  * mute (0) or not. `gpio=N` drives that pin high while ao is open, for a
  * speaker amplifier. /proc/umap/audio counts the blocks' events as theirs.
  *
@@ -42,6 +42,29 @@
  * mutes the codec's output (0) or not, on hdmi it sets the HDMI audio's
  * bit 1 (1) or clears it; 0x80044104 reads that back; other commands are
  * taken, with 0. `gpio=N` is driven low at load, high while ao is open.
+ *
+ * The XM8536E NVR has two xm_i2s.ko, picked by its loader from a board
+ * strap:
+ *
+ * I2S_CHIP=xm8536d, the XM8536D NVR's xm_i2s.ko: the XM8520D's, without the
+ * pin at 0x44.
+ *
+ * I2S_CHIP=xm8536e, its xm_i2s.ko (the internal codec): the XM8521DV200's
+ * without the 0x10064000 block and ao1, eleven devices, the HDMI audio at
+ * 0x31045000, its pins at 0x208, 0x20c and 0x230, and the codec's volume
+ * through 0xc98/0xc9c/0x834 (codec_set_dac_gain()).
+ *
+ * I2S_CHIP=xm8536e_ext, its xm_i2s_ext.ko (an ES8311 codec on I2C bus 3,
+ * 0x18, through open_i2c's i2c_write()): twelve devices as the XM8521DV200's,
+ * but the 0x10063000 block (IRQ 94) is the ES8311's I2S, 160 samples an
+ * interrupt, capture to ai (only while it is open) and playback from ao; the
+ * internal codec's blocks are set up as for 8 kHz and given no interrupt.
+ * The codec clocks are dividers in SYS +0x64 (bits 7:0 the ES8311's, 15:8
+ * capture, 23:16 playback). As theirs, `ai_rate` sets the ES8311's and the
+ * capture divider, and `ao_rate` only the internal codec's playback one:
+ * ai and ao share the ES8311's block, so both run at `ai_rate`. ioctl
+ * 0x40044101 {0..100} on ai sets the ES8311's ADC volume (0 is refused), on
+ * ao its DAC volume, on hdmi the mute.
  */
 
 #include <linux/delay.h>
@@ -51,6 +74,7 @@
 #include <linux/kfifo.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
@@ -59,7 +83,14 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
-#ifndef I2S_XM8520D
+#if defined(I2S_XM8536E_EXT)
+static int ai_rate = 8000;
+module_param(ai_rate, int, 0444);
+static int ao_rate = 8000;
+module_param(ao_rate, int, 0444);
+static int alc; /* taken, as theirs, and not used */
+module_param(alc, int, 0444);
+#elif !defined(I2S_XM8520D)
 static int rate = 8000;
 module_param(rate, int, 0444);
 #endif
@@ -84,6 +115,23 @@ module_param(gpio, int, 0444);
 #define BLK_MAX 480 /* samples an interrupt */
 #define AO_SET_MUTE 0x40044103
 #define AO_GET_MUTE 0x80044104
+#elif defined(I2S_XM8536E)
+#define N_DEV 11
+#define I2S_BASE 0x10063000
+#define I2S_SIZE 0x5000
+#define HDMI_BASE 0x31045000
+#define AHD_IRQ 94
+#define BLK_MAX 160
+#elif defined(I2S_XM8536E_EXT)
+#define N_DEV 12
+#define DEV_AO1 11
+#define I2S_BASE 0x10063000
+#define I2S_SIZE 0x5000
+#define HDMI_BASE 0x31045000
+#define BLK_MAX 160
+#define SYS_BASE 0x20000000
+#define ES8311_BUS 3
+#define ES8311_ADDR 0x18
 #else
 #define N_DEV 12
 #define DEV_AO1 11
@@ -93,6 +141,12 @@ module_param(gpio, int, 0444);
 #define AHD_IRQ 94
 #define BLK_MAX 160
 #endif
+/* the eight-channel capture block: not on the ES8311 boards */
+#ifdef AHD_IRQ
+#define HAS_AHD 1
+#else
+#define HAS_AHD 0
+#endif
 
 /* a block's registers */
 #define B_CTRL 0x00
@@ -101,7 +155,7 @@ module_param(gpio, int, 0444);
 #define B_DATA 0x38
 
 #ifndef I2S_XM8520D
-#define AO_SET_VOLUME 0x40045801
+#define AO_SET_VOLUME 0x40044101
 #endif
 
 struct audio_chn {
@@ -125,6 +179,7 @@ struct i2s_block {
 	u32 off; /* from I2S_BASE */
 	int rx, tx; /* its devices, or -1 */
 	u32 n; /* samples an interrupt */
+	bool rx_open; /* capture kept only while its device is open */
 };
 
 #ifdef I2S_XM8520D
@@ -141,6 +196,38 @@ static const u32 dev_block[N_DEV] = {
 static const char *const dev_name[N_DEV] = {
 	"ai0", "ai1", "ai2", "ai3", "ai4", "ai5", "ai6", "ai7",
 	"ai", "ao", "hdmi",
+};
+#elif defined(I2S_XM8536E)
+static const struct i2s_block blocks[] = {
+	{ 48, 0x2000, -1, DEV_HDMI, 160 },
+	{ 49, 0x3000, DEV_AI, -1, 160 },
+	{ 95, 0x4000, -1, DEV_AO, 160 },
+};
+
+/* each device's block, from I2S_BASE */
+static const u32 dev_block[N_DEV] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0x3000, 0x4000, 0x2000,
+};
+
+static const char *const dev_name[N_DEV] = {
+	"ai0", "ai1", "ai2", "ai3", "ai4", "ai5", "ai6", "ai7",
+	"ai", "ao", "hdmi",
+};
+#elif defined(I2S_XM8536E_EXT)
+static const struct i2s_block blocks[] = {
+	{ 94, 0x0000, DEV_AI, DEV_AO, 160, true },
+	{ 47, 0x1000, -1, DEV_AO1, 160 },
+	{ 48, 0x2000, -1, DEV_HDMI, 160 },
+};
+
+/* each device's block, from I2S_BASE */
+static const u32 dev_block[N_DEV] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0x1000,
+};
+
+static const char *const dev_name[N_DEV] = {
+	"ai0", "ai1", "ai2", "ai3", "ai4", "ai5", "ai6", "ai7",
+	"ai", "ao", "hdmi", "ao1",
 };
 #else
 static const struct i2s_block blocks[] = {
@@ -162,14 +249,25 @@ static const char *const dev_name[N_DEV] = {
 #endif
 
 static void __iomem *i2s, *codec, *hdmi, *pins;
+#ifdef I2S_XM8536E_EXT
+static void __iomem *sys;
+
+/* open_i2c's */
+int i2c_write(int bus, u8 dev, u32 reg, int reg_bytes, u32 val, int val_bytes);
+#endif
 static struct audio_chn chns[N_DEV];
 static struct audio_log logs[N_DEV];
-/* the eight-channel block's: transmit events, receive overrun, full,
- * almost full */
-static u32 ahd_tx[3], ahd_overrun, ahd_full, ahd_afull;
-static DEFINE_SPINLOCK(pin_lock);
-static struct miscdevice devs[N_DEV];
+/* the eight-channel block's: receive overrun, full, almost full (left 0
+ * without it, as theirs), and transmit events */
+static u32 ahd_overrun, ahd_full, ahd_afull;
+#if HAS_AHD
+static u32 ahd_tx[3];
 static s16 ahd_buf[960];
+#endif
+static DEFINE_SPINLOCK(pin_lock);
+/* a block's control word, which a capture and a playback device can share */
+static DEFINE_MUTEX(ctrl_lock);
+static struct miscdevice devs[N_DEV];
 /* each block its own scratch: their interrupts can run at once */
 static s16 blk_bufs[ARRAY_SIZE(blocks)][BLK_MAX];
 
@@ -207,6 +305,59 @@ static void codec_set_dac_mute(int mute)
 	codec_wr(0x828, !mute);
 	codec_wr(0x82c, !mute);
 }
+
+#ifdef I2S_XM8536E
+/* the codec's playback gain, 0..7 */
+static void codec_set_dac_gain(int g)
+{
+	codec_wr(0xc98, 1);
+	codec_wr(0xc9c, 0x40000);
+	codec_wr(0x834, clamp(g, 0, 7));
+}
+#endif
+
+#ifdef I2S_XM8536E_EXT
+/* a codec clock divider, a byte of SYS +0x64, by the rate in kHz */
+static void sys_codec_clk(int shift, int khz)
+{
+	u32 d = khz == 16 ? 0x8b : khz == 32 ? 0x85 : 0x97;
+	u32 v = readl(sys + 0x64) & ~(0xffu << shift);
+
+	if (shift == 0) /* the ES8311's own */
+		d = khz == 16 ? 0x83 : khz == 32 ? 0x81 : 0x87;
+	writel(1, sys);
+	writel(v | d << shift, sys + 0x64);
+	writel(0, sys);
+}
+
+static int es8311_wr(u8 reg, u8 v)
+{
+	return i2c_write(ES8311_BUS, ES8311_ADDR, reg, 1, v, 1);
+}
+
+/* the ES8311 set up as theirs, in their order */
+static void codec_es8311_init(int khz)
+{
+	static const u8 regs[][2] = {
+		{ 0x45, 0x00 }, { 0x01, 0x30 }, { 0x02, 0x10 }, { 0x02, 0xa0 },
+		{ 0x03, 0x10 }, { 0x16, 0x24 }, { 0x04, 0x20 }, { 0x05, 0x00 },
+		{ 0x06, 0x15 }, { 0x07, 0x05 }, { 0x08, 0xff }, { 0x09, 0x0c },
+		{ 0x0a, 0x0c }, { 0x0b, 0x00 }, { 0x0c, 0x00 }, { 0x10, 0x03 },
+		{ 0x11, 0x7f }, { 0x00, 0xc0 }, { 0x0d, 0x01 }, { 0x01, 0x3f },
+		{ 0x14, 0x10 }, { 0x12, 0x28 }, { 0x13, 0x00 }, { 0x0e, 0x02 },
+		{ 0x0f, 0x44 }, { 0x15, 0x00 }, { 0x1b, 0x0a }, { 0x1c, 0x6a },
+		{ 0x37, 0x08 }, { 0x44, 0x00 }, { 0x17, 0xfa }, { 0x32, 0x96 },
+	};
+	int i, bad = 0;
+
+	sys_codec_clk(0, khz);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		if (es8311_wr(regs[i][0], regs[i][1]))
+			bad++;
+	if (bad)
+		pr_err("audio: the ES8311 refused %d of its writes\n", bad);
+}
+#endif
 
 /* the codec's capture: bits (8, 16, 20, 24), rate in kHz */
 int codec_ai_init(int bits, int khz)
@@ -246,12 +397,20 @@ int codec_ai_init(int bits, int khz)
 		codec_wr(0x038, 0);
 	}
 	codec_wr(0x830, 1);
+#ifdef I2S_XM8536E_EXT
+	sys_codec_clk(8, khz);
+	codec_wr(0x820, 1);
+	codec_wr(0x000, 1);
+	codec_es8311_init(khz);
+	pr_info("ai_init: %dbit, %dKHz.\n", bits, khz);
+#else
 	if (khz == 32) {
 		codec_wr(0x04c, 0);
 		codec_wr(0x050, 1);
 	}
 	codec_wr(0x820, 1);
 	codec_wr(0x000, 1);
+#endif
 	return 0;
 }
 EXPORT_SYMBOL(codec_ai_init);
@@ -277,6 +436,13 @@ int codec_ao_init(int khz)
 	codec_wr(0xcc4, 3);
 	codec_wr(0x018, 0);
 	codec_wr(0xc00, 0);
+#ifdef I2S_XM8536E_EXT
+	/* theirs is set up for 8 kHz whatever the rate, but for its clock */
+	codec_wr(0x220, 0);
+	codec_wr(0x3e8, 15);
+	codec_wr(0x3ec, 524255231);
+	sys_codec_clk(16, khz);
+#else
 	if (khz == 32) {
 		codec_wr(0x220, 1);
 		codec_wr(0x3e8, 14);
@@ -286,13 +452,24 @@ int codec_ao_init(int khz)
 		codec_wr(0x3e8, 15);
 		codec_wr(0x3ec, 524255231);
 	}
+#endif
 	codec_wr(0x020, 3);
 	codec_wr(0x024, 1);
 	codec_set_dac_mute(1);
 	codec_wr(0x85c, 1);
 	codec_wr(0x824, 1);
 	codec_wr(0x018, 1);
+#ifdef I2S_XM8536E
+	codec_set_dac_gain(3);
+#else
 	codec_wr(0x834, 3);
+#endif
+#ifdef I2S_XM8536E_EXT
+	/* the speaker stays off until something is played */
+	codec_set_dac_mute(1);
+	pr_info("Shut down SPK.\n");
+	pr_info("ao_init: %dKHz.\n", khz);
+#endif
 	return 0;
 }
 EXPORT_SYMBOL(codec_ao_init);
@@ -314,6 +491,7 @@ static void hdmi_kick(void)
 	writel(v & ~4u, hdmi + 0x14);
 }
 
+#if HAS_AHD
 /* the eight-channel capture */
 static irqreturn_t ahd_int(int irq, void *data)
 {
@@ -361,8 +539,9 @@ static irqreturn_t ahd_int(int irq, void *data)
 	i2s_wr(B_RX, 1);
 	return IRQ_HANDLED;
 }
+#endif
 
-/* one of the four 160-sample blocks */
+/* one of the 160-sample blocks */
 static irqreturn_t blk_int(int irq, void *data)
 {
 	const struct i2s_block *b = data;
@@ -404,13 +583,16 @@ static irqreturn_t blk_int(int irq, void *data)
 	if (rx & 0x10) {
 		for (i = 0; i < b->n; i++)
 			blk_buf[i] = readw(i2s + base + B_DATA);
-		if (b->rx >= 0) {
+		if (b->rx >= 0 &&
+		    (!b->rx_open || atomic_read(&chns[b->rx].open))) {
 			struct audio_chn *ch = &chns[b->rx];
 
 			logs[b->rx].afull++;
 			spin_lock_irqsave(&ch->lock, flags);
+			/* the ES8311's capture counts a FIFO full only when
+			 * less than 40 bytes went in, as theirs */
 			if (kfifo_in(&ch->fifo, (u8 *)blk_buf, 2 * b->n) <
-			    2 * b->n)
+			    (b->rx_open ? 40 : 2 * b->n))
 				logs[b->rx].buf_full++;
 			spin_unlock_irqrestore(&ch->lock, flags);
 			wake_up_interruptible(&ch->wq);
@@ -444,8 +626,10 @@ static int ai_open(struct inode *inode, struct file *file)
 
 	if (i < 0)
 		return -ENODEV;
+	/* the count and its first open's writes together, against a close */
+	mutex_lock(&ctrl_lock);
 	if (atomic_inc_return(&chns[i].open) != 1)
-		return 0;
+		goto out;
 	fifo_reset(&chns[i]);
 	/* ai0 and ai start their block */
 	if (i == 0 || i == DEV_AI) {
@@ -454,6 +638,8 @@ static int ai_open(struct inode *inode, struct file *file)
 		mdelay(1);
 		i2s_wr(dev_block[i], ctrl | 0x25);
 	}
+out:
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -462,14 +648,16 @@ static int ai_release(struct inode *inode, struct file *file)
 	int i = dev_of(file);
 	u32 ctrl;
 
-	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
+	if (i < 0)
 		return 0;
-	if (i == 0 || i == DEV_AI) {
+	mutex_lock(&ctrl_lock);
+	if (atomic_dec_and_test(&chns[i].open) && (i == 0 || i == DEV_AI)) {
 		ctrl = i2s_rd(dev_block[i]);
 		if (i < N_AHD)
 			ctrl &= ~1u;
 		i2s_wr(dev_block[i], ctrl & ~4u);
 	}
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -518,8 +706,11 @@ static int ao_open(struct inode *inode, struct file *file)
 
 	if (i < 0)
 		return -ENODEV;
-	if (atomic_inc_return(&chns[i].open) != 1)
+	mutex_lock(&ctrl_lock);
+	if (atomic_inc_return(&chns[i].open) != 1) {
+		mutex_unlock(&ctrl_lock);
 		return 0;
+	}
 	b = dev_block[i];
 	if (i == DEV_AO && gpio > 0) {
 		/* the speaker amplifier on */
@@ -533,6 +724,7 @@ static int ao_open(struct inode *inode, struct file *file)
 	}
 	fifo_reset(&chns[i]);
 	i2s_wr(b, i2s_rd(b) | 3);
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -541,8 +733,13 @@ static int ao_release(struct inode *inode, struct file *file)
 	int i = dev_of(file);
 	u32 b;
 
-	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
+	if (i < 0)
 		return 0;
+	mutex_lock(&ctrl_lock);
+	if (!atomic_dec_and_test(&chns[i].open)) {
+		mutex_unlock(&ctrl_lock);
+		return 0;
+	}
 #ifdef I2S_XM8520D
 	if (i == DEV_AO && gpio > 0)
 		writel(0x400, pins + 4 * gpio); /* the amplifier off */
@@ -552,6 +749,7 @@ static int ao_release(struct inode *inode, struct file *file)
 		writel(0, hdmi + 0xe0);
 	b = dev_block[i];
 	i2s_wr(b, i2s_rd(b) & ~2u);
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -626,6 +824,37 @@ static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	return 0;
 }
+#elif defined(I2S_XM8536E_EXT)
+/* on ai and ao alike: the ES8311's ADC or DAC volume, the HDMI mute */
+static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int i = dev_of(file);
+	u32 v;
+
+	if (cmd != AO_SET_VOLUME || get_user(v, (u32 __user *)arg))
+		return -1;
+	switch (i) {
+	case DEV_AI:
+		if (v >= 50 && v <= 100)
+			return es8311_wr(0x17, v / 10 + 0xf5);
+		if (v >= 1 && v < 50)
+			return es8311_wr(0x17, v * 5);
+		return -1;
+	case DEV_AO:
+		if (v >= 50 && v <= 100)
+			return es8311_wr(0x32, (v + 25) * 2);
+		if (v < 50)
+			return es8311_wr(0x32, v * 3);
+		return -1;
+	case DEV_HDMI:
+		if (v)
+			writel(readl(hdmi + 0x14) & ~2u, hdmi + 0x14);
+		else
+			writel(readl(hdmi + 0x14) | 2, hdmi + 0x14);
+		return 0;
+	}
+	return -1;
+}
 #else
 static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -639,7 +868,11 @@ static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		codec_set_dac_mute(!v);
 		if (v > 100)
 			return -1;
+#ifdef I2S_XM8536E
+		codec_set_dac_gain(v / 13);
+#else
 		codec_wr(0x834, v / 13);
+#endif
 		return 0;
 	case DEV_HDMI:
 		if (v)
@@ -654,6 +887,9 @@ static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations ai_fops = {
 	.owner = THIS_MODULE,
+#ifdef I2S_XM8536E_EXT
+	.unlocked_ioctl = ao_ioctl,
+#endif
 	.read = ai_read,
 	.open = ai_open,
 	.release = ai_release,
@@ -669,7 +905,7 @@ static const struct file_operations ao_fops = {
 
 static int audio_show(struct seq_file *m, void *v)
 {
-#ifdef I2S_XM8520D
+#if defined(I2S_XM8520D) || defined(I2S_XM8536E)
 	static const int ao_dev[] = { DEV_HDMI, DEV_AO };
 #else
 	static const int ao_dev[] = { DEV_HDMI, DEV_AO1, DEV_AO };
@@ -722,7 +958,7 @@ static void block_init(u32 off, u32 w4, u32 wc, u32 samples, u32 ctrl)
 		i2s_wr(off + 0x0c, wc);
 	i2s_wr(off + 0x18, samples);
 	i2s_wr(off + 0x2c, samples);
-	if (off == 0)
+	if (off == 0 && HAS_AHD)
 		i2s_wr(off + 0x30, 0xff001f);
 	if (ctrl)
 		i2s_wr(off + B_CTRL, ctrl);
@@ -735,13 +971,49 @@ static void hw_init(void)
 
 	for (k = 0; k < 3; k++)
 		writel(0x84, pins + 0x28 + 4 * k);
-	for (k = 0; k < 3; k++)
+	/* the XM8536D's leaves 0x44 alone */
+	for (k = IS_ENABLED(I2S_XM8536D) ? 1 : 0; k < 3; k++)
 		writel(0x88, pins + 0x44 + 4 * k);
 	if (gpio > 0)
 		writel(0x400, pins + 4 * gpio);
 	block_init(0x0000, 0x61f, 16, 960, 0x200b0);
 	block_init(0x1000, 0x61f, 6, 480, 0x283f8);
 	block_init(0x2000, 0x61f, 8, 160, 0x2c2b8);
+}
+#elif defined(I2S_XM8536E)
+static void hw_init(void)
+{
+	bool low = rate == 8000 || rate == 16000;
+	static const u32 pin_off[] = { 0x208, 0x20c, 0x230 };
+	int k;
+
+	for (k = 0; k < 3; k++)
+		writel(0x84, pins + pin_off[k]);
+	block_init(0x0000, 0x61f, 16, 960, 0x200b0);
+	block_init(0x2000, 0x61f, 6, 160, 0x283f8);
+	block_init(0x3000, 0x605, low ? 8 : rate == 32000 ? 4 : 0, 160,
+		   low ? 0x2e3f8 : rate == 32000 ? 0x2e2b8 : 0);
+	block_init(0x4000, 0x1b, low ? 8 : rate == 32000 ? 4 : 0, 160,
+		   low ? 0x2c3f8 : rate == 32000 ? 0x2c2b8 : 0);
+	codec_ai_init(16, rate / 1000);
+	codec_ao_init(rate / 1000);
+}
+#elif defined(I2S_XM8536E_EXT)
+static void hw_init(void)
+{
+	static const u32 pin_off[] = { 0x390, 0x398, 0x39c };
+	int k;
+
+	block_init(0x0000, 0x61f, 16, 160, 0x2c2b7);
+	for (k = 0; k < 3; k++)
+		writel(0x84, pins + pin_off[k]);
+	block_init(0x1000, 0x61f, 96, 160, 0x2c2b8);
+	block_init(0x2000, 0x61f, 6, 160, 0x283f8);
+	/* the internal codec's, as theirs: for 8 kHz, with no interrupt */
+	block_init(0x3000, 0x605, 8, 160, 0x2e3f8);
+	block_init(0x4000, 0x1b, 8, 160, 0x2c3f8);
+	codec_ai_init(16, ai_rate / 1000);
+	codec_ao_init(ao_rate / 1000);
 }
 #else
 static void hw_init(void)
@@ -767,6 +1039,16 @@ static void hw_init(void)
 }
 #endif
 
+/* the interrupting blocks' playback and capture off, as their last closes */
+static void hw_stop(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(blocks); i++)
+		i2s_wr(blocks[i].off + B_CTRL,
+		       i2s_rd(blocks[i].off + B_CTRL) & ~6u);
+}
+
 static void unmap_all(void)
 {
 	if (i2s)
@@ -777,6 +1059,10 @@ static void unmap_all(void)
 		iounmap(hdmi);
 	if (pins)
 		iounmap(pins);
+#ifdef I2S_XM8536E_EXT
+	if (sys)
+		iounmap(sys);
+#endif
 }
 
 static int __init xm_dvr_i2s_init(void)
@@ -787,6 +1073,13 @@ static int __init xm_dvr_i2s_init(void)
 	codec = ioremap(CODEC_BASE, 0x1000);
 	pins = ioremap(PIN_BASE, 0x1000);
 	hdmi = ioremap(HDMI_BASE, 0x1000);
+#ifdef I2S_XM8536E_EXT
+	sys = ioremap(SYS_BASE, 0x100);
+	if (!sys) {
+		ret = -ENOMEM;
+		goto unmap;
+	}
+#endif
 	if (!i2s || !codec || !pins || !hdmi) {
 		pr_err("audio: hdmi ioremap  in base failed!\n");
 		ret = -ENOMEM;
@@ -804,9 +1097,11 @@ static int __init xm_dvr_i2s_init(void)
 		}
 	}
 	writel(0, hdmi + 0xe0);
+#if HAS_AHD
 	ret = request_irq(AHD_IRQ, ahd_int, 0, "audio", NULL);
 	if (ret)
 		goto irq;
+#endif
 	for (n_irq = 0; n_irq < ARRAY_SIZE(blocks); n_irq++) {
 		ret = request_irq(blocks[n_irq].irq, blk_int, 0, "audio",
 				  (void *)&blocks[n_irq]);
@@ -832,11 +1127,14 @@ misc:
 irqs:
 	while (n_irq--)
 		free_irq(blocks[n_irq].irq, (void *)&blocks[n_irq]);
+#if HAS_AHD
 	free_irq(AHD_IRQ, NULL);
 irq:
+#endif
 	pr_err("audio: request_irq failed!\n");
 	i = N_DEV;
 fifos:
+	hw_stop();
 	while (i--)
 		kfifo_free(&chns[i].fifo);
 unmap:
@@ -851,9 +1149,12 @@ static void __exit xm_dvr_i2s_exit(void)
 	remove_proc_entry("umap/audio", NULL);
 	for (i = 0; i < N_DEV; i++)
 		misc_deregister(&devs[i]);
+	hw_stop();
 	for (i = 0; i < ARRAY_SIZE(blocks); i++)
 		free_irq(blocks[i].irq, (void *)&blocks[i]);
+#if HAS_AHD
 	free_irq(AHD_IRQ, NULL);
+#endif
 	for (i = 0; i < N_DEV; i++)
 		kfifo_free(&chns[i].fifo);
 	unmap_all();
@@ -862,4 +1163,4 @@ static void __exit xm_dvr_i2s_exit(void)
 module_init(xm_dvr_i2s_init);
 module_exit(xm_dvr_i2s_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("XM8521DV200 and XM8520D DVR audio, compatible with xm_i2s.ko");
+MODULE_DESCRIPTION("XM8521DV200 and XM8520D DVR, XM8536E NVR audio, compatible with xm_i2s.ko");

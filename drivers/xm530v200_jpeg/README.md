@@ -18,3 +18,11 @@ Only the owner can give the encoder back and gate its clock (`-EPERM` otherwise)
 
 The XM8521DV200 DVR's `jpeg.ko` is this one with the encoder's registers moved: done at `+0x30`, error bits at `+0x34`, the picture's registers cleared from `+0x20`. Its reset holds 100 us, and it has no clock switch. Under the vendor DVR application (Sofia) in qemu-bench's xm8521dv200, snapshots came out with `open_jpeg` in place of `jpeg.ko`.
 
+
+## XM8536E (`JPEG_CHIP=xm8536e`)
+
+The XM8536E NVR's `xm_jpeg.ko` is the XM8521DV200's at `/dev/xm_jpeg`, without the clock switch:
+- **Wait:** `0x4a02`, which takes nothing and returns 0 once the picture is done (no `0x80044a02`, no status word).
+- **Error:** clears `+0x00`, `+0x20` and `+0x24`. The vendor's then never wakes the waiter; this one wakes it with `-EIO`, and a signal ends the wait with `-ERESTARTSYS`.
+
+Built from the vendor module's disassembly. In qemu-bench's `xm8536e` the stock NVR application never used the engine (idle, live view of an IP camera, a DVRIP snapshot), so it is untested beyond loading.

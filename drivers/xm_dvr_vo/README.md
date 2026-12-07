@@ -59,7 +59,7 @@ The XM8520D DVR's `xm_vo.ko` drives an older block. Its own source, `xm8520d_vo.
   - hue at +0x18.., halved off its middle;
   - luma at +0x1000;
   - saturation at +0x1004, doubled while the hue is off its middle;
-  - a 64-point contrast curve at +0x2000.
+  - a 65-point contrast curve at +0x2000 (64 before, one short of the vendor's).
 - **Timings:** `vo_timing_xm8520d.h` carries the vendor's set-device timing switch over statement for statement, labels and gotos included (generated from its register writes). It covers the XM8520D's 18 modes, among them three MIPI panels (`sync` 33..35) and USER, which is computed from words 7..18. Its clock dividers are at 0x20000044.
 - **Interfaces:** also the MIPI panel (0x80; `lcd=N` is its power GPIO, low while the timing changes) and the BT.1120 pins (0x40).
 - **`0x68044f1d`:** the panel's command list, up to 256 DSI packets with delays.
@@ -77,3 +77,13 @@ Under the vendor DVR application in qemu-bench's xm8520d (its `xm-vo2` model, la
 - **Registers:** the device, window, timing, layer, colour, HDMI, VGA, CVBS and routing registers were the same. The exception was the shown-buffer indices of channels left over from the app's previous layout.
 - **Stream:** H.265 came over RTSP.
 - **Not tested:** HDMI hot-plug and EDID (the model's sink stays unplugged), the WBC, the MIPI panel and its command list, and the modes the app did not choose.
+
+## XM8536D (`VO_CHIP=xm8536d`)
+
+The XM8536D NVR's `xm_vo.ko` is the XM8520D's (its code is the AHB88X04R-LM build's, with these changes), so `VO_CHIP=xm8536d` builds `xm8520d_vo.c` with:
+- **`hdmi=1` by default:** the vendor's loader loads it with no argument, and its HDMI set-up runs.
+- **No BT.1120:** interface 0x40 does nothing.
+- **VGA:** without the `0x80018 = 0` write.
+- **`0x4c044f1d`:** the panel's command list as 256 entries of 12 bytes `{5 data bytes, type, -, -, delay ms}` and the count (0xc04 bytes). Type 5 is a long packet: four bytes to `+0x56470`, the fifth its length into the header. Type 2 is a short one of the first two bytes. Other types send nothing.
+
+Tested in qemu-bench's `xm8520d` on a flash made from the NBD88X09S-KL's vendor update (its U-Boot, root, user and custom images, and a hardware-ID block for the XM8536D, product 0xF5), under the stock application, against the vendor module: HDMI and VGA at 1280x1024_60 with the GUI; the same 1159 distinct register writes, the first 800 in the same order; `/proc/umap/vo` the same apart from the frame counters. The panel command list is untested.
