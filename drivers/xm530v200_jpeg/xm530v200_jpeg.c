@@ -148,9 +148,7 @@ static irqreturn_t jpeg_interrupt(int irq, void *dev)
 
 static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-#ifndef JPEG_XM8536E
 	long t;
-#endif
 	u32 v;
 	int i;
 
@@ -201,8 +199,14 @@ static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 #ifdef JPEG_XM8536E
 	case JPEG_WAIT_NVR:
-		if (wait_event_interruptible(jpeg_wq, status))
+		/* theirs waits for ever; this one a second, as the DVRs' */
+		t = wait_event_interruptible_timeout(jpeg_wq, status, HZ);
+		if (t < 0)
 			return -ERESTARTSYS;
+		if (!t) {
+			pr_err("jpeg: timeout\n");
+			return -ETIMEDOUT;
+		}
 		v = status;
 		status = 0;
 		return v & 2 ? -EIO : 0;

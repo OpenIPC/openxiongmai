@@ -440,7 +440,8 @@ static struct notifier_block i2c_nb = {
 #if defined(I2C_CHIP_XM8521DV200)
 int i2c_write(int bus, u8 dev, u32 reg, int reg_bytes, u32 val, int val_bytes)
 {
-	if (bus < 0 || bus >= N_MAP || reg_bytes > 4 || val_bytes > 4)
+	if (bus < 0 || bus >= N_MAP || reg_bytes < 0 || reg_bytes > 4 ||
+	    val_bytes < 0 || val_bytes > 4)
 		return -1;
 	return i2c_xfer_write(bus, dev, reg, reg_bytes, val, val_bytes);
 }
@@ -450,7 +451,8 @@ int i2c_read(int bus, u8 dev, u32 reg, int reg_bytes, int val_bytes)
 {
 	u32 val;
 
-	if (bus < 0 || bus >= N_MAP || reg_bytes > 4 || val_bytes > 4)
+	if (bus < 0 || bus >= N_MAP || reg_bytes < 0 || reg_bytes > 4 ||
+	    val_bytes < 0 || val_bytes > 4)
 		return -1;
 	if (i2c_xfer_read(bus, dev, reg, reg_bytes, val_bytes, &val))
 		return -1;

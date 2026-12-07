@@ -32,20 +32,22 @@
 void __iomem *reg_vi_base_va;
 EXPORT_SYMBOL(reg_vi_base_va);
 static atomic_t vi_dev_open;
+static struct proc_dir_entry *vi_proc;
 
-int vi_set_chn_win(void)
+/* the XM8520D's signatures: the regions' covers and lines, a frame back */
+int vi_set_chn_win(u32 dev, u32 chn, u32 n, void *w)
 {
 	return -1;
 }
 EXPORT_SYMBOL(vi_set_chn_win);
 
-int vi_set_chn_line(void)
+int vi_set_chn_line(u32 dev, u32 chn, u32 n, void *l)
 {
 	return -1;
 }
 EXPORT_SYMBOL(vi_set_chn_line);
 
-int vi_release_frame(void)
+int vi_release_frame(void *frame)
 {
 	return -1;
 }
@@ -142,11 +144,13 @@ static int __init xm8536d_vi_init(void)
 		pr_err("VI: ioremap video in base failed!\n");
 		return -ENOMEM;
 	}
-	proc_create("umap/vi", 0644, NULL, &vi_proc_fops);
+	/* the entry only if it is ours to remove later */
+	vi_proc = proc_create("umap/vi", 0644, NULL, &vi_proc_fops);
 	ret = misc_register(&vi_misc);
 	if (ret) {
 		pr_err("VI: register vi device failed!\n");
-		remove_proc_entry("umap/vi", NULL);
+		if (vi_proc)
+			proc_remove(vi_proc);
 		iounmap(reg_vi_base_va);
 		return ret;
 	}
@@ -156,7 +160,8 @@ static int __init xm8536d_vi_init(void)
 static void __exit xm8536d_vi_exit(void)
 {
 	misc_deregister(&vi_misc);
-	remove_proc_entry("umap/vi", NULL);
+	if (vi_proc)
+		proc_remove(vi_proc);
 	iounmap(reg_vi_base_va);
 }
 

@@ -72,6 +72,7 @@
 #include <linux/kfifo.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
@@ -262,6 +263,8 @@ static u32 ahd_tx[3];
 static s16 ahd_buf[960];
 #endif
 static DEFINE_SPINLOCK(pin_lock);
+/* a block's control word, which a capture and a playback device can share */
+static DEFINE_MUTEX(ctrl_lock);
 static struct miscdevice devs[N_DEV];
 /* each block its own scratch: their interrupts can run at once */
 static s16 blk_bufs[ARRAY_SIZE(blocks)][BLK_MAX];
@@ -325,9 +328,9 @@ static void sys_codec_clk(int shift, int khz)
 	writel(0, sys);
 }
 
-static void es8311_wr(u8 reg, u8 v)
+static int es8311_wr(u8 reg, u8 v)
 {
-	i2c_write(ES8311_BUS, ES8311_ADDR, reg, 1, v, 1);
+	return i2c_write(ES8311_BUS, ES8311_ADDR, reg, 1, v, 1);
 }
 
 /* the ES8311 set up as theirs, in their order */
@@ -343,11 +346,14 @@ static void codec_es8311_init(int khz)
 		{ 0x0f, 0x44 }, { 0x15, 0x00 }, { 0x1b, 0x0a }, { 0x1c, 0x6a },
 		{ 0x37, 0x08 }, { 0x44, 0x00 }, { 0x17, 0xfa }, { 0x32, 0x96 },
 	};
-	int i;
+	int i, bad = 0;
 
 	sys_codec_clk(0, khz);
 	for (i = 0; i < ARRAY_SIZE(regs); i++)
-		es8311_wr(regs[i][0], regs[i][1]);
+		if (es8311_wr(regs[i][0], regs[i][1]))
+			bad++;
+	if (bad)
+		pr_err("audio: the ES8311 refused %d of its writes\n", bad);
 }
 #endif
 
@@ -623,10 +629,12 @@ static int ai_open(struct inode *inode, struct file *file)
 	fifo_reset(&chns[i]);
 	/* ai0 and ai start their block */
 	if (i == 0 || i == DEV_AI) {
+		mutex_lock(&ctrl_lock);
 		ctrl = i2s_rd(dev_block[i]) & ~0x20u;
 		i2s_wr(dev_block[i], ctrl);
 		mdelay(1);
 		i2s_wr(dev_block[i], ctrl | 0x25);
+		mutex_unlock(&ctrl_lock);
 	}
 	return 0;
 }
@@ -639,10 +647,12 @@ static int ai_release(struct inode *inode, struct file *file)
 	if (i < 0 || !atomic_dec_and_test(&chns[i].open))
 		return 0;
 	if (i == 0 || i == DEV_AI) {
+		mutex_lock(&ctrl_lock);
 		ctrl = i2s_rd(dev_block[i]);
 		if (i < N_AHD)
 			ctrl &= ~1u;
 		i2s_wr(dev_block[i], ctrl & ~4u);
+		mutex_unlock(&ctrl_lock);
 	}
 	return 0;
 }
@@ -706,7 +716,9 @@ static int ao_open(struct inode *inode, struct file *file)
 		writel(0, hdmi + 0x14);
 	}
 	fifo_reset(&chns[i]);
+	mutex_lock(&ctrl_lock);
 	i2s_wr(b, i2s_rd(b) | 3);
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -725,7 +737,9 @@ static int ao_release(struct inode *inode, struct file *file)
 	if (i == DEV_HDMI)
 		writel(0, hdmi + 0xe0);
 	b = dev_block[i];
+	mutex_lock(&ctrl_lock);
 	i2s_wr(b, i2s_rd(b) & ~2u);
+	mutex_unlock(&ctrl_lock);
 	return 0;
 }
 
@@ -812,20 +826,16 @@ static long ao_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	switch (i) {
 	case DEV_AI:
 		if (v >= 50 && v <= 100)
-			es8311_wr(0x17, v / 10 + 0xf5);
-		else if (v >= 1 && v < 50)
-			es8311_wr(0x17, v * 5);
-		else
-			return -1;
-		return 0;
+			return es8311_wr(0x17, v / 10 + 0xf5);
+		if (v >= 1 && v < 50)
+			return es8311_wr(0x17, v * 5);
+		return -1;
 	case DEV_AO:
 		if (v >= 50 && v <= 100)
-			es8311_wr(0x32, (v + 25) * 2);
-		else if (v < 50)
-			es8311_wr(0x32, v * 3);
-		else
-			return -1;
-		return 0;
+			return es8311_wr(0x32, (v + 25) * 2);
+		if (v < 50)
+			return es8311_wr(0x32, v * 3);
+		return -1;
 	case DEV_HDMI:
 		if (v)
 			writel(readl(hdmi + 0x14) & ~2u, hdmi + 0x14);

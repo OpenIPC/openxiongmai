@@ -821,6 +821,10 @@ static int vo_set_pub_attr(const u32 *r)
 	unsigned long flags;
 	int i;
 
+#ifdef VO_XM8536D
+	/* no BT.1120, in the routing or the timings */
+	intf &= ~0x40u;
+#endif
 	if (dev > 1) {
 		pr_err("vo: not support dev %d\n", dev);
 		return -1;
@@ -1273,6 +1277,8 @@ struct panel_cmd12 {
 	u32 delay;
 };
 
+static DEFINE_MUTEX(panel_lock);
+
 static int vo_panel_cmds12(void __user *u)
 {
 	struct panel_cmd12 *cmd;
@@ -1294,20 +1300,25 @@ static int vo_panel_cmds12(void __user *u)
 		ret = -1;
 		goto out;
 	}
+	/* one list at a time, its delays kept whole */
+	mutex_lock(&panel_lock);
 	for (i = 0; i < n; i++) {
 		const struct panel_cmd12 *c = &cmd[i];
+		u32 v;
 
 		if (c->type == 5) {
 			W(0x56470, c->data[0] | c->data[1] << 8 |
 				   c->data[2] << 16 | c->data[3] << 24);
 			W(0x5646c, (c->data[4] << 8) + 0x29);
 		} else if (c->type == 2) {
-			W(0x5646c, ((c->data[0] + (c->data[1] << 8)) << 8) + 0x23);
+			v = c->data[0] + (c->data[1] << 8);
+			W(0x5646c, (v << 8) + 0x23);
 		}
 		udelay(10);
 		if (c->delay)
-			schedule_timeout_interruptible(msecs_to_jiffies(c->delay));
+			msleep(c->delay);
 	}
+	mutex_unlock(&panel_lock);
 out:
 	kfree(cmd);
 	return ret;
@@ -1822,8 +1833,11 @@ static int __init xm_vo_init(void)
 		W(0x4512c, 0x73);
 		W(0x45130, 1);
 		W(0x45300, 4);
-		if (R(0x45320) & 0x80)
+		/* a sink already there: as on a hot-plug */
+		if (R(0x45320) & 0x80) {
+			edid.plug = 1;
 			hdmi_step(0, jiffies + 50);
+		}
 	}
 	return 0;
 
