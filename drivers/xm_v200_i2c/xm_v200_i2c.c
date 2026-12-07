@@ -33,6 +33,14 @@
  * each of 0x20000098 (low for bus 2's 1, bus 3's 0); the resets hold 100 us,
  * a FIFO reset 1 us, and the status is polled every 10 us, as the
  * XM530V200's. They have no ioctl 4.
+ *
+ * The XM8521DV200's (the XM8536E NVR's too, the same binary) also exports
+ * i2c_write(bus, dev, reg, reg_bytes, val, val_bytes) and i2c_read(bus,
+ * dev, reg, reg_bytes, val_bytes), which returns the value or -1: the ioctls
+ * for modules. It takes any bus there, and the XM8536E's xm_i2s_ext.ko
+ * drives its ES8311 codec on bus 3 (0x10003000), which has no device node.
+ * That bus is mapped here too; like the vendor's, it is not reset, and its
+ * timing is set by the first transfer that fails.
  */
 
 #include <linux/delay.h>
@@ -51,6 +59,12 @@
 #define N_BUS 4
 #else
 #define N_BUS 3
+#endif
+/* the buses mapped: the device nodes', and on the XM8521DV200 bus 3 */
+#if defined(I2C_CHIP_XM8521DV200)
+#define N_MAP 4
+#else
+#define N_MAP N_BUS
 #endif
 
 #define I2C_CTRL 0x00
@@ -181,7 +195,7 @@ static const struct chip chip = {
 };
 #endif
 
-static void __iomem *bus_regs[N_BUS], *pinmux, *resets;
+static void __iomem *bus_regs[N_MAP], *pinmux, *resets;
 static DEFINE_MUTEX(i2c_lock);
 static struct miscdevice devs[N_BUS];
 
@@ -207,7 +221,8 @@ static void bus_setup(int bus)
 {
 	int i;
 
-	if (chip.reset) {
+	/* a bus with no device node has no reset */
+	if (chip.reset && bus < N_BUS) {
 		writel(resets_of[bus].assert, resets + resets_of[bus].off);
 		reset_delay();
 		writel(resets_of[bus].release, resets + resets_of[bus].off);
@@ -419,11 +434,33 @@ static struct notifier_block i2c_nb = {
 };
 #endif
 
+#if defined(I2C_CHIP_XM8521DV200)
+int i2c_write(int bus, u8 dev, u32 reg, int reg_bytes, u32 val, int val_bytes)
+{
+	if (bus < 0 || bus >= N_MAP || reg_bytes > 4 || val_bytes > 4)
+		return -1;
+	return i2c_xfer_write(bus, dev, reg, reg_bytes, val, val_bytes);
+}
+EXPORT_SYMBOL(i2c_write);
+
+int i2c_read(int bus, u8 dev, u32 reg, int reg_bytes, int val_bytes)
+{
+	u32 val;
+
+	if (bus < 0 || bus >= N_MAP || reg_bytes > 4 || val_bytes > 4)
+		return -1;
+	if (i2c_xfer_read(bus, dev, reg, reg_bytes, val_bytes, &val))
+		return -1;
+	return val;
+}
+EXPORT_SYMBOL(i2c_read);
+#endif
+
 static void i2c_unmap(void)
 {
 	int i;
 
-	for (i = 0; i < N_BUS; i++)
+	for (i = 0; i < N_MAP; i++)
 		if (bus_regs[i])
 			iounmap(bus_regs[i]);
 	if (pinmux)
@@ -436,14 +473,14 @@ static int __init xm_v200_i2c_init(void)
 {
 	int i, ret;
 
-	for (i = 0; i < N_BUS; i++)
+	for (i = 0; i < N_MAP; i++)
 		bus_regs[i] = ioremap(I2C_BASE + i * 0x1000, 0x1000);
 	pinmux = ioremap(PINMUX_BASE, 0x600);
 	resets = ioremap(RESET_BASE, 0x10);
-	for (i = 0; i < N_BUS; i++)
+	for (i = 0; i < N_MAP; i++)
 		if (!bus_regs[i])
 			break;
-	if (i < N_BUS || !pinmux || !resets) {
+	if (i < N_MAP || !pinmux || !resets) {
 		i2c_unmap();
 		return -ENOMEM;
 	}
