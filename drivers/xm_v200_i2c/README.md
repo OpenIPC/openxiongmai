@@ -60,3 +60,7 @@ The XM8521DV200's (`I2C_CHIP=xm8521dv200`; the XM8536E NVR's `xm_i2c.ko` is the 
 - **Bus 3** (0x10003000): the vendor's takes any bus number there, and the XM8536E's `xm_i2s_ext.ko` drives its ES8311 on bus 3, which has no device node. It is mapped here too. Like the vendor's, it is not reset, and its timing is set by the first transfer that fails.
 
 In qemu-bench's `xm8536e`, the open `xm_i2s_ext` (`open_i2s`, `I2S_CHIP=xm8536e_ext`) sent the ES8311's registers through it on bus 3 as the vendor modules do.
+
+## XM8536D (`I2C_CHIP=xm8536d`)
+
+The XM8536D NVR's `xm_i2c.ko` is the XM8520D's (four buses, its timing and resets), but opening a bus leaves the pins alone. In qemu-bench's `xm8520d` on the NBD88X09S-KL's application, with the open `xm_vi` and `xm_i2s` beside it, the I2C, pin-mux and audio registers were written as with the vendor modules: the same 239 distinct writes, the first 600 in the same order.

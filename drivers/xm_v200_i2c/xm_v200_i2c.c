@@ -41,6 +41,9 @@
  * drives its ES8311 codec on bus 3 (0x10003000), which has no device node.
  * That bus is mapped here too; like the vendor's, it is not reset, and its
  * timing is set by the first transfer that fails.
+ *
+ * I2C_CHIP=xm8536d, the XM8536D NVR's xm_i2c.ko: the XM8520D's, but opening
+ * a bus leaves its pins alone.
  */
 
 #include <linux/delay.h>
@@ -341,8 +344,8 @@ static int bus_of(struct file *file)
 	return -1;
 }
 
-#ifdef I2C_CHIP_XM232
-/* the XM232's i2c.ko leaves its pins alone */
+#if defined(I2C_CHIP_XM232) || defined(I2C_CHIP_XM8536D)
+/* the XM232's i2c.ko and the XM8536D's xm_i2c.ko leave their pins alone */
 static int i2c_open(struct inode *inode, struct file *file)
 {
 	return bus_of(file) < 0 ? -ENODEV : 0;
