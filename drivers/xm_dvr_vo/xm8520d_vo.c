@@ -261,16 +261,16 @@ static int sin_deg(int d)
 	return d < 0 ? -sintab[-d] : sintab[d];
 }
 
-/* The contrast curve: 64 points, 50 a straight line */
+/* The contrast curve: 65 points, 50 a straight line */
 static void vo_con(int c, u32 dev)
 {
-	u32 lut[64];
+	u32 lut[65];
 	int k;
 
 	if (c < 50) {
 		u32 u = 0x20, v;
 
-		for (k = 0; k < 64; k++) {
+		for (k = 0; k <= 64; k++) {
 			v = (50 - c) * 2 + (u >> 6);
 			u += 0xff - (50 - c) * 4;
 			lut[k] = v > 0xfe ? 0xff : v;
@@ -281,7 +281,7 @@ static void vo_con(int c, u32 dev)
 		if (c > 99)
 			c = 100;
 		c -= 50;
-		for (k = 0; k < 64; k++) {
+		for (k = 0; k <= 64; k++) {
 			v = 0;
 			if (4 * k >= 2 * c) {
 				v = (k * 0x3fc - c * 0x1fe) / (0xff - c * 4);
@@ -291,7 +291,7 @@ static void vo_con(int c, u32 dev)
 			lut[k] = v;
 		}
 	}
-	for (k = 0; k < 64; k++)
+	for (k = 0; k <= 64; k++)
 		W(0x42000 + (dev << 16) + k * 4, lut[k]);
 }
 
