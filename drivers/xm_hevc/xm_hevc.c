@@ -124,6 +124,7 @@ struct hevc_entry {
 static void __iomem *regs, *line, *reset_reg;
 static struct hevc_entry *list;	/* the job's list, as copied */
 static u32 shadow[MAX_REGS], dirty[MAX_REGS];
+static bool valid[MAX_REGS]; /* xm8536e: shadow[] holds a job's value */
 static u32 now[21];			/* the running job's record */
 static u32 dec_err_cnt; /* xm8521dv200: pictures the block failed */
 
@@ -180,6 +181,7 @@ static void hevc_reset(void)
 	writel(L->reset_pulse, reset_reg);
 	udelay(100);
 	writel(7, reset_reg);
+	memset(valid, 0, sizeof(valid));
 	memset(shadow, 0, sizeof(shadow));
 	memset(dirty, 0, sizeof(dirty));
 	memset(now, 0, sizeof(now));
@@ -242,6 +244,28 @@ static void hevc_finish(u32 status, bool ok)
 	wake_up(&waitq);
 }
 
+/*
+ * xm8536e: the engine reset under a job, as the vendor's does on a status 1
+ * without 2. Its registers are lost, so the settings jobs gave are written
+ * again with the next job (the vendor's forgets them, and a job that
+ * changes only some would start without the rest); the running job's wait
+ * fails.
+ */
+static void hevc_recover(void)
+{
+	unsigned int i;
+
+	writel(L->reset_pulse, reset_reg);
+	udelay(100);
+	writel(7, reset_reg);
+	for (i = 0; i < L->n_regs; i++)
+		if (valid[i])
+			dirty[i] = 1;
+	itf = false;
+	lost = true;
+	wake_up(&waitq);
+}
+
 static irqreturn_t hevc_irq_v3(void)
 {
 	u32 st;
@@ -273,9 +297,7 @@ static irqreturn_t hevc_irq_v3(void)
 			 * so its wait sleeps on: this one fails it
 			 */
 			pr_err_ratelimited("hevc: status 1 without 2, reset\n");
-			hevc_reset();
-			lost = true;
-			wake_up(&waitq);
+			hevc_recover();
 		} else {
 			hevc_finish(st, !(st == 1 && !itf));
 		}
@@ -361,11 +383,17 @@ static irqreturn_t hevc_irq(int irq, void *dev)
 		pr_err_ratelimited("hevc: irq error %d\n", irqs_unhandled);
 	ret = L->start ? hevc_irq_v3() : hevc_irq_v1();
 	if (L->nvr && irqs_unhandled > 10) {
-		/* xm8536e: interrupts with no picture, cleared */
+		/* xm8536e: interrupts with no picture, cleared, and the
+		 * engine stopped: the job's wait fails (the vendor's sleeps on)
+		 */
 		wr(0x28, 3);
 		wr(0x2c, 3);
 		wr(0x30, 3);
 		wr(0x04, 0);
+		if (!done) {
+			lost = true;
+			wake_up(&waitq);
+		}
 	}
 	return ret;
 }
@@ -392,10 +420,16 @@ static long hevc_job(void __user *arg)
 		if (list[i].write) {
 			shadow[i] = list[i].val;
 			dirty[i] = 1;
+			valid[i] = true;
 		}
 	memcpy(now, job, L->out_words * 4);
 	now[OUT_LEN] = now[OUT_LEN + 1] = 0;
 	lost = false;
+	if (L->nvr) {
+		/* this job's interrupts only: its status 2, its count */
+		itf = false;
+		irqs_unhandled = 0;
+	}
 	if (L->dvr) {
 		/* the block at 0x21010000: off, or set up from the job */
 		if (!job[JOB_BLK_ON]) {

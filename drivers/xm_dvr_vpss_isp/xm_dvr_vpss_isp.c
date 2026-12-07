@@ -38,6 +38,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
@@ -133,14 +134,19 @@ int vpss_isp_set_attr(u32 grp, int w, int h, const void *attr)
 		return -1;
 	gw = grps[grp];
 	if (!gw[W_HAVE]) {
-		size = ((u32)(h * w + 35) / 36 + 15) & ~15u;
-		snprintf(name, sizeof(name), "yc3d_alpha[%d]", grp);
-		if (mmz_alloc(name, size, &phys)) {
-			pr_err("vpss: mmz_alloc yc3d_alpha failed!\n");
-			return -1;
+		/* a motion buffer from a try whose reference failed is kept:
+		 * MMZ would refuse its name again
+		 */
+		if (!gw[W_ALPHA]) {
+			size = ((u32)(h * w + 35) / 36 + 15) & ~15u;
+			snprintf(name, sizeof(name), "yc3d_alpha[%d]", grp);
+			if (mmz_alloc(name, size, &phys)) {
+				pr_err("vpss: mmz_alloc yc3d_alpha failed!\n");
+				return -1;
+			}
+			gw[W_ALPHA_SIZE] = size;
+			gw[W_ALPHA] = phys;
 		}
-		gw[W_ALPHA_SIZE] = size;
-		gw[W_ALPHA] = phys;
 		ref = ((u32)(h * (3 * w + 48)) >> 1) + 32;
 		snprintf(name, sizeof(name), "yc3d_fetch_store[%d]", grp);
 		if (mmz_alloc(name, 2 * ref, &phys)) {
@@ -174,6 +180,15 @@ int vpss_isp_set_val(u32 grp, int w, int h)
 	stride = ALIGN((u32)w, 16);
 	sz = stride * (u32)h;
 	on = gw[W_3D_ON] != 0;
+	/* a picture larger than the buffers the group was given (they are
+	 * sized at its first attribute) gets no 3D, rather than the engine
+	 * writing past them (the vendor's doesn't check)
+	 */
+	if (on && ((3 * sz) >> 1) + 0x20 > gw[W_REF_SIZE]) {
+		pr_err_ratelimited("vpss: group %u %dx%d too large for 3D\n",
+				   grp, w, h);
+		on = false;
+	}
 	/* read what was stored last time, store over what was read */
 	a = gw[W_A];
 	b = gw[W_B];
