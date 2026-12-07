@@ -8,6 +8,14 @@ open_i2s-objs := xm_dvr_i2s.o
 ifeq ($(I2S_CHIP),xm8520d)
 ccflags-y += -DI2S_XM8520D
 endif
+# the XM8536E NVR's: its xm_i2s.ko (the internal codec) or, on the boards
+# with an ES8311, its xm_i2s_ext.ko
+ifeq ($(I2S_CHIP),xm8536e)
+ccflags-y += -DI2S_XM8536E
+endif
+ifeq ($(I2S_CHIP),xm8536e_ext)
+ccflags-y += -DI2S_XM8536E_EXT
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 
