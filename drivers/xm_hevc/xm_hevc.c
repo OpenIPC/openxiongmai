@@ -34,6 +34,13 @@
  *    13..15 (a base address and a picture's size); a picture whose
  *    +0x1000c reads non-zero then fails, and is counted for
  *    query_8x8_dec_err_cnt(), which venc.ko asks for.
+ *  - xm8536e (the XM8536E NVR's hevc.ko): the xm8521dv200's, but the block
+ *    is switched off with +0x00/+0x04 only and set up with +0x10 = 1; a
+ *    +0x1000c error is counted and logged, not failed; a picture that ends
+ *    in status 1 without the earlier status 2 resets the engine (the
+ *    vendor's then leaves the wait asleep; this one fails it); errors at
+ *    0x54 only when both bits are set; and more than 10 interrupts without a
+ *    picture clear the engine's interrupts.
  */
 
 #include <linux/delay.h>
@@ -82,6 +89,7 @@ struct hevc_layout {
 	u32 reset_pulse;	/* first value of the reset register */
 	bool dvr;		/* the XM8521DV200's: no key, the 0x21010000
 				 * block with each job */
+	bool nvr;		/* the XM8536E's differences from it */
 };
 
 static const struct hevc_layout layouts[] = {
@@ -91,6 +99,8 @@ static const struct hevc_layout layouts[] = {
 	 0xf8, 6},
 	{"xm8521dv200", 0x40544805, 0xc0504802, 21, 20, 20, 189, 0, 1, 0x58,
 	 0x1d8, 5, true},
+	{"xm8536e", 0x40544805, 0xc0504802, 21, 20, 20, 189, 0, 1, 0x58,
+	 0x1d8, 5, true, true},
 };
 static const struct hevc_layout *L;
 
@@ -131,6 +141,7 @@ int clear_8x8_dec_err_cnt(void)
 }
 EXPORT_SYMBOL(clear_8x8_dec_err_cnt);
 static bool done, failed, itf;
+static bool lost; /* xm8536e: the engine was reset under the running job */
 static unsigned int irqs_unhandled;
 static DECLARE_WAIT_QUEUE_HEAD(waitq);
 static struct semaphore engine;
@@ -238,8 +249,12 @@ static irqreturn_t hevc_irq_v3(void)
 	/* xm8521dv200: the block at 0x21010000 */
 	if (L->dvr && readl(line + 0x0c)) {
 		if (now[JOB_BLK_ON]) {
-			failed = true;
 			dec_err_cnt++;
+			if (L->nvr)
+				pr_err_ratelimited("err 8x8dec status=%x\n",
+						   readl(line + 0x0c));
+			else
+				failed = true;
 		}
 		writel(0, line + 0x0c);
 	}
@@ -253,10 +268,21 @@ static irqreturn_t hevc_irq_v3(void)
 		now[OUT_LEN] = rd(L->length);
 		irqs_unhandled = 0;
 		wr(0x04, 0);
-		hevc_finish(st, !(st == 1 && !itf));
+		if (L->nvr && st == 1 && !itf) {
+			/* the vendor's resets the engine and wakes nobody,
+			 * so its wait sleeps on: this one fails it
+			 */
+			pr_err_ratelimited("hevc: status 1 without 2, reset\n");
+			hevc_reset();
+			lost = true;
+			wake_up(&waitq);
+		} else {
+			hevc_finish(st, !(st == 1 && !itf));
+		}
 	}
-	if (rd(0x54) & 3) {
-		irqs_unhandled = 0;
+	if (L->nvr ? rd(0x54) == 3 : rd(0x54) & 3) {
+		if (!L->nvr)
+			irqs_unhandled = 0;
 		wr(0x2c, 3);
 	}
 	if (rd(0x50) & 3) {
@@ -329,9 +355,19 @@ static irqreturn_t hevc_irq_v1(void)
 
 static irqreturn_t hevc_irq(int irq, void *dev)
 {
+	irqreturn_t ret;
+
 	if (++irqs_unhandled > 10)
 		pr_err_ratelimited("hevc: irq error %d\n", irqs_unhandled);
-	return L->start ? hevc_irq_v3() : hevc_irq_v1();
+	ret = L->start ? hevc_irq_v3() : hevc_irq_v1();
+	if (L->nvr && irqs_unhandled > 10) {
+		/* xm8536e: interrupts with no picture, cleared */
+		wr(0x28, 3);
+		wr(0x2c, 3);
+		wr(0x30, 3);
+		wr(0x04, 0);
+	}
+	return ret;
 }
 
 static long hevc_job(void __user *arg)
@@ -359,13 +395,16 @@ static long hevc_job(void __user *arg)
 		}
 	memcpy(now, job, L->out_words * 4);
 	now[OUT_LEN] = now[OUT_LEN + 1] = 0;
+	lost = false;
 	if (L->dvr) {
 		/* the block at 0x21010000: off, or set up from the job */
 		if (!job[JOB_BLK_ON]) {
 			writel(1, line + 0x00);
 			writel(0, line + 0x04);
-			writel(0, line + 0x10);
-			writel(0, line + 0x0c);
+			if (!L->nvr) {
+				writel(0, line + 0x10);
+				writel(0, line + 0x0c);
+			}
 		} else {
 			u32 w = ALIGN(job[JOB_BLK_W], 16), h = job[JOB_BLK_H];
 			u32 a = job[JOB_BLK_BASE], sz = h * job[JOB_BLK_W];
@@ -373,7 +412,7 @@ static long hevc_job(void __user *arg)
 			writel(0, line + 0x00);
 			writel(0, line + 0x04);
 			writel(0, line + 0x0c);
-			writel(0, line + 0x10);
+			writel(L->nvr ? 1 : 0, line + 0x10);
 			writel(h, line + 0x20);
 			writel(w, line + 0x24);
 			writel(a, line + 0x28);
@@ -414,8 +453,12 @@ static long hevc_wait(void __user *arg)
 	if (!done) {
 		if (failed)
 			return -1;
-		if (wait_event_interruptible(waitq, done || failed))
+		if (wait_event_interruptible(waitq, done || failed || lost))
 			return -ERESTARTSYS;
+	}
+	if (lost) {
+		lost = false;
+		return -1;
 	}
 	if (failed)
 		return -1;
@@ -434,6 +477,7 @@ static long hevc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (L->dvr && cmd == HEVC_RESET_DVR) {
 		hevc_reset();
+		lost = false;
 		return 0;
 	}
 	if (!L->dvr && cmd == HEVC_RESET) {
@@ -517,7 +561,7 @@ static int __init xm_hevc_init(void)
 		if (!strcmp(layout, layouts[i].name))
 			L = &layouts[i];
 	if (!L) {
-		pr_err("hevc: layout is v3, v1 or xm8521dv200\n");
+		pr_err("hevc: layout is v3, v1, xm8521dv200 or xm8536e\n");
 		return -EINVAL;
 	}
 	sema_init(&engine, 1);
