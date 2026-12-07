@@ -2,8 +2,15 @@
 ifneq ($(KERNELRELEASE),)
 # open_i2s.ko: OpenIPC firmware names the open modules that replace
 # vendor blobs open_*, and the module's name is the file's.
+# The XM8536E's ES8311 boards' is open_i2s_ext.ko, as its xm_i2s_ext.ko, so
+# an image carries both and its loader picks one by the board strap.
+ifeq ($(I2S_CHIP),xm8536e_ext)
+obj-m := open_i2s_ext.o
+open_i2s_ext-objs := xm_dvr_i2s.o
+else
 obj-m := open_i2s.o
 open_i2s-objs := xm_dvr_i2s.o
+endif
 # I2S_CHIP=xm8520d: the XM8520D DVR's xm_i2s.ko (default: the XM8521DV200's)
 ifeq ($(I2S_CHIP),xm8520d)
 ccflags-y += -DI2S_XM8520D

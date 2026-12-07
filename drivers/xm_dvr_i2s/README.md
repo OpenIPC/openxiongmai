@@ -60,7 +60,7 @@ The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 a
 - its pins at 0x208, 0x20c and 0x230;
 - the codec's playback gain through 0xc98 = 1, 0xc9c = 0x40000 and 0x834 = the gain, 0..7 (`codec_set_dac_gain()`), at load (3) and from the volume ioctl.
 
-**`I2S_CHIP=xm8536e_ext`**, its `xm_i2s_ext.ko`, for the boards with an ES8311 codec on I2C bus 3 at 0x18 (through `open_i2c`'s `i2c_write()`, `I2C_CHIP=xm8521dv200`). Twelve devices, as the XM8521DV200's, but:
+**`I2S_CHIP=xm8536e_ext`**, its `xm_i2s_ext.ko` (built as `open_i2s_ext.ko`, so an image can carry both), for the boards with an ES8311 codec on I2C bus 3 at 0x18 (through `open_i2c`'s `i2c_write()`, `I2C_CHIP=xm8521dv200`). Twelve devices, as the XM8521DV200's, but:
 
 | block | IRQ | device | what |
 |---|---|---|---|
