@@ -26,6 +26,12 @@
  *
  * The MMZ buffers are never given back (as theirs: MMZ has no free), so a
  * vpss_isp_init() and new groups take new ones.
+ *
+ * VPSS_ISP_CHIP=xm8536e, the XM8536E NVR's vpss_isp.ko (an earlier version):
+ * each group has its own two reference buffers, in one MMZ block
+ * ("yc3d_fetch_store[n]", filled with 0xaa), read and stored by turns; the
+ * strengths in the attribute are kept but not used (their registers are
+ * constants); and its register set (nr3d_xm8536e.h) is written in its order.
  */
 
 #include <linux/io.h>
@@ -35,7 +41,11 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#ifdef VPSS_ISP_XM8536E
+#include "nr3d_xm8536e.h"
+#else
 #include "nr3d_regs.h"
+#endif
 
 int mmz_alloc(const char *name, u32 size, u32 *phys);
 
@@ -60,6 +70,9 @@ int mmz_alloc(const char *name, u32 size, u32 *phys);
 #define W_STR0 38 /* 38..44 the strengths, bytes of attribute words 20, 21 */
 #define W_ON 45
 #define W_ON3 51
+/* xm8536e: the group's two buffers, read (A) and stored (B) this time */
+#define W_A 30
+#define W_B 31
 
 struct ref_buf {
 	struct list_head list;
@@ -103,6 +116,121 @@ int vpss_isp_post_deal(void)
 }
 EXPORT_SYMBOL(vpss_isp_post_deal);
 
+/* (phys - 0x80000000 + add) >> 4, as the registers take addresses */
+static u32 ddr16(u32 phys, u32 add)
+{
+	return (phys + 0x80000000u + add) >> 4;
+}
+
+#ifdef VPSS_ISP_XM8536E
+int vpss_isp_set_attr(u32 grp, int w, int h, const void *attr)
+{
+	u32 *gw, size, ref, phys = 0;
+	void __iomem *p;
+	char name[32];
+
+	if (grp >= N_GRP || !attr)
+		return -1;
+	gw = grps[grp];
+	if (!gw[W_HAVE]) {
+		size = ((u32)(h * w + 35) / 36 + 15) & ~15u;
+		snprintf(name, sizeof(name), "yc3d_alpha[%d]", grp);
+		if (mmz_alloc(name, size, &phys)) {
+			pr_err("vpss: mmz_alloc yc3d_alpha failed!\n");
+			return -1;
+		}
+		gw[W_ALPHA_SIZE] = size;
+		gw[W_ALPHA] = phys;
+		ref = ((u32)(h * (3 * w + 48)) >> 1) + 32;
+		snprintf(name, sizeof(name), "yc3d_fetch_store[%d]", grp);
+		if (mmz_alloc(name, 2 * ref, &phys)) {
+			pr_err("vpss: mmz_alloc yc3d_fetch failed!\n");
+			return -1;
+		}
+		p = ioremap(phys, 2 * ref);
+		if (p) {
+			memset_io(p, 0xaa, 2 * ref);
+			iounmap(p);
+		}
+		gw[W_REF_SIZE] = ref;
+		gw[W_A] = phys;
+		gw[W_B] = phys + ref;
+		gw[W_HAVE] = 1;
+	}
+	memcpy(&gw[W_ATTR], attr, ATTR_LEN);
+	return 0;
+}
+EXPORT_SYMBOL(vpss_isp_set_attr);
+
+int vpss_isp_set_val(u32 grp, int w, int h)
+{
+	u32 *gw, stride, sz, a, b, v;
+	bool on;
+	int i;
+
+	if (grp >= N_GRP)
+		return -1;
+	gw = grps[grp];
+	stride = ALIGN((u32)w, 16);
+	sz = stride * (u32)h;
+	on = gw[W_3D_ON] != 0;
+	/* read what was stored last time, store over what was read */
+	a = gw[W_A];
+	b = gw[W_B];
+	gw[W_A] = b;
+	gw[W_B] = a;
+	if (on) {
+		for (i = 0; i < ARRAY_SIZE(nr3d_xm8536e); i++) {
+			switch (nr3d_xm8536e[i].val) {
+			case NV_ALPHA:
+				v = gw[W_ALPHA] + 0x80000000u;
+				break;
+			case NV_LINES:
+				v = (stride + 107) / 108;
+				break;
+			case NV_A:
+				v = ddr16(a, 0);
+				break;
+			case NV_A10:
+				v = ddr16(a, 0x10);
+				break;
+			case NV_A20:
+				v = ddr16(a, 0x20);
+				break;
+			case NV_ASZ:
+				v = ddr16(a, sz + 0x20);
+				break;
+			case NV_B:
+				v = ddr16(b, 0);
+				break;
+			case NV_B10:
+				v = ddr16(b, 0x10);
+				break;
+			case NV_B20:
+				v = ddr16(b, 0x20);
+				break;
+			case NV_BSZ:
+				v = ddr16(b, sz + 0x20);
+				break;
+			case NV_B3H:
+				v = ddr16(b, ((3 * sz) >> 1) + 0x20);
+				break;
+			default:
+				v = nr3d_xm8536e[i].val;
+			}
+			wr(nr3d_xm8536e[i].off, v);
+		}
+		wr(0x12008, 1);
+	} else {
+		wr(0x12008, 0);
+	}
+	wr(0x10000, on);
+	wr(0x11000, on ? 3 : 0);
+	wr(0x12000, on ? 2 : 0);
+	return 0;
+}
+EXPORT_SYMBOL(vpss_isp_set_val);
+#else
 static struct ref_buf *ref_new(const char *what, int g, u32 size)
 {
 	struct ref_buf *b;
@@ -164,12 +292,6 @@ int vpss_isp_set_attr(u32 grp, int w, int h, const void *attr)
 	return 0;
 }
 EXPORT_SYMBOL(vpss_isp_set_attr);
-
-/* (phys - 0x80000000 + add) >> 4, as the registers take addresses */
-static u32 ddr16(u32 phys, u32 add)
-{
-	return (phys + 0x80000000u + add) >> 4;
-}
 
 int vpss_isp_set_val(u32 grp, int w, int h)
 {
@@ -283,6 +405,7 @@ int vpss_isp_set_val(u32 grp, int w, int h)
 	return 0;
 }
 EXPORT_SYMBOL(vpss_isp_set_val);
+#endif
 
 static int __init xm_vpss_isp_init(void)
 {
@@ -302,4 +425,4 @@ static void __exit xm_vpss_isp_exit(void)
 module_init(xm_vpss_isp_init);
 module_exit(xm_vpss_isp_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("XM8521DV200 DVR VPSS 3D noise reduction, compatible with vpss_isp.ko");
+MODULE_DESCRIPTION("XM8521DV200 DVR, XM8536E NVR VPSS 3D noise reduction, compatible with vpss_isp.ko");
