@@ -39,6 +39,8 @@ The differences:
 - A buffer that cannot be used (a VO buffer too small, an output that cannot be scaled, a run that timed out) goes back, where the vendor module would hand it on or lose it.
 - The debug registers are kept inside the VPSS.
 
+The XM8536E NVR's `xm_vpss.ko` is the XM8521DV200's, byte for byte, so this default build replaces it there too. In qemu-bench's `xm8536e`, with `open_vb` and `open_vpss_isp` (`VPSS_ISP_CHIP=xm8536e`), its writes at load were the vendor module's.
+
 ## XM8520D (`VPSS_CHIP=xm8520d`)
 
 The XM8520D DVR's `xm_vpss.ko` drives an older engine, so it has its own source, `xm8520d_vpss.c`:

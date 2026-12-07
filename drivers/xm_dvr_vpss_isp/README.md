@@ -1,6 +1,6 @@
 # xm_dvr_vpss_isp
 
-`xm_dvr_vpss_isp` is the XM8521DV200 DVR's VPSS 3D noise reduction helper (and, with `VPSS_ISP_CHIP=xm8520d`, the XM8520D's noise reduction and sharpening) and builds as `open_vpss_isp.ko`. It replaces its `vpss_isp.ko`. Only `xm_vpss.ko` uses it, through four exported calls: `vpss_isp_init`, `vpss_isp_set_attr`, `vpss_isp_set_val` and `vpss_isp_post_deal`.
+`xm_dvr_vpss_isp` is the XM8521DV200 DVR's VPSS 3D noise reduction helper (with `VPSS_ISP_CHIP=xm8536e`, the XM8536E NVR's; with `VPSS_ISP_CHIP=xm8520d`, the XM8520D's noise reduction and sharpening) and builds as `open_vpss_isp.ko`. It replaces its `vpss_isp.ko`. Only `xm_vpss.ko` uses it, through four exported calls: `vpss_isp_init`, `vpss_isp_set_attr`, `vpss_isp_set_val` and `vpss_isp_post_deal`.
 
 It needs `open_mmz.ko` (or the vendor `mmz.ko`) for `mmz_alloc`.
 
@@ -30,3 +30,13 @@ The XM8520D DVR's `vpss_isp.ko` drives an older engine, so it has its own source
 - **As theirs:** registers `0x41f0..0x4230` all take word 47. The 64-entry curve `vpss_isp_set_val()` works out (words 184..247) is never written.
 
 Under the vendor DVR application in qemu-bench's xm8520d, with the other open modules, this module and the vendor's left the same registers in all those blocks. The only differences were the buffer addresses.
+
+## XM8536E (`VPSS_ISP_CHIP=xm8536e`)
+
+The XM8536E NVR's `vpss_isp.ko` is an earlier version of the XM8521DV200's, built from the same file:
+- **Buffers:** each group has its own two reference buffers, in one MMZ block `yc3d_fetch_store[n]` filled with 0xaa. They are read and stored by turns, one picture each. There is no pool shared between groups.
+- **Strengths:** the attribute's strength words are kept but never used. Their registers get constants.
+- **Unlike the vendor's:** a picture larger than the buffers (sized at the group's first attribute) gets no 3D, where the vendor's lets the engine write past them. A group whose reference allocation failed keeps its motion buffer for the next try, because MMZ would refuse the same name again.
+- **Registers:** the same set, in the vendor's order (`nr3d_xm8536e.h`, from a trace of its module). Besides the strengths, `0x12370` (8) and `0x12384` (0x30) differ from the XM8521DV200's.
+
+In qemu-bench's `xm8536e`, a test module called `vpss_isp_set_attr()` and `vpss_isp_set_val()` on three groups (3D on at 704x576 with two strength sets, 3D off at 1920x1080), three pictures each, then turned 3D off on one. Against the vendor module, after an MMZ reset, `open_vpss_isp` made the same 1120 register writes in the same order, buffer addresses included, and the same MMZ blocks. The stock NVR application doesn't use VPSS there, so this is the driver's interface, not the application's use of it.

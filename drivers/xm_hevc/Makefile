@@ -3,7 +3,8 @@ ifneq ($(KERNELRELEASE),)
 # open_hevc.ko: OpenIPC firmware names the open modules that replace vendor
 # blobs open_*, and the module's name is the file's.
 obj-m := open_hevc.o
-# HEVC_LAYOUT=v3 (XM530V200, XM533) or v1 (XM535D1/D2/W1): the default engine;
+# HEVC_LAYOUT=v3 (XM530V200, XM533), v1 (XM535D1/D2/W1), xm8521dv200 or
+# xm8536e (the DVR's and the NVR's): the default engine;
 # xm232: the XM232's engine, its own driver
 ifeq ($(HEVC_LAYOUT),xm232)
 open_hevc-objs := xm232_hevc.o

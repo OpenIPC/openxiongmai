@@ -9,6 +9,10 @@ open_vpss_isp-objs := xm8520d_vpss_isp.o
 else
 open_vpss_isp-objs := xm_dvr_vpss_isp.o
 endif
+# VPSS_ISP_CHIP=xm8536e: the XM8536E NVR's (this file's earlier version)
+ifeq ($(VPSS_ISP_CHIP),xm8536e)
+ccflags-y += -DVPSS_ISP_XM8536E
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 

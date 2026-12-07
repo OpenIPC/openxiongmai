@@ -34,6 +34,17 @@ The XM8521DV200 DVR's `hevc.ko` drives the v3 engine with these differences:
 
 Under the vendor DVR application (Sofia) in qemu-bench's xm8521dv200, on the OpenIPC kernel, the H.265 stream came over RTSP with `open_hevc` in place of `hevc.ko`.
 
+## XM8536E (`HEVC_LAYOUT=xm8536e`)
+
+The XM8536E NVR's `hevc.ko` is the XM8521DV200's records, reset and block with these differences:
+- **The block at `0x21010000`:** with word 16 clear, only `+0x00` 1 and `+0x04` 0 are written. With it set, `+0x10` is 1, not 0.
+- **Block errors:** a picture whose `+0x1000c` reads non-zero is counted (`query_8x8_dec_err_cnt()`) and logged, but doesn't fail.
+- **A picture that ends in status 1 without an earlier status 2:** the engine is reset. The vendor's then wakes nobody, so its wait sleeps until a signal, and it forgets the registers jobs had set. This one fails the wait instead (-1, once; the next job clears it) and writes those registers again with the next job.
+- **`+0x054`:** handled only when both bits are set.
+- **More than 10 interrupts without a picture:** besides the log line, they clear the engine's interrupts and stop it (`+0x028`/`+0x02c`/`+0x030` 3, `+0x004` 0). Here that also fails the running job's wait, where the vendor's sleeps on. Each job starts its own count and its own status-2 flag.
+
+In qemu-bench's `xm8536e` (the stock NVR application never uses the encoder there), a test client ran three 64x64 jobs (block off, on, off; I and P) through the vendor `hevc.ko` and through `open_hevc`. The register writes were the same, apart from where the interrupt for the model's block landed in the first job, and so were the results and stream lengths. The reset path above was not reached.
+
 ## XM232
 
 The XM232's engine (H.264, H.265 and JPEG snapshots, SPI 24) has its own driver, `xm232_hevc.c`, built with `HEVC_LAYOUT=xm232`:
