@@ -7,6 +7,10 @@ obj-m := open_vo.o
 # default is the XM8521DV200's
 ifeq ($(VO_CHIP),xm8520d)
 open_vo-objs := xm8520d_vo.o
+else ifeq ($(VO_CHIP),xm8536d)
+# the XM8536D NVR's: the XM8520D's file, with its differences
+open_vo-objs := xm8520d_vo.o
+ccflags-y += -DVO_XM8536D
 else
 open_vo-objs := xm_dvr_vo.o
 endif

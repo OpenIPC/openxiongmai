@@ -7,6 +7,13 @@
  * colour controls; HDMI hot-plug and EDID; write-back (WBC); and a MIPI
  * panel's command list.
  *
+ * VO_CHIP=xm8536d builds it for the XM8536D NVR's xm_vo.ko, this one with:
+ * hdmi=1 the default; no BT.1120 output (interface 0x40 does nothing);
+ * VGA without the 0x80018 write; and the panel's command list as 0x4c044f1d,
+ * 256 entries of 12 bytes {5 data bytes, type, -, -, delay ms} and the
+ * count: type 5 a long packet (4 bytes to +0x56470, the 5th its length),
+ * type 2 a short one of the first two bytes.
+ *
  * Each channel has three NV12 buffers carved from its device's video layer
  * MMZ block. They are the XM8520D's 64-byte vb descriptors, shared with
  * vpss, vi and vdec through vo_get_buf()/vo_put_buf(); the frame interrupt
@@ -80,7 +87,11 @@
 #define INTF_AHD 0x02
 #define INTF_VGA 0x04
 #define INTF_HDMI 0x20
+#ifdef VO_XM8536D
+#define INTF_BT1120 0 /* the XM8536D's has none */
+#else
 #define INTF_BT1120 0x40
+#endif
 #define INTF_MIPI 0x80
 
 #define WBC_TO_VO 15
@@ -169,7 +180,11 @@ static atomic_t vo_dev_open;
 static void __iomem *regs, *crg, *mux;
 static struct timer_list hdmi_timer;
 
+#ifdef VO_XM8536D
+static int hdmi = 1; /* theirs is on unless told otherwise */
+#else
 static int hdmi;
+#endif
 module_param(hdmi, int, 0444);
 MODULE_PARM_DESC(hdmi, "1: HDMI hot-plug and EDID");
 static int lcd;
@@ -839,7 +854,9 @@ static int vo_set_pub_attr(const u32 *r)
 		mux_w(0x16c, 0x400);
 		W(0x80004, dev);
 		W(0x57004, 21);
+#ifndef VO_XM8536D
 		W(0x80018, 0);
+#endif
 		W(0x57008, 4);
 		W(0x55080, 0);
 		W(0x55084, 128);
@@ -1179,6 +1196,7 @@ static int vo_wbc_get(u32 *r)
 	return 0;
 }
 
+#ifndef VO_XM8536D
 /*
  * 0x68044f1d: the MIPI panel's command list, sent through the DSI packet
  * FIFO: {32 data bytes, length, -, -, -, delay ms} x 256 and the count. A
@@ -1241,6 +1259,60 @@ out:
 	free_pages((unsigned long)cmd, 2);
 	return ret;
 }
+#endif
+
+#ifdef VO_XM8536D
+/*
+ * 0x4c044f1d: the XM8536D's panel command list, 256 x {5 data bytes, type,
+ * -, -, delay ms} and the count: type 5 a long packet (4 bytes to the
+ * packet FIFO, the 5th its length), 2 a short one, others nothing.
+ */
+struct panel_cmd12 {
+	u8 data[5];
+	u8 type, pad[2];
+	u32 delay;
+};
+
+static int vo_panel_cmds12(void __user *u)
+{
+	struct panel_cmd12 *cmd;
+	u32 n, i;
+	int ret = 0;
+
+	cmd = kmalloc(0xc04, GFP_KERNEL);
+	if (!cmd) {
+		pr_err("vo: kmalloc failed\n");
+		return -1;
+	}
+	if (copy_from_user(cmd, u, 0xc04)) {
+		kfree(cmd);
+		pr_err("vo_ioctl: copy_from_user error.\n");
+		return -1;
+	}
+	n = *(u32 *)((u8 *)cmd + 0xc00);
+	if (n > 0x100) {
+		ret = -1;
+		goto out;
+	}
+	for (i = 0; i < n; i++) {
+		const struct panel_cmd12 *c = &cmd[i];
+
+		if (c->type == 5) {
+			W(0x56470, c->data[0] | c->data[1] << 8 |
+				   c->data[2] << 16 | c->data[3] << 24);
+			W(0x5646c, (c->data[4] << 8) + 0x29);
+		} else if (c->type == 2) {
+			W(0x5646c, ((c->data[0] + (c->data[1] << 8)) << 8) + 0x23);
+		}
+		udelay(10);
+		if (c->delay)
+			schedule_timeout_interruptible(msecs_to_jiffies(c->delay));
+	}
+out:
+	kfree(cmd);
+	return ret;
+}
+#endif
 
 static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -1490,8 +1562,13 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case 0x40504f1c:
 		vo_put_buf(dev, r[1], (void *)(uintptr_t)r[14], 1);
 		return 0;
+#ifdef VO_XM8536D
+	case 0x4c044f1d:
+		return vo_panel_cmds12(u);
+#else
 	case 0x68044f1d:
 		return vo_panel_cmds(u);
+#endif
 	case 0x824c4f1e: {
 		struct vo_edid *e = kmalloc(sizeof(*e), GFP_KERNEL);
 
