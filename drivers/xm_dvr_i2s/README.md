@@ -51,7 +51,7 @@ Under the vendor DVR application in qemu-bench's xm8520d, with the other open mo
 
 The XM8536D NVR's `xm_i2s.ko` is the XM8520D's without the pin at 0x44 (it sets 0x48 and 0x4c). Tested with the XM8536D's `open_i2c` and `open_vi` as described in `xm_v200_i2c`'s README: the same writes as the vendor modules, and `/proc/umap/audio` counting the same events.
 
-## XM8536E (`I2S_CHIP=xm8536e`, `xm8536e_ext`)
+## XM8536E (`I2S_CHIP=xm8536e`, and `xm_dvr_i2s_ext`)
 
 The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 and 0x164 reading back 0x3010):
 
@@ -60,7 +60,7 @@ The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 a
 - its pins at 0x208, 0x20c and 0x230;
 - the codec's playback gain through 0xc98 = 1, 0xc9c = 0x40000 and 0x834 = the gain, 0..7 (`codec_set_dac_gain()`), at load (3) and from the volume ioctl.
 
-**`I2S_CHIP=xm8536e_ext`**, its `xm_i2s_ext.ko` (built as `open_i2s_ext.ko`, so an image can carry both), for the boards with an ES8311 codec on I2C bus 3 at 0x18 (through `open_i2c`'s `i2c_write()`, `I2C_CHIP=xm8521dv200`). Twelve devices, as the XM8521DV200's, but:
+**[`xm_dvr_i2s_ext`](../xm_dvr_i2s_ext/)**, its `xm_i2s_ext.ko` (built from this source as `open_i2s_ext.ko`, in a directory of its own so an image can carry both), for the boards with an ES8311 codec on I2C bus 3 at 0x18 (through `open_i2c`'s `i2c_write()`, `I2C_CHIP=xm8521dv200`). Twelve devices, as the XM8521DV200's, but:
 
 | block | IRQ | device | what |
 |---|---|---|---|
@@ -75,5 +75,5 @@ The XM8536E NVR's loader picks one of two modules by a board strap (pads 0x100 a
 - **`/proc/umap/audio`:** as the XM8521DV200's; `ai`'s FIFO-full count rises only when less than 40 bytes fit, as the vendor's.
 
 Tested in qemu-bench's `xm8536e`, on the NVR's flash (NBD88X16S-KL-V3) under the stock application, each against the vendor module with `open_i2c` in place of `xm_i2c.ko`:
-- `xm8536e_ext` (what the strap picks there): the same 480 writes to the I2S blocks, the codec, SYS +0x64, the HDMI audio and I2C bus 3 (the ES8311's registers), in the same order; `/proc/umap/audio` counting the same events.
+- `xm_dvr_i2s_ext` (what the strap picks there): the same 480 writes to the I2S blocks, the codec, SYS +0x64, the HDMI audio and I2C bus 3 (the ES8311's registers), in the same order; `/proc/umap/audio` counting the same events.
 - `xm8536e`, with the loader's strap check forced to the internal codec: the same first 800 writes, the same counters.

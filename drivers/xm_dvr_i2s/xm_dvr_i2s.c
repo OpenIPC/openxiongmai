@@ -54,11 +54,12 @@
  * 0x31045000, its pins at 0x208, 0x20c and 0x230, and the codec's volume
  * through 0xc98/0xc9c/0x834 (codec_set_dac_gain()).
  *
- * I2S_CHIP=xm8536e_ext, its xm_i2s_ext.ko (an ES8311 codec on I2C bus 3,
- * 0x18, through open_i2c's i2c_write()): twelve devices as the XM8521DV200's,
- * but the 0x10063000 block (IRQ 94) is the ES8311's I2S, 160 samples an
- * interrupt, capture to ai (only while it is open) and playback from ao; the
- * internal codec's blocks are set up as for 8 kHz and given no interrupt.
+ * I2S_XM8536E_EXT (../xm_dvr_i2s_ext, open_i2s_ext.ko), its xm_i2s_ext.ko
+ * (an ES8311 codec on I2C bus 3, 0x18, through open_i2c's i2c_write()):
+ * twelve devices as the XM8521DV200's, but the 0x10063000 block (IRQ 94) is
+ * the ES8311's I2S, 160 samples an interrupt, capture to ai (only while it
+ * is open) and playback from ao; the internal codec's blocks are set up as
+ * for 8 kHz and given no interrupt.
  * The codec clocks are dividers in SYS +0x64 (bits 7:0 the ES8311's, 15:8
  * capture, 23:16 playback). As theirs, `ai_rate` sets the ES8311's and the
  * capture divider, and `ao_rate` only the internal codec's playback one:
