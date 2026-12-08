@@ -1264,7 +1264,6 @@ static void GetProductInfo() {
     gstProductInfo.bHsyncRecEn = XM_TRUE;
     gu8PclkEdge = 0;
     break;
-#if 0
   case SENSOR_CHIP_SC2235E:
   case SENSOR_CHIP_SC2235P:
     gstProductInfo.u8StdType =
@@ -1297,21 +1296,6 @@ static void GetProductInfo() {
       stComboDevAttr.mipi_attr.snsActivePixs = 1928;
 
       stComboDevAttr.mipi_attr.bMpDvpclk = 74250000; //芯片内部并行取点时钟
-    } else                                           // 720P
-    {
-      gstProductInfo.u8SensorClk = SENSORCLK_37x125M;
-      if (gstProductInfo.u8StdType == PALS) {
-        stComboDevAttr.mipi_attr.snsAllPixs = 1980; // sensor输出总点数
-      } else {
-        stComboDevAttr.mipi_attr.snsAllPixs = 1650; // sensor输出总点数
-      }
-      stComboDevAttr.mipi_attr.snsAllLine = 750; // sensor输出总行数
-      stComboDevAttr.mipi_attr.snsActiveLine = 728;
-      stComboDevAttr.mipi_attr.snsActivePixs = 1288;
-      stComboDevAttr.mipi_attr.bMpDvpclk = 37125000; //芯片内部并行取点时钟
-
-      stVenAttr.enPclk = PCLK_37x125M;
-      XM_MPI_VENC_SetScaler(&stVenAttr);
     }
     stComboDevAttr.mipi_attr.bAllPixs =
         stComboDevAttr.mipi_attr.snsAllPixs; //芯片内部并行取点总点数
@@ -1321,7 +1305,6 @@ static void GetProductInfo() {
         (1 << stComboDevAttr.mipi_attr.lane);    // sensor输出的mipi
     stComboDevAttr.mipi_attr.delay = 0x01010101; // mipi内部delay
     break;
-#endif
   case SENSOR_CHIP_SC307E:
     gstProductInfo.u8StdType =
         (gstParamIn.u8Vstd == VSTDNULL) ? PALS : gstParamIn.u8Vstd;
