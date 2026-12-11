@@ -119,4 +119,14 @@ IMAGE=nolane.bin ./capture.sh cb3a captures/nolane_cb3a
 ./gen_tuning.py captures/nolane_cb3a/merged.trace ... sc2336_2lane
 ```
 
+## A pair no capture has
+
+A MIPI sensor beside a DVP one takes a tuning captured that way (`sns_dvp_pairs.c`): its receiver is set up for the pair and its ISP program differs from the sensor's own. Where only another sensor's pair was captured, `derive_pair.py` makes one from it and the sensor's own tuning: the pair's ISP side, and the sensor's register runs and receiver lanes (`0x30004008`). The IPG-X6C-WEQ's SC2336P on one MIPI lane beside a DVP one is the X2-WQ2's pair (an SC2336 on two lanes) with `sns_sc2336p_tuning.c`'s runs and lanes:
+
+```sh
+./derive_pair.py ../../libraries/libxmv200/sns_sc2336_x2wq2_tuning.c \
+    ../../libraries/libxmv200/sns_sc2336p_tuning.c sc2336p_dvp_pair \
+    > ../../libraries/libxmv200/sns_sc2336p_dvp_pair_tuning.c
+```
+
 None of this is read at run time. The streamer picks the mode in its layout (`hdr`, `sync`, `lanes` in `struct xmv200_layout_sensor`), and `xmv200_sensor_modes()` lists the modes there are tunings for.

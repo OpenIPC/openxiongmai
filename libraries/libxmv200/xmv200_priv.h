@@ -143,6 +143,7 @@ int xmv200_isp_stats(int fd, uint32_t chn, void *buf, size_t len);
 int xmv200_isp_cmd(uint32_t cmd, void *arg);
 /* the running ISP's configuration, or NULL */
 const struct xmv200_isp_cfg *xmv200_isp_running(void);
+int xmv200_isp_flip_window(uint32_t c);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
 #define XMV200_IMG_BLOCKS 4

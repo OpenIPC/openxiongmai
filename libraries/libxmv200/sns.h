@@ -42,6 +42,9 @@ struct xmv200_sns_attr {
    * channel's sensor the master, 0 a slave (Isp.json SensorSync); and
    * SensorSyncMode, its low nibble the slaves' EFSYNC timing */
   uint32_t sync_roles, sync_cfg;
+  /* DVP: a vertical flip moves the Bayer pattern a row, so the window
+   * starts a line lower (measured on XM530V200's SC2336 and SC2336P) */
+  int flip_row;
 };
 
 struct xmv200_sns_mode {

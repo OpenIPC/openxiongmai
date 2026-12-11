@@ -345,14 +345,10 @@ static void sc2336_set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
 
 /* ---- mirror and flip ---- */
 
-/* channel 1's sensor is mounted the other way round */
+/* how a lens is mounted is the layout's flip (image.c) */
 static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   uint32_t v = r(d, 0x3221);
 
-  if (d->chn) {
-    mirror = !mirror;
-    flip = !flip;
-  }
   v = mirror ? v | 0x06 : v & ~0x06u;
   v = flip ? v | 0x60 : v & ~0x60u;
   w(d, 0x3221, v);
@@ -366,17 +362,19 @@ static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
 /* frame-synced on two lanes (the XM535D2's: SensorSyncMode 0x11, the
  * slaves' EFSYNC) */
 #define SYNC2_MODE(nm, t) {nm, {0, 0, 0, 0, 0, 0, 1, 2, 0, 0x11}, t, N(t)}
+/* DVP whose vertical flip moves the Bayer row (struct xmv200_sns_attr) */
+#define DVP_FLIP_ROW_MODE(nm, t) {nm, {.dvp = 1, .flip_row = 1}, t, N(t)}
 
 static const struct xmv200_sns_mode sc2336_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2336_mipi_1lane),
     MODE("1080p mipi", 0, 0, 0, sc2336_mipi),
     MODE("720p mipi", 0, 0, 1, sc2336_720p_mipi),
-    MODE("1080p dvp", 1, 0, 0, sc2336_dvp),
+    DVP_FLIP_ROW_MODE("1080p dvp", sc2336_dvp),
 };
 static const struct xmv200_sns_mode sc2336p_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2336p_mipi_1lane),
     MODE("1080p mipi", 0, 0, 0, sc2336p_mipi),
-    MODE("1080p dvp", 1, 0, 0, sc2336p_dvp),
+    DVP_FLIP_ROW_MODE("1080p dvp", sc2336p_dvp),
 };
 static const struct xmv200_sns_mode sc2337p_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2337p_mipi_1lane),

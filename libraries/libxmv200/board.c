@@ -134,6 +134,21 @@ static const struct {
          .fps = 12},
     },
     {
+        /* XM530V200 IPG-X6C-WEQ with an SC2336P on one MIPI lane and an
+         * SC2336P on DVP, the DVP lens mounted turned (OpenIPC/majestic#466):
+         * as x2-wq2-pair, two cameras. What "auto" gives for that pair. */
+        "x6c-weq-dvp",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"SC2336P", 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {"SC2336P", 0, 0x32, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 4,
+         .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
+                    {640, 360, 2}},
+         .fps = 12},
+    },
+    {
         /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720 */
         "x6e-weq",
@@ -329,6 +344,21 @@ static const struct xmv200_sns *dvp_pair(const char *name, const char *family) {
         !strcmp(xmv200_sns_pairs[i].tuning->chip, family))
       return &xmv200_sns_pairs[i];
   return NULL;
+}
+
+/* The MIPI lanes a tuning's receiver is set up for (0x30004008: 0x...44 on
+ * one, 0x...48 on two, in the SC2336 and SC2336P tunings), 0 where it does
+ * not say */
+static int tuning_lanes(const struct xmv200_sns_tuning *t) {
+  for (int i = 0; i < t->n_mipi; i++)
+    if (t->mipi[i].addr == 0x30004008)
+      switch (t->mipi[i].val & 0xc) {
+      case 0x4:
+        return 1;
+      case 0x8:
+        return 2;
+      }
+  return 0;
 }
 
 static const struct xmv200_sns *sensor_named(const char *name,
@@ -683,7 +713,11 @@ static int auto_layout(struct xmv200_layout *l) {
     const char *model = s[0]->name;
 
     sensor_clocks_off();
-    if (xmv200_board_layout("x2-wq2-pair", l))
+    /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; else the
+     * X2-WQ2's */
+    if (xmv200_board_layout(strcasecmp(model, "SC2336P") ? "x2-wq2-pair"
+                                                         : "x6c-weq-dvp",
+                            l))
       return -1;
     l->sensor[0].model = l->sensor[1].model = model;
     fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",
@@ -779,6 +813,14 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     if (n_dvp && !(sn = dvp_pair(sn->name, family))) {
       fprintf(stderr, "libxmv200: sensor %d: no %s tuning beside DVP\n", c,
               family);
+      return -1;
+    }
+    /* beside DVP there is one tuning a sensor, on the lanes it is for */
+    if (n_dvp && ls->lanes && tuning_lanes(sn->tuning) &&
+        ls->lanes != tuning_lanes(sn->tuning)) {
+      fprintf(stderr,
+              "libxmv200: sensor %d: %s beside DVP is on %d lanes, not %d\n",
+              c, sn->name, tuning_lanes(sn->tuning), ls->lanes);
       return -1;
     }
     /* a sensor whose mode the layout leaves open: with several, the chip's
