@@ -34,9 +34,11 @@
 #define NN_QUERY 0xc0046301  /* {wait, handle, done} */
 #define NN_DROP 0xc0046302
 
-#define MAX_NODES 128
+/* lpr-world-v2-rec.dpu (OpenIPC/xmdpu-models v2) has 215 layers in 38
+ * segments; a layer is about 300 bytes here */
+#define MAX_NODES 256
 #define MAX_IN_C 512 /* the input's channels */
-#define MAX_SEGS 32
+#define MAX_SEGS 64
 #define MAX_IN 2
 #define ABSENT 0x7fff
 
