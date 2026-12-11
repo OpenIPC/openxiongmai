@@ -816,21 +816,23 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		W(0x45680, 0);
 		W(0x45684, 3);
 		W(0x45688, 240);
-		W(0x4568c, 200);
-		W(0x45690, 21);
+		W(0x4568c, 198);
+		W(0x45690, 53);
 		W(0x45694, 97);
 		W(0x45698, 100);
 		W(0x456a8, 14);
 		W(0x456ac, 4);
 		W(0x456b0, 80);
 		W(0x456b4, 1);
+		if ( (intf & 0x20) != 0 )
+			hdmi_vesa(40, 168, 1, 5, true);
 		if ( (intf & 4) != 0 )
 		{
 			W(0x55000, 3);
-			W(0x55034, 100);
-			W(0x55038, 42);
-			W(0x5503c, 3);
-			W(0x55040, 9);
+			W(0x55034, 40);
+			W(0x55038, 168);
+			W(0x5503c, 1);
+			W(0x55040, 5);
 			W(0x55070, 0);
 			W(0x55074, 800);
 			W(0x55078, 0);
@@ -856,6 +858,7 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		else
 		{
 			v853 = v852 & 0xFFFFFFC0;
+			v312 = 17;
 		}
 		v854 = v853 | v312;
 		crg_w(0x44, v854);
@@ -863,14 +866,16 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		W(0x45680, 0);
 		W(0x45684, 1);
 		W(0x45688, 240);
-		W(0x4568c, 65);
-		W(0x45690, 21);
+		W(0x4568c, 66);
+		W(0x45690, 37);
 		W(0x45694, 33);
 		W(0x45698, 100);
 		W(0x456a8, 14);
 		W(0x456ac, 4);
 		W(0x456b0, 80);
 		W(0x456b4, 1);
+		if ( (intf & 0x20) != 0 )
+			hdmi_vesa(24, 160, 3, 9, true);
 		if ( (intf & 4) != 0 )
 		{
 			W(0x55000, 3);
@@ -918,6 +923,8 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		W(0x456ac, 4);
 		W(0x456b0, 80);
 		W(0x456b4, 1);
+		if ( (intf & 0x20) != 0 )
+			hdmi_vesa(48, 160, 1, 4, false);
 		if ( (intf & 4) != 0 )
 		{
 			W(0x55000, 3);
@@ -957,7 +964,7 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		W(0x45680, 0);
 		W(0x45684, 1);
 		W(0x45688, 240);
-		W(0x4568c, 71);
+		W(0x4568c, 72);
 		W(0x45690, 21);
 		W(0x45694, 65);
 		W(0x45698, 66);
@@ -965,6 +972,8 @@ static void vo_set_timing(u32 dev, u32 intf, u32 sync, const u32 *r)
 		W(0x456ac, 4);
 		W(0x456b0, 80);
 		W(0x456b4, 1);
+		if ( (intf & 0x20) != 0 )
+			hdmi_vesa(80, 232, 3, 9, false);
 		if ( (intf & 4) != 0 )
 		{
 			W(0x55000, 2);
