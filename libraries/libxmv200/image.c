@@ -199,13 +199,12 @@ static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,
                               1) < 0) { /* SmartSens without a driver */
     r = -1;
   }
-  xmv200_isp_flip_window(c, flip ? 0x60 : 0);
-  return r;
+  return r | xmv200_isp_flip_window(c);
 }
 
 int xmv200_image_set(const struct xmv200_image *im) {
   const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
-  int r = 0;
+  int r = 0, flip_r = 0;
 
   if (!cfg)
     return -1;
@@ -220,10 +219,17 @@ int xmv200_image_set(const struct xmv200_image *im) {
     if (im->sharpness != cur.sharpness)
       r |= set_sharpen(c, im);
     if (im->mirror != cur.mirror || im->flip != cur.flip)
-      r |= set_flip(cfg, c, im);
+      flip_r |= set_flip(cfg, c, im);
   }
   if (im->anti_flicker != cur.anti_flicker)
     xmv200_ae_set_flicker(im->anti_flicker);
+  /* an orientation not taken is tried again on the next call */
+  const struct xmv200_image was = cur;
+
   cur = *im;
-  return r;
+  if (flip_r) {
+    cur.mirror = was.mirror;
+    cur.flip = was.flip;
+  }
+  return r | flip_r;
 }

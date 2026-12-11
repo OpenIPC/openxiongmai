@@ -35,6 +35,14 @@ def lanes(src):
     return m.group(1)
 
 
+def runs(src):
+    m = re.search(r'static const struct xmv200_sns_run runs\[\] = \{(.*?)\n\};',
+                  src, re.S)
+    if not m:
+        sys.exit('derive_pair: no runs table')
+    return len(re.findall(r'\{run\d+,', m.group(1)))
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
@@ -43,10 +51,15 @@ def main():
     sns = open(sns_path).read()
     old = re.search(r'const struct xmv200_sns_tuning (xmv200_tuning_\w+) = \{',
                     pair).group(1)
+    # the pair's program runs the runs it has: a sensor with more (or fewer)
+    # would lose some of its setup, so it takes a capture of its own
+    if runs(pair) != runs(sns):
+        sys.exit('derive_pair: %s has %d sensor runs, %s %d'
+                 % (pair_path, runs(pair), sns_path, runs(sns)))
 
     out = pair
-    for r in ('run0', 'run1', 'run2'):
-        out = out.replace(block(pair, r), block(sns, r))
+    for i in range(runs(pair)):
+        out = out.replace(block(pair, 'run%d' % i), block(sns, 'run%d' % i))
     out = out.replace('{0x%x, %s}' % (LANES, lanes(pair)),
                       '{0x%x, %s}' % (LANES, lanes(sns)))
     out = out.replace(old, 'xmv200_tuning_' + name)

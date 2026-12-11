@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* Tunings for a MIPI sensor beside a DVP one (board.c's dvp_pair),
- * captured that way or derived from such a capture, which tools/xmv200-tunings puts in their family's file apart
- * from the registry's sensors: a layout takes one only for the MIPI sensor
- * beside a sensor marked dvp. */
+ * captured that way or derived from such a capture, which
+ * tools/xmv200-tunings puts in their family's file apart from the
+ * registry's sensors: a layout takes one only for the MIPI sensor beside a
+ * sensor marked dvp. */
 #include "sns_tuning.h"
 
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_x2wq2;

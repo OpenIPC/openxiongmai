@@ -184,6 +184,10 @@ static void set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
 static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   uint32_t v = r(d, 0x3007);
 
+  if (d->chn) {
+    mirror = !mirror;
+    flip = !flip;
+  }
   v = mirror ? v & ~1u : v | 1;
   v = flip ? v & ~2u : v | 2;
   w(d, 0x3007, v);

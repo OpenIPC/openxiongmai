@@ -85,55 +85,57 @@ static void sns_table(const struct xmv200_isp_sensor *s,
 /* The VI window of a channel (the vendor's VI_SetChnAttr through /dev/mem):
  * x0/x1 and y0/y1 at +0x98..+0xa4, the MIPI source of a second channel,
  * and its window in the shared receiver block at 0x30080098. */
-static void vi_window(const struct xmv200_isp_chn *c,
+static int vi_window(const struct xmv200_isp_chn *c,
                       const struct xmv200_sns_tuning *t) {
   uint32_t b = VICU(c->chn);
+  int r = 0;
 
   /* XM232: the sensor's input block, as the vendor ISP sets it: the
    * window twice (at +0x40, and at +0x98 a line down), the receiver it
    * takes (+0xc0/+0xc4) and +0x08 */
   if (cur_chip->vi_mu) {
-    xmv200_reg_write(b + 0x40, c->x0);
-    xmv200_reg_write(b + 0x44, c->x0 + t->width);
-    xmv200_reg_write(b + 0x48, c->y0);
-    xmv200_reg_write(b + 0x4c, c->y0 + t->height + 1);
-    xmv200_reg_write(b + 0x98, c->x0);
-    xmv200_reg_write(b + 0x9c, c->x0 + t->width);
-    xmv200_reg_write(b + 0xa0, c->y0 + 1);
-    xmv200_reg_write(b + 0xa4, c->y0 + t->height + 1);
+    r |= xmv200_reg_write(b + 0x40, c->x0);
+    r |= xmv200_reg_write(b + 0x44, c->x0 + t->width);
+    r |= xmv200_reg_write(b + 0x48, c->y0);
+    r |= xmv200_reg_write(b + 0x4c, c->y0 + t->height + 1);
+    r |= xmv200_reg_write(b + 0x98, c->x0);
+    r |= xmv200_reg_write(b + 0x9c, c->x0 + t->width);
+    r |= xmv200_reg_write(b + 0xa0, c->y0 + 1);
+    r |= xmv200_reg_write(b + 0xa4, c->y0 + t->height + 1);
     if (c->phy) {
-      xmv200_reg_write(b + 0xc0, 0x110050);
-      xmv200_reg_write(b + 0xc4, c->phy);
+      r |= xmv200_reg_write(b + 0xc0, 0x110050);
+      r |= xmv200_reg_write(b + 0xc4, c->phy);
     } else {
-      xmv200_reg_write(b + 0xc4, 0);
+      r |= xmv200_reg_write(b + 0xc4, 0);
     }
-    xmv200_reg_write(b + 0x08, 0xffff0001);
-    return;
+    r |= xmv200_reg_write(b + 0x08, 0xffff0001);
+    return r;
   }
 
-  xmv200_reg_write(b + 0x98, c->x0);
-  xmv200_reg_write(b + 0x9c, c->x0 + t->width);
-  xmv200_reg_write(b + 0xa0, c->y0);
-  xmv200_reg_write(b + 0xa4, c->y0 + t->height);
+  r |= xmv200_reg_write(b + 0x98, c->x0);
+  r |= xmv200_reg_write(b + 0x9c, c->x0 + t->width);
+  r |= xmv200_reg_write(b + 0xa0, c->y0);
+  r |= xmv200_reg_write(b + 0xa4, c->y0 + t->height);
   if (c->chn == 1) {
-    xmv200_reg_write(VI + 0x80098, 0);
-    xmv200_reg_write(VI + 0x8009c, t->width);
-    xmv200_reg_write(VI + 0x800a0, 0);
-    xmv200_reg_write(VI + 0x800a4, t->height);
+    r |= xmv200_reg_write(VI + 0x80098, 0);
+    r |= xmv200_reg_write(VI + 0x8009c, t->width);
+    r |= xmv200_reg_write(VI + 0x800a0, 0);
+    r |= xmv200_reg_write(VI + 0x800a4, t->height);
   }
   if (c->mipi) {
-    xmv200_reg_write(b + 0xc0, 0x110050);
-    xmv200_reg_write(b + 0xc4, c->mipi);
+    r |= xmv200_reg_write(b + 0xc0, 0x110050);
+    r |= xmv200_reg_write(b + 0xc4, c->mipi);
   } else {
-    xmv200_reg_write(b + 0xc4, 0);
+    r |= xmv200_reg_write(b + 0xc4, 0);
   }
-  xmv200_reg_write(b + 0x08, 0xffff0000);
+  r |= xmv200_reg_write(b + 0x08, 0xffff0000);
+  return r;
 }
 
 /* the channel's window: {chn, x0 | y0 << 16, w | h << 16}, or on the
  * XM535 the longer form with the VI device, the window at words 4..7 and
  * the channel's input */
-static void chn_size(const struct xmv200_isp_chn *c,
+static int chn_size(const struct xmv200_isp_chn *c,
                      const struct xmv200_sns_tuning *t) {
   uint32_t a[12];
 
@@ -153,22 +155,47 @@ static void chn_size(const struct xmv200_isp_chn *c,
     a[10] = !c->vi_dev;
     a[11] = c->chn + 1;
   }
-  isp_cmd(ISP_CHN_SIZE, a);
+  return isp_cmd(ISP_CHN_SIZE, a) < 0 ? -1 : 0;
 }
 
-/* The channel's window with its sensor flipped so (SmartSens 0x3221 bits,
- * 0x60 the vertical flip): a mode whose vertical flip moves the Bayer
- * pattern a row (a DVP SC2336/SC2336P) starts it a line lower, or the
- * picture comes out magenta (OpenIPC/majestic#466) */
+/* The flip a channel's sensor has (SmartSens 0x3221, 0x60 the vertical
+ * flip), read back: what its window must follow, not what was asked */
+static int sns_flip(const struct xmv200_isp_sensor *s, uint32_t *flip) {
+  return xmv200_i2c_read(s->bus, s->addr, 0x3221, 2, flip, 1);
+}
+
+/* the mode a channel runs: its own (a DVP sensor beside MIPI), or the
+ * tuning's */
+static const struct xmv200_sns_mode *
+chn_mode(const struct xmv200_isp_cfg *cfg, const struct xmv200_isp_chn *c) {
+  return c->mode ? c->mode : cfg->mode;
+}
+
+/* The channel's window with its sensor flipped so: a mode whose vertical
+ * flip moves the Bayer pattern a row (a DVP SC2336/SC2336P) starts it a
+ * line lower, or the picture comes out magenta (OpenIPC/majestic#466) */
 static struct xmv200_isp_chn flipped(const struct xmv200_isp_cfg *cfg,
                                      const struct xmv200_isp_chn *c,
                                      uint32_t flip) {
-  const struct xmv200_sns_mode *m = c->mode ? c->mode : cfg->mode;
+  const struct xmv200_sns_mode *m = chn_mode(cfg, c);
   struct xmv200_isp_chn w = *c;
 
   if (m && m->attr.flip_row && (flip & 0x60))
     w.y0++;
   return w;
+}
+
+/* at start: the flip the sensor took (the tuning's SNS_FLIP comes before
+ * the windows), or the layout's where it cannot be read */
+static uint32_t start_flip(const struct xmv200_isp_cfg *cfg,
+                           const struct xmv200_isp_chn *c,
+                           const struct xmv200_isp_sensor *s) {
+  const struct xmv200_sns_mode *m = chn_mode(cfg, c);
+  uint32_t v;
+
+  if (m && m->attr.flip_row && !sns_flip(s, &v))
+    return v;
+  return s->flip;
 }
 
 #define MAX_BUFS 16
@@ -367,7 +394,7 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
       }
       break;
     case XMV200_OP_VI_WINDOW: {
-      const struct xmv200_isp_chn w = flipped(cfg, c, s->flip);
+      const struct xmv200_isp_chn w = flipped(cfg, c, start_flip(cfg, c, s));
 
       vi_window(&w, t);
       break;
@@ -426,7 +453,7 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
       break;
     }
     case XMV200_OP_CHN_SIZE: {
-      const struct xmv200_isp_chn w = flipped(cfg, c, s->flip);
+      const struct xmv200_isp_chn w = flipped(cfg, c, start_flip(cfg, c, s));
 
       chn_size(&w, t);
       break;
@@ -634,22 +661,25 @@ void xmv200_isp_stop(void) {
   isp_fd = -1;
 }
 
-/* A running channel's sensor flipped to flip: its window again, where the
- * flip moves its Bayer pattern (flipped()) */
-void xmv200_isp_flip_window(uint32_t c, uint32_t flip) {
+/* A running channel's sensor flipped: its window again, after the flip the
+ * sensor has (flipped()). -1 where the flip cannot be read or the window
+ * not set. */
+int xmv200_isp_flip_window(uint32_t c) {
   const struct xmv200_isp_chn *ch;
   const struct xmv200_sns_mode *m;
+  uint32_t flip;
 
   if (isp_fd < 0 || c >= (uint32_t)cur_cfg.n_chn)
-    return;
+    return 0;
   ch = &cur_cfg.chn[c];
-  m = ch->mode ? ch->mode : cur_cfg.mode;
+  m = chn_mode(&cur_cfg, ch);
   if (!m || !m->attr.flip_row)
-    return;
+    return 0;
+  if (sns_flip(&cur_cfg.sensor[c], &flip))
+    return -1;
   const struct xmv200_isp_chn w = flipped(&cur_cfg, ch, flip);
 
-  vi_window(&w, cur_cfg.tuning);
-  chn_size(&w, cur_cfg.tuning);
+  return vi_window(&w, cur_cfg.tuning) | chn_size(&w, cur_cfg.tuning);
 }
 
 const struct xmv200_isp_cfg *xmv200_isp_running(void) {
