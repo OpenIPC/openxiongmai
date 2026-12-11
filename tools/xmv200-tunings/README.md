@@ -22,7 +22,7 @@ make install FAMILY=xm530v200 DESTDIR=/path/to/target
 
 | Family | Tunings | File |
 |---|---|---|
-| xm530v200 | 45 + 1 DVP pair | 1.9 MB |
+| xm530v200 | 45 + 2 DVP pairs | 1.9 MB |
 | xm535 (D1, D2) | 26 | 1.2 MB |
 | xm533 | 16 | 0.27 MB |
 | xm535w1 | 8 | 0.27 MB |

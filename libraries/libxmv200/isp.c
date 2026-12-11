@@ -156,6 +156,21 @@ static void chn_size(const struct xmv200_isp_chn *c,
   isp_cmd(ISP_CHN_SIZE, a);
 }
 
+/* The channel's window with its sensor flipped so (SmartSens 0x3221 bits,
+ * 0x60 the vertical flip): a mode whose vertical flip moves the Bayer
+ * pattern a row (a DVP SC2336/SC2336P) starts it a line lower, or the
+ * picture comes out magenta (OpenIPC/majestic#466) */
+static struct xmv200_isp_chn flipped(const struct xmv200_isp_cfg *cfg,
+                                     const struct xmv200_isp_chn *c,
+                                     uint32_t flip) {
+  const struct xmv200_sns_mode *m = c->mode ? c->mode : cfg->mode;
+  struct xmv200_isp_chn w = *c;
+
+  if (m && m->attr.flip_row && (flip & 0x60))
+    w.y0++;
+  return w;
+}
+
 #define MAX_BUFS 16
 
 /* the image blocks a channel's program last sent: image.c's starting point
@@ -351,9 +366,12 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
           xmv200_reg_write(rx + 0x310, t->vi_sync);
       }
       break;
-    case XMV200_OP_VI_WINDOW:
-      vi_window(c, t);
+    case XMV200_OP_VI_WINDOW: {
+      const struct xmv200_isp_chn w = flipped(cfg, c, s->flip);
+
+      vi_window(&w, t);
       break;
+    }
     case XMV200_OP_LDC:
       r = ldc(c, t);
       break;
@@ -407,9 +425,12 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
       r = isp_cmd(ISP_CHN_INIT, a);
       break;
     }
-    case XMV200_OP_CHN_SIZE:
-      chn_size(c, t);
+    case XMV200_OP_CHN_SIZE: {
+      const struct xmv200_isp_chn w = flipped(cfg, c, s->flip);
+
+      chn_size(&w, t);
       break;
+    }
     case XMV200_OP_VICU_IRQ0:
     case XMV200_OP_VICU_IRQ1:
       xmv200_reg_write(VICU(c->chn) + 0x7050, op == XMV200_OP_VICU_IRQ1);
@@ -611,6 +632,24 @@ void xmv200_isp_stop(void) {
   isp_page = NULL;
   close(isp_fd);
   isp_fd = -1;
+}
+
+/* A running channel's sensor flipped to flip: its window again, where the
+ * flip moves its Bayer pattern (flipped()) */
+void xmv200_isp_flip_window(uint32_t c, uint32_t flip) {
+  const struct xmv200_isp_chn *ch;
+  const struct xmv200_sns_mode *m;
+
+  if (isp_fd < 0 || c >= (uint32_t)cur_cfg.n_chn)
+    return;
+  ch = &cur_cfg.chn[c];
+  m = ch->mode ? ch->mode : cur_cfg.mode;
+  if (!m || !m->attr.flip_row)
+    return;
+  const struct xmv200_isp_chn w = flipped(&cur_cfg, ch, flip);
+
+  vi_window(&w, cur_cfg.tuning);
+  chn_size(&w, cur_cfg.tuning);
 }
 
 const struct xmv200_isp_cfg *xmv200_isp_running(void) {

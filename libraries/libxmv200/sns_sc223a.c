@@ -331,15 +331,11 @@ static void set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
 
 /* ---- mirror and flip ---- */
 
-/* channel 1's sensor is mounted the other way round */
+/* how a lens is mounted is the layout's flip (image.c) */
 static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   uint32_t v;
 
   r(d, 0x3221); /* the vendor's reads it twice */
-  if (d->chn) {
-    mirror = !mirror;
-    flip = !flip;
-  }
   v = r(d, 0x3221);
   v = mirror ? v | 0x06 : v & ~0x06u;
   v = flip ? v | 0xe0 : v & ~0xe0u;

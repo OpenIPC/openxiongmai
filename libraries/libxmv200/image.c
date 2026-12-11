@@ -186,17 +186,21 @@ static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,
   int mirror = !!(s->flip & 0x06) ^ !!im->mirror;
   int flip = !!(s->flip & 0x60) ^ !!im->flip;
 
-  if (cfg->drv && cfg->drv->set_flip) {
+  const struct xmv200_sns_drv *drv =
+      cfg->chn[c].drv ? cfg->chn[c].drv : cfg->drv;
+  int r = 0;
+
+  if (drv && drv->set_flip) {
     struct xmv200_sns_dev d = {s->bus, s->addr, c};
 
-    cfg->drv->set_flip(&d, mirror, flip);
-    return 0;
+    drv->set_flip(&d, mirror, flip);
+  } else if (xmv200_i2c_write(s->bus, s->addr, 0x3221, 2,
+                              (mirror ? 0x06 : 0) | (flip ? 0x60 : 0),
+                              1) < 0) { /* SmartSens without a driver */
+    r = -1;
   }
-  /* SmartSens without a driver */
-  return xmv200_i2c_write(s->bus, s->addr, 0x3221, 2,
-                          (mirror ? 0x06 : 0) | (flip ? 0x60 : 0), 1) < 0
-             ? -1
-             : 0;
+  xmv200_isp_flip_window(c, flip ? 0x60 : 0);
+  return r;
 }
 
 int xmv200_image_set(const struct xmv200_image *im) {
