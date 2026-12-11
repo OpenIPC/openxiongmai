@@ -253,15 +253,9 @@ static inline u32 mux_r(u32 off)
  * The HDMI block for a VESA mode, as vo_set_timing() sets it up for the CEA
  * ones: hs, he, vs, ve are the sync pulses' starts and ends from the end of
  * the picture. The vendor module sets only the VGA side of those modes.
- * post: the PHY's post-PLL for pixel clocks under 74.25 MHz.
  */
-static void hdmi_vesa(u32 hs, u32 he, u32 vs, u32 ve, bool post)
+static void hdmi_vesa(u32 hs, u32 he, u32 vs, u32 ve)
 {
-	if (post) {
-		W(0x456ac, 1);
-		W(0x456b0, 40);
-		W(0x456b4, 3);
-	}
 	W(0x44010, hs);
 	W(0x44014, he);
 	W(0x44018, vs);
