@@ -832,6 +832,12 @@ static void hdmi_audio_infoframe(void)
 		W(0x45280 + 4 * i, aai[i]);
 }
 
+/*
+ * One set-up at a time, whichever device: both write the HDMI InfoFrames
+ * through one window, whose index (+0x4527c) the other would change midway.
+ */
+static DEFINE_MUTEX(pub_lock);
+
 /* 0x40504f01: a device's interface and timing */
 static int vo_set_pub_attr(const u32 *r)
 {
@@ -1391,7 +1397,10 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		W(0x80044, 4);
 		return 0;
 	case 0x40504f01:
-		return vo_set_pub_attr(r);
+		mutex_lock(&pub_lock);
+		ret = vo_set_pub_attr(r);
+		mutex_unlock(&pub_lock);
+		return ret;
 	case 0x40504f02:
 		return vo_set_chn_attr(r);
 	case 0x40504f03:
