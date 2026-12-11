@@ -817,6 +817,21 @@ static void vo_clear_regs_mem(u32 dev)
 	W(d, 1);
 }
 
+/*
+ * The HDMI audio InfoFrame: two channels of LPCM. Sinks may stay silent
+ * without one. The packet buffer's index (6: the AVI one, which the timing
+ * writes; 8: audio) is at +0x4527c, its bytes from +0x45280.
+ */
+static void hdmi_audio_infoframe(void)
+{
+	static const u8 aai[14] = { 0x84, 0x01, 0x0a, 0x70, 0x01 };
+	int i;
+
+	W(0x4527c, 8);
+	for (i = 0; i < ARRAY_SIZE(aai); i++)
+		W(0x45280 + 4 * i, aai[i]);
+}
+
 /* 0x40504f01: a device's interface and timing */
 static int vo_set_pub_attr(const u32 *r)
 {
@@ -910,6 +925,7 @@ static int vo_set_pub_attr(const u32 *r)
 		W(0x45730, 0);
 		schedule_timeout_interruptible(msecs_to_jiffies(100));
 		W(0x45730, 15);
+		hdmi_audio_infoframe();
 	}
 	vo_clear_regs_mem(dev);
 	if (intf & (INTF_VGA | INTF_BT1120)) {
