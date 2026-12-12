@@ -823,6 +823,14 @@ static uint32_t ring(const struct xmv200_venc *v) {
   return lsize(v) + v->width * RING_LINES;
 }
 
+/* The room for a picture's output. The v3 engine (XM530V200) stops for good
+ * on a picture that does not fit (measured: a 1080p stream at QP 30 stalled
+ * with a quarter of a luma picture), so it gets half; the others a quarter,
+ * as their vendors' libraries give them. */
+static uint32_t stream_room(const struct xmv200_venc *v) {
+  return v->e->map == MAP_V3 ? lsize(v) / 2 : lsize(v) / 4;
+}
+
 static void venc_regs(struct xmv200_venc *v) {
   const struct engine *e = v->e;
   uint32_t lsz = lsize(v), rsz = ring(v);
@@ -850,7 +858,7 @@ static void venc_regs(struct xmv200_venc *v) {
     reg(v, 0x23c, rsz / 2);
     for (uint32_t o = 0x214; o <= 0x228; o += 4)
       reg(v, o, v->width);
-    reg(v, 0x2c0, v->width > 1280);
+    reg(v, 0x2c0, 0); /* the vendor's, at every size */
     reg(v, 0x2d8, v->width > 1280);
   } else if (e->map == MAP_XM232) {
     reg(v, 0x078, v->width - 1);
@@ -914,7 +922,7 @@ int xmv200_venc_create(struct xmv200_venc **pv, uint32_t width,
   if (v->fd_hevc < 0 || v->fd_mem < 0 ||
       xmv200_mmz_alloc(&v->luma, "vencWrapLuma", ring(v), 0) ||
       xmv200_mmz_alloc(&v->chroma, "vencWrapChroma", ring(v) / 2, 0) ||
-      xmv200_mmz_alloc(&v->stream, "stream_chn", lsize(v) / 4 + HDR_ROOM, 0))
+      xmv200_mmz_alloc(&v->stream, "stream_chn", stream_room(v) + HDR_ROOM, 0))
     goto fail;
   /* the slice data read back uncached */
   v->stream_map = mmap(NULL, v->stream.size, PROT_READ, MAP_SHARED, v->fd_mem,
@@ -1181,12 +1189,20 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
    * below it in the ring */
   uint32_t ref = idr ? lsz : v->recon, rec = idr ? 0 : (v->recon + rsz - band) % rsz;
   if (e->map == MAP_V3) {
+    const uint32_t q = idr ? v->qp_i : v->qp;
+
     reg(v, 0x040, !idr);
-    reg(v, 0x044, idr ? v->qp_i : v->qp);
+    reg(v, 0x044, q);
+    /* The engine picks each CU's QP itself, between +0x2A8 and +0x2AC; the
+     * slice QP at +0x044 alone does not move it. Measured on an XM530V200
+     * (OpenIPC/majestic#466): with the presets' 35..43, a 1080p P picture
+     * of a dark scene was 325 KB whatever +0x044 said; both at 51, 27 KB. */
+    reg(v, 0x2a8, q);
+    reg(v, 0x2ac, q);
     reg(v, 0x1e0, f->y);
     reg(v, 0x1e4, f->c);
     reg(v, 0x200, v->stream.phys + HDR_ROOM);
-    reg(v, 0x1d4, lsz / 4);
+    reg(v, 0x1d4, (v->stream.size - HDR_ROOM) & ~0x3fu);
     reg(v, 0x240, ref);
     reg(v, 0x244, ref / 2);
     reg(v, 0x248, rec);
