@@ -284,6 +284,60 @@ static void hdmi_vesa(u32 hs, u32 he, u32 vs, u32 ve)
 	W(0x45000, 97);
 }
 
+/*
+ * The transmitter's own timing (+0x45024..0x45054), from the mode device
+ * `dev` was just set to: its totals and picture (+0x4000.., +0x400c,
+ * +0x4014) and HDMI's sync positions (+0x44010..1c), with external timing
+ * and both syncs positive in +0x45020, as Linux's inno_hdmi programs this
+ * IP. Left to itself the transmitter takes its timing from the AVI
+ * InfoFrame's video code: none for the VESA modes (no signal), and for the
+ * CEA ones a window a pixel left of and a line below the VO's picture. Here
+ * the delays are one pixel longer and one line shorter than the standard's
+ * to match it.
+ */
+static void hdmi_timing(u32 dev)
+{
+	u32 d = dev << 17;
+	u32 ht = R(d + 0x4000) + 1, vt = R(d + 0x4004) + 1;
+	u32 w = R(d + 0x400c), h = R(d + 0x4014);
+	u32 hs = R(0x44010), he = R(0x44014), vs = R(0x44018), ve = R(0x4401c);
+	u32 hd = ht - w - hs + 1, vd = vt - h - vs - 1;
+
+	W(0x45024, ht & 0xff);
+	W(0x45028, ht >> 8);
+	W(0x4502c, (ht - w) & 0xff);
+	W(0x45030, (ht - w) >> 8);
+	W(0x45034, hd & 0xff);
+	W(0x45038, hd >> 8);
+	W(0x4503c, (he - hs) & 0xff);
+	W(0x45040, (he - hs) >> 8);
+	W(0x45044, vt & 0xff);
+	W(0x45048, vt >> 8);
+	W(0x4504c, vt - h);
+	W(0x45050, vd);
+	W(0x45054, ve - vs);
+	W(0x45020, 0x0d);
+}
+
+/*
+ * The AVI InfoFrame each mode's set-up has just written (packet buffer 6,
+ * +0x45280 on): the IT content flag set (PB3 bit 7), as this is a recorder's
+ * screen, not TV video, and its checksum, which the set-up leaves at 0.
+ * Without the flag a monitor may place a CEA mode by the standard's fixed
+ * timing: a Dell P2217H cut the top of 1280x720.
+ */
+static void hdmi_avi_it(void)
+{
+	u32 o, sum = 0;
+
+	W(0x4527c, 6);
+	W(0x45298, R(0x45298) | 0x80);
+	W(0x4528c, 0);
+	for (o = 0x45280; o <= 0x452c0; o += 4)
+		sum += R(o) & 0xff;
+	W(0x4528c, (0x100 - (sum & 0xff)) & 0xff);
+}
+
 #include "vo_timing_xm8520d.h"
 
 /*
@@ -919,6 +973,10 @@ static int vo_set_pub_attr(const u32 *r)
 		W(0x57008, 4);
 	}
 	vo_set_timing(dev, intf, sync, r);
+	if (intf & INTF_HDMI) {
+		hdmi_timing(dev);
+		hdmi_avi_it();
+	}
 	W(d + 0x10, r[4]);
 	W(d + 0x4018, 1);
 	spin_unlock_irqrestore(&vo_lock[dev], flags);
@@ -1445,7 +1503,10 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		W(d + 0x6000, 1);
 		W(d + 0x8000, (r[6] << 10) / r[10]);
 		W(d + 0x8004, (r[7] << 10) / r[11]);
-		W(d + 0x8040, 1);
+		/* at 1:1 the scaler shifts the picture a pixel left and up
+		 * (column 0 and the last line repeat their neighbours), so
+		 * run it only when the size really changes */
+		W(d + 0x8040, r[6] != r[10] || r[7] != r[11]);
 		spin_unlock_irqrestore(&vo_lock[dev], flags);
 		return 0;
 	case 0x40504f07:
