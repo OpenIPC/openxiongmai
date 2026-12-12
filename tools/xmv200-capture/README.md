@@ -114,6 +114,8 @@ The X2-WQ, X2-WQ-M and X2-WR firmware (2022 and early 2023) has an older `isp.ko
     > ../../libraries/libxmv200/sns_sc2336_online_tuning.c
 ```
 
+`gen_all.sh` makes both: a capture directory `<id>.online` gives `sns_<sensor>_online_tuning.c`, named from `<id>`'s capture's console, and the sensors in `derive_online.list` without such a capture get theirs from `derive_online.py`.
+
 ## Other modes
 
 A stock firmware runs its sensor in the mode its product settings choose (`/mnt/custom/CustomConfig/Isp.json`). To capture another mode, `isp_json.py` makes an image with those settings changed:

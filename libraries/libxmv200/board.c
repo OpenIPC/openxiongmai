@@ -431,15 +431,39 @@ static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
 }
 
 /* Whether the BPU runs online: on a chip that does so with little RAM
- * (chip.c online_mb), as much as the camera has; -1 elsewhere */
-static int bpu_online(const struct xmv200_sns *sn) {
+ * (chip.c online_mb), as much as the camera has; -1 elsewhere. Only where
+ * the online store can make the layout's streams: one sensor (it takes VPSS
+ * group 0 alone, unspliced), no stream larger than its picture (it only
+ * scales down), and open_isp with open_vpss (vpss_isp_online) loaded. */
+static int bpu_online(const struct xmv200_sns *sn,
+                      const struct xmv200_layout *l) {
   const struct xmv200_chip *cp = xmv200_chip_of(sn->tuning);
-  uint32_t ram;
+  const struct xmv200_layout_sensor *ls = &l->sensor[0];
+  uint32_t ram = cp->online_mb ? xmv200_ram_mb() : 0;
+  uint32_t w = ls->width ? ls->width : sn->tuning->width & ~0xfu;
+  uint32_t h = ls->height ? ls->height : sn->tuning->height & ~0x7u;
 
   if (!cp->online_mb)
     return -1;
-  ram = xmv200_ram_mb();
-  return ram && ram <= cp->online_mb;
+  if (!ram || ram > cp->online_mb)
+    return 0;
+  if (l->n_sensors != 1 || access("/sys/module/open_isp", F_OK) ||
+      access("/sys/module/open_vpss", F_OK)) {
+    fprintf(stderr,
+            "libxmv200: %u MB of RAM, but the BPU online needs one sensor "
+            "and open_isp with open_vpss\n",
+            ram);
+    return 0;
+  }
+  for (int s = 0; s < l->n_streams; s++)
+    if (l->stream[s].width > w || l->stream[s].height > h) {
+      fprintf(stderr,
+              "libxmv200: %u MB of RAM, but stream %d (%ux%u) is larger than "
+              "%s's %ux%u, which only the offline BPU scales up\n",
+              ram, s, l->stream[s].width, l->stream[s].height, sn->name, w, h);
+      return 0;
+    }
+  return 1;
 }
 
 /* an online tuning standing in for another of the same sensor and mode
@@ -874,7 +898,7 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     const char *chip = l->chip ? l->chip : xmv200_chip_name();
 
     const struct xmv200_model *mdl = xmv200_model_of(chip);
-    int online = n_dvp ? -1 : bpu_online(sn);
+    int online = n_dvp ? -1 : bpu_online(sn, l);
 
     if (!n_dvp && !ls->hdr && !ls->sync && !ls->lanes) {
       if (mdl->multi_sync && l->n_sensors > 1)

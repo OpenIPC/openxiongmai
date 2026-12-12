@@ -14,13 +14,20 @@ suffix=; [ "$F" = xm530v200 ] || suffix=_$F
 list="$L/sensors_$F.list"
 : > "$list.new"
 for d in "$C"/*/; do
-    id=$(basename "$d")
-    name=$(grep -a -o '[A-Z0-9]*! Chn:0' "$d/console.log" 2>/dev/null | head -1 | cut -d'!' -f1)
-    [ -n "$name" ] && grep -q SNAPSHOT "$d/merged.trace" || { echo "skip $id" >&2; continue; }
-    n=$(echo "$name" | tr 'A-Z' 'a-z')$suffix
+    id=$(basename "$d"); online=
+    case $id in *.online) id=${id%.online}; online=_online ;; esac
+    name=$(grep -h -a -o '[A-Z0-9]*! Chn:0' "$d/console.log" "$C/$id/console.log" 2>/dev/null | head -1 | cut -d'!' -f1)
+    [ -n "$name" ] && grep -q SNAPSHOT "$d/merged.trace" || { echo "skip $id$online" >&2; continue; }
+    n=$(echo "$name" | tr 'A-Z' 'a-z')$suffix$online
     "$D/gen_tuning.py" "$d/merged.trace" "$d/page.bin" "$d/ldc.bin" "$n" "$F" > "$L/sns_${n}_tuning.c"
     echo "$id $name $n" >> "$list.new"
 done
+[ "$F" = xm530v200 ] && while read -r n; do
+    grep -q " ${n}_online\$" "$list.new" && continue
+    set -- $(grep " $n\$" "$list.new") && [ -n "$1" ] || { echo "skip ${n}_online: no $n" >&2; continue; }
+    "$D/derive_online.py" "$L/sns_${n}_tuning.c" "${n}_online" > "$L/sns_${n}_online_tuning.c"
+    echo "$1 $2 ${n}_online" >> "$list.new"
+done < "$D/derive_online.list"
 sort -k3 "$list.new" > "$list"; rm -f "$list.new"
 {
     echo '/* SPDX-License-Identifier: MIT */'
