@@ -325,7 +325,8 @@ static void hdmi_timing(u32 dev)
  * screen, not TV video, and its checksum, which the set-up leaves at 0.
  * Without the flag a monitor may place a CEA mode by the standard's fixed
  * timing: a Dell P2217H cut the top of 1280x720. The video code is put
- * right for the 25 and 30 Hz modes.
+ * right for 1080p25 and 1080p30; the driver's 720p30 is 720p60's raster at
+ * half the clock, which no CTA video code describes, so it gets none.
  */
 static void hdmi_avi_it(u32 sync)
 {
@@ -339,7 +340,7 @@ static void hdmi_avi_it(u32 sync)
 	else if (sync == 0x6)
 		W(0x4529c, 34);
 	else if (sync == 0x9)
-		W(0x4529c, 62);
+		W(0x4529c, 0);	/* 720p60's line at half the clock: no CTA mode */
 	W(0x4528c, 0);
 	for (o = 0x45280; o <= 0x452c0; o += 4)
 		sum += R(o) & 0xff;
@@ -917,7 +918,7 @@ static void vo_clear_regs_mem(u32 dev)
 /* 0x40504f01: a device's interface and timing */
 static int vo_set_pub_attr(const u32 *r)
 {
-	u32 dev = r[0], d = dev << 17, intf = r[5], sync = r[6];
+	u32 dev = r[0], d = dev << 17, intf = r[5], sync = r[6], avi_hdr = 0;
 	unsigned long flags;
 	int i;
 
@@ -982,8 +983,10 @@ static int vo_set_pub_attr(const u32 *r)
 	}
 	if (intf & INTF_HDMI) {
 		/* mark the AVI InfoFrame's header unwritten: only the modes
-		 * that set HDMI up write it, and only those get the timing */
+		 * that set HDMI up write it, and only those get the timing;
+		 * for the others it is put back as it was */
 		W(0x4527c, 6);
+		avi_hdr = R(0x45280);
 		W(0x45280, 0);
 	}
 	vo_set_timing(dev, intf, sync, r);
@@ -993,6 +996,7 @@ static int vo_set_pub_attr(const u32 *r)
 			hdmi_timing(dev);
 			hdmi_avi_it(sync);
 		} else {
+			W(0x45280, avi_hdr);
 			W(0x45020, 0);
 		}
 	}
