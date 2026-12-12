@@ -200,10 +200,10 @@ static uint32_t start_flip(const struct xmv200_isp_cfg *cfg,
 
 #define MAX_BUFS 16
 
-/* the image blocks a channel's program last sent: image.c's starting point
- * (the tuning's own setting) */
-static const uint32_t img_cmds[XMV200_IMG_BLOCKS] = {0x49de, 0x49df, 0x49e4,
-                                                      0x49f0};
+/* the image blocks a channel's program last sent: image.c's and nr.c's
+ * starting point (the tuning's own setting) */
+static const uint32_t img_cmds[XMV200_IMG_BLOCKS] = {
+    0x49de, 0x49df, 0x49e4, 0x49f0, 0x4968, 0x49db, 0x49dc};
 static struct {
   uint32_t size;
   uint8_t data[XMV200_IMG_MAX];
@@ -538,6 +538,7 @@ int xmv200_isp_start(const struct xmv200_isp_cfg *cfg) {
 
   cur_chip = chip;
   cur_cfg = *cfg;
+  xmv200_nr_reset(); /* the program sends its own blocks again */
   memset(img_last, 0, sizeof(img_last));
 
   isp_fd = open("/dev/isp", O_RDWR);

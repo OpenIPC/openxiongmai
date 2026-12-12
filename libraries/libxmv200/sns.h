@@ -103,6 +103,10 @@ struct xmv200_sns_drv {
   void (*dgain_calc)(uint32_t gain, uint32_t *reg, uint32_t *real);
   void (*set_gain)(const struct xmv200_sns_dev *d, uint32_t again_idx,
                    uint32_t dgain_reg);
+  /* how many steps of the analog gain set_gain held back below again_idx
+   * (each a doubling: the SC2336's temperature cap), 0 for none; NULL: it
+   * writes what it is given */
+  uint32_t (*again_held)(const struct xmv200_sns_dev *d, uint32_t again_idx);
   void (*set_flip)(const struct xmv200_sns_dev *d, int mirror, int flip);
   /* sensors other than SmartSens: whether one answers at addr as this
    * sensor, as the vendor's libsns probes it, and the addresses it probes

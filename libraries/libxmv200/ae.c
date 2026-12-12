@@ -185,6 +185,7 @@ static void apply(struct ae_state *a) {
   uint32_t wb[4] = {s->isp_chn, a->r, 0x100, a->b};
   uint32_t g[3];
   uint64_t gain = a->total / (a->lines ? a->lines : 1); /* 0x100 = 1x */
+  uint32_t held = 0;
 
   if (drv) {
     struct xmv200_sns_dev d = {s->bus, s->addr, s->isp_chn};
@@ -194,6 +195,9 @@ static void apply(struct ae_state *a) {
       drv->set_exposure_short(&d, (a->lines + drv->hdr_ratio - 1) /
                                       (drv->hdr_ratio ? drv->hdr_ratio : 16));
     drv->set_gain(&d, a->again_idx, a->dgain_reg);
+    /* what the sensor took: its driver may hold the analog gain back */
+    if (drv->again_held)
+      held = drv->again_held(&d, a->again_idx);
   } else {
     xmv200_i2c_write(s->bus, s->addr, 0x3e02, 2, (a->lines << 4) & 0xff, 1);
     xmv200_i2c_write(s->bus, s->addr, 0x3e01, 2, (a->lines >> 4) & 0xff, 1);
@@ -204,9 +208,10 @@ static void apply(struct ae_state *a) {
     xmv200_isp_set_dgain(s->isp_chn, a->dgain);
   else
     ioctl(isp_fd, ISP_DGAIN, dg);
-  /* the gain AWB's saturation follows (100 = 1x); its own gains, or
-   * gray world's where it has no calibration */
-  xmv200_awb_set_gain(s->isp_chn, gain * 100 >> 8);
+  /* the gain AWB's saturation, the black level and the noise reduction
+   * follow (100 = 1x), as the sensor took it; its own gains, or gray
+   * world's where it has no calibration */
+  xmv200_awb_set_gain(s->isp_chn, (uint32_t)((gain >> held) * 100 >> 8));
   if (xmv200_awb_gains(s->isp_chn, g)) {
     if (handoff)
       xmv200_isp_set_wb(s->isp_chn, wb + 1);

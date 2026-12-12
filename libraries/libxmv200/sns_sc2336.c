@@ -343,6 +343,14 @@ static void sc2336_set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
   gain_write(d, idx < *cap ? idx : *cap, dreg);
 }
 
+/* the steps sc2336_set_gain's cap held back (again_held) */
+static uint32_t sc2336_again_held(const struct xmv200_sns_dev *d,
+                                  uint32_t idx) {
+  if (d->chn >= MAX_CHN)
+    return 0;
+  return idx > st[d->chn].again_cap ? idx - st[d->chn].again_cap : 0;
+}
+
 /* ---- mirror and flip ---- */
 
 /* how a lens is mounted is the layout's flip (image.c) */
@@ -382,7 +390,7 @@ static const struct xmv200_sns_mode sc2337p_modes[] = {
     MODE("1080p dvp", 1, 0, 0, sc2337p_dvp),
 };
 
-#define DRV(nm, md, in, aed, fps, gain)                                        \
+#define DRV(nm, md, in, aed, fps, gain, held)                                  \
   {.name = nm,                                                                 \
    .modes = md,                                                                \
    .n_modes = N(md),                                                           \
@@ -394,17 +402,18 @@ static const struct xmv200_sns_mode sc2337p_modes[] = {
    .again_calc = again_calc,                                                   \
    .dgain_calc = dgain_calc,                                                   \
    .set_gain = gain,                                                           \
+   .again_held = held,                                                         \
    .set_flip = set_flip}
 
 const struct xmv200_sns_drv xmv200_sns_sc2336 =
     DRV("SC2336", sc2336_modes, sc2336_init, sc2336_ae_default,
-        sc2336_set_fps, sc2336_set_gain);
+        sc2336_set_fps, sc2336_set_gain, sc2336_again_held);
 const struct xmv200_sns_drv xmv200_sns_sc2336p =
     DRV("SC2336P", sc2336p_modes, sc2336p_init, sc2336_ae_default,
-        sc2336p_set_fps, sc2336_set_gain);
+        sc2336p_set_fps, sc2336_set_gain, sc2336_again_held);
 const struct xmv200_sns_drv xmv200_sns_sc2337p =
     DRV("SC2337P", sc2337p_modes, sc2337p_init, sc2337p_ae_default,
-        sc2337p_set_fps, gain_write);
+        sc2337p_set_fps, gain_write, NULL);
 
 /* ---- XM535W1 ----
  *
