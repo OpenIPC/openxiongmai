@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -160,6 +161,33 @@ static int mmz_fd = -1;
  * reset an address may be another block's) */
 #define MMZ_LIVE 64
 static uint32_t mmz_live[MMZ_LIVE];
+
+static uint32_t mmz_param(const char *mod, const char *name) {
+  char path[96], line[32];
+  FILE *f;
+  int ok;
+
+  snprintf(path, sizeof(path), "/sys/module/%s/parameters/%s", mod, name);
+  if (!(f = fopen(path, "r")))
+    return 0;
+  ok = fgets(line, sizeof(line), f) != NULL;
+  fclose(f);
+  return ok ? (uint32_t)strtoul(line, NULL, 0) : 0;
+}
+
+uint32_t xmv200_ram_mb(void) {
+  static const char *mods[] = {"open_mmz", "mmz"};
+
+  for (unsigned i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+    uint32_t start = mmz_param(mods[i], "mmz_start"),
+             size = mmz_param(mods[i], "mmz_size");
+
+    /* the V200 series' DDR starts at 0x80000000 */
+    if (start >= 0x80000000u && size)
+      return (start - 0x80000000u + size) >> 20;
+  }
+  return 0;
+}
 
 int xmv200_mmz_reset(void) {
   if (open_once(&mmz_fd, "/dev/mmz") < 0)

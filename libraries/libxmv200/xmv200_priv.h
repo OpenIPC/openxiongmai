@@ -62,6 +62,10 @@ struct xmv200_chip {
   uint32_t hevc_reset;  /* hevc.ko 0x40044806 */
   int vb_mode;          /* vb.ko 0x40044205 {1} before the pools */
   int isp_pool;         /* a VB pool for the ISP's output to VPSS */
+  /* the BPU online (no ISP buffers, no ISP pool, the VPSS fed straight)
+   * on a camera with this much RAM (MB) or less, where the sensor has a
+   * tuning for that, as the vendor loads vi.ko there; 0: as the layout */
+  uint32_t online_mb;
   int vb_count;         /* buffers per stream pool */
   int venc_v2;          /* 0x41044901 as the XM535's Sofia fills it */
   uint32_t rx, vicu;    /* VI's MIPI receiver and first VICU, from VI */
@@ -96,6 +100,9 @@ struct xmv200_chip {
   int n_dvp_pads;
 };
 const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t);
+/* the BPU a tuning was captured with (0x4962 word 2's low byte): 0 online,
+ * 1 offline, 2 HDR (online too) */
+int xmv200_tuning_bpu(const struct xmv200_sns_tuning *t);
 
 /* What differs between chips of one family (the XM535D1 and D2 share
  * theirs): the tunings' family, the sensor drivers' (NULL: the family's),

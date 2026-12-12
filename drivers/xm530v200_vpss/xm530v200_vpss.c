@@ -768,7 +768,7 @@ static void on_program(int i, struct chn *c, void *b)
 static void on_frame_start(int i)
 {
 	struct chn *c = &grps[0].chn[i];
-	u32 k;
+	u32 k, en;
 
 	if (c->enabled && takes_frame(c)) {
 		if (on_next[i])
@@ -784,8 +784,9 @@ static void on_frame_start(int i)
 		on_program(i, c, on_next[i]);
 	else
 		reg_w(i * 0x1000 + 0x90034, 0);
-	/* rgn.ko's covers */
-	for (k = 0; k < N_WIN; k++)
+	/* rgn.ko's covers, as they are now: one set or cleared while the
+	 * store runs takes effect at the next frame */
+	for (k = 0, en = 0; k < N_WIN; k++)
 		if (c->win[k][0]) {
 			const u32 *a = c->win[k];
 			u32 o = i * 0x1000 + 0x84140 + k * 0x10;
@@ -794,7 +795,9 @@ static void on_frame_start(int i)
 			reg_w(o + 4, (a[1] + a[3]) | (a[2] + a[4]) << 16);
 			reg_w(o + 8, a[5]);
 			reg_w(o + 12, a[7]);
+			en |= 1u << k;
 		}
+	reg_w(i * 0x1000 + 0x84100, en);
 }
 
 static void on_frame_end(int i, u64 pts)
@@ -1068,12 +1071,17 @@ static int vpss_thread(void *arg)
 /* rgn.ko: cover idx of a channel */
 int vpss_set_chn_win(u32 grp, u32 n, u32 idx, u32 *w)
 {
+	unsigned long flags;
+
 	if (grp >= N_GRP || !grps[grp].created || n >= N_CHN || idx >= N_WIN) {
 		pr_err("vpss: grp %u not created\n", grp);
 		return -1;
 	}
 	mutex_lock(&vpss_mutex);
+	/* the online store's frame start reads it */
+	spin_lock_irqsave(&on_lock, flags);
 	memcpy(grps[grp].chn[n].win[idx], w, 8 * sizeof(u32));
+	spin_unlock_irqrestore(&on_lock, flags);
 	mutex_unlock(&vpss_mutex);
 	return 0;
 }
