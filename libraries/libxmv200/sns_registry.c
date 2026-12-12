@@ -17,37 +17,58 @@ extern const struct xmv200_sns_tuning xmv200_tuning_mis5001;
 extern const struct xmv200_sns_tuning xmv200_tuning_q03;
 extern const struct xmv200_sns_tuning xmv200_tuning_q03p;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc035gs;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc035gs_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc1336;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc1336_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc1345;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc1345_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc1346;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc1346_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc1a4t;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc1a4t_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc200ai;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc200ai_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc202cs;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2210;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc223a;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc223a_hdr;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc223a_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc223ap;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc231ai;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2331;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2331_2lane;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2331_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2335;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2335_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_2lane;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336p;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336p_2lane;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2336p_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2337p;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2337p_2lane;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc307c;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc307c_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc307e;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc307e_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc3235;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc3235_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc3335;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc3335_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc3338;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc3338_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc401ai;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc401ai_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc4210;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc430ai;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc430ai_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc4336;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc4336_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc500ai;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc500ai_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc5239ai;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc5239ai_online;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc831hai;
 extern const struct xmv200_sns_tuning xmv200_tuning_gc1084_xm533;
 extern const struct xmv200_sns_tuning xmv200_tuning_mis2009_xm533;
@@ -115,37 +136,58 @@ const struct xmv200_sns xmv200_sensors[] = {
     {0x0507, "Q03", &xmv200_tuning_q03},
     {0x0843, "Q03P", &xmv200_tuning_q03p},
     {0x0031, "SC035GS", &xmv200_tuning_sc035gs},
+    {0x0031, "SC035GS", &xmv200_tuning_sc035gs_online},
     {0xca3f, "SC1336", &xmv200_tuning_sc1336},
+    {0xca3f, "SC1336", &xmv200_tuning_sc1336_online},
     {0xda23, "SC1345", &xmv200_tuning_sc1345},
+    {0xda23, "SC1345", &xmv200_tuning_sc1345_online},
     {0xda4d, "SC1346", &xmv200_tuning_sc1346},
+    {0xda4d, "SC1346", &xmv200_tuning_sc1346_online},
     {0x9a4d, "SC1A4T", &xmv200_tuning_sc1a4t},
+    {0x9a4d, "SC1A4T", &xmv200_tuning_sc1a4t_online},
     {0xcb1c, "SC200AI", &xmv200_tuning_sc200ai},
+    {0xcb1c, "SC200AI", &xmv200_tuning_sc200ai_online},
     {0xeb52, "SC202CS", &xmv200_tuning_sc202cs},
     {0x2210, "SC2210", &xmv200_tuning_sc2210},
     {0xcb3e, "SC223A", &xmv200_tuning_sc223a},
     {0xcb3e, "SC223A", &xmv200_tuning_sc223a_hdr},
+    {0xcb3e, "SC223A", &xmv200_tuning_sc223a_online},
     {0xcb3e, "SC223AP", &xmv200_tuning_sc223ap},
     {0xcb6a, "SC231AI", &xmv200_tuning_sc231ai},
     {0xcb5c, "SC2331", &xmv200_tuning_sc2331},
     {0xcb5c, "SC2331", &xmv200_tuning_sc2331_2lane},
+    {0xcb5c, "SC2331", &xmv200_tuning_sc2331_online},
     {0xcb14, "SC2335", &xmv200_tuning_sc2335},
+    {0xcb14, "SC2335", &xmv200_tuning_sc2335_online},
     {0xcb3a, "SC2336", &xmv200_tuning_sc2336},
     {0xcb3a, "SC2336", &xmv200_tuning_sc2336_2lane},
+    {0xcb3a, "SC2336", &xmv200_tuning_sc2336_online},
     {0x9b3a, "SC2336P", &xmv200_tuning_sc2336p},
     {0x9b3a, "SC2336P", &xmv200_tuning_sc2336p_2lane},
+    {0x9b3a, "SC2336P", &xmv200_tuning_sc2336p_online},
     {0x9b3a, "SC2337P", &xmv200_tuning_sc2337p},
     {0x9b3a, "SC2337P", &xmv200_tuning_sc2337p_2lane},
     {0xcb07, "SC307C", &xmv200_tuning_sc307c},
+    {0xcb07, "SC307C", &xmv200_tuning_sc307c_online},
     {0x2238, "SC307E", &xmv200_tuning_sc307e},
+    {0x2238, "SC307E", &xmv200_tuning_sc307e_online},
     {0xcc05, "SC3235", &xmv200_tuning_sc3235},
+    {0xcc05, "SC3235", &xmv200_tuning_sc3235_online},
     {0xcc1a, "SC3335", &xmv200_tuning_sc3335},
+    {0xcc1a, "SC3335", &xmv200_tuning_sc3335_online},
     {0xcc41, "SC3338", &xmv200_tuning_sc3338},
+    {0xcc41, "SC3338", &xmv200_tuning_sc3338_online},
     {0xcd2e, "SC401AI", &xmv200_tuning_sc401ai},
+    {0xcd2e, "SC401AI", &xmv200_tuning_sc401ai_online},
     {0x4210, "SC4210", &xmv200_tuning_sc4210},
     {0xce39, "SC430AI", &xmv200_tuning_sc430ai},
+    {0xce39, "SC430AI", &xmv200_tuning_sc430ai_online},
     {0xdc42, "SC4336", &xmv200_tuning_sc4336},
+    {0xdc42, "SC4336", &xmv200_tuning_sc4336_online},
     {0xce1f, "SC500AI", &xmv200_tuning_sc500ai},
+    {0xce1f, "SC500AI", &xmv200_tuning_sc500ai_online},
     {0x5235, "SC5239AI", &xmv200_tuning_sc5239ai},
+    {0x5235, "SC5239AI", &xmv200_tuning_sc5239ai_online},
     {0xc170, "SC831HAI", &xmv200_tuning_sc831hai},
     {0x1084, "GC1084", &xmv200_tuning_gc1084_xm533},
     {0x2008, "MIS2009", &xmv200_tuning_mis2009_xm533},
