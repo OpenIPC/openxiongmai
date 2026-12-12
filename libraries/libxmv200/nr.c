@@ -95,8 +95,10 @@ static int start(uint32_t chn, uint32_t cmd, uint32_t *w, uint32_t *n,
   uint32_t size;
   const uint8_t *b = xmv200_isp_image_block(chn, cmd, &size);
 
+  /* the whole block isp.ko reads (0x4968 17 words, 0x49db 14, 0x49dc 79) */
   if (!b || size / 4 < need || size > XMV200_IMG_MAX)
     return -1;
+  memset(w, 0, XMV200_IMG_MAX);
   memcpy(w, b, size);
   *n = size / 4;
   w[0] = chn;
@@ -107,7 +109,7 @@ static void bayer(uint32_t chn, const uint8_t *c, struct step s) {
   uint32_t w[WORDS], n, mode = u32at(c, 0x5c0), m[7], v;
   const int man = mode == 1;
 
-  if (mode == 2 || !u32at(c, 0x5bc) || start(chn, NR_BAYER, w, &n, 15))
+  if (mode == 2 || !u32at(c, 0x5bc) || start(chn, NR_BAYER, w, &n, 17))
     return;
   v = th(c, man, 0x5c4, 0x5d0, s);
   for (int i = 0; i < 7; i++)
@@ -131,7 +133,7 @@ static void yc(uint32_t chn, const uint8_t *c, struct step s) {
   uint32_t w[WORDS], n, mode = u32at(c, 0xa38), v[5], c2, d, dp, ep;
   const int man = mode == 1;
 
-  if (mode == 2 || !u32at(c, 0xa34) || start(chn, NR_YC, w, &n, 11))
+  if (mode == 2 || !u32at(c, 0xa34) || start(chn, NR_YC, w, &n, 14))
     return;
   for (int i = 0; i < 5; i++)
     v[i] = min_u(tb(c, man, 0xa3c + i, 0xa44 + 16 * i, s), i < 3 ? 255 : 15);
