@@ -817,6 +817,27 @@ static void vo_clear_regs_mem(u32 dev)
 	W(d, 1);
 }
 
+/*
+ * The HDMI audio InfoFrame: two channels of LPCM. Sinks may stay silent
+ * without one. The packet buffer's index (6: the AVI one, which the timing
+ * writes; 8: audio) is at +0x4527c, its bytes from +0x45280.
+ */
+static void hdmi_audio_infoframe(void)
+{
+	static const u8 aai[14] = { 0x84, 0x01, 0x0a, 0x70, 0x01 };
+	int i;
+
+	W(0x4527c, 8);
+	for (i = 0; i < ARRAY_SIZE(aai); i++)
+		W(0x45280 + 4 * i, aai[i]);
+}
+
+/*
+ * One set-up at a time, whichever device: both write the HDMI InfoFrames
+ * through one window, whose index (+0x4527c) the other would change midway.
+ */
+static DEFINE_MUTEX(pub_lock);
+
 /* 0x40504f01: a device's interface and timing */
 static int vo_set_pub_attr(const u32 *r)
 {
@@ -910,6 +931,7 @@ static int vo_set_pub_attr(const u32 *r)
 		W(0x45730, 0);
 		schedule_timeout_interruptible(msecs_to_jiffies(100));
 		W(0x45730, 15);
+		hdmi_audio_infoframe();
 	}
 	vo_clear_regs_mem(dev);
 	if (intf & (INTF_VGA | INTF_BT1120)) {
@@ -1375,7 +1397,10 @@ static long vo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		W(0x80044, 4);
 		return 0;
 	case 0x40504f01:
-		return vo_set_pub_attr(r);
+		mutex_lock(&pub_lock);
+		ret = vo_set_pub_attr(r);
+		mutex_unlock(&pub_lock);
+		return ret;
 	case 0x40504f02:
 		return vo_set_chn_attr(r);
 	case 0x40504f03:
