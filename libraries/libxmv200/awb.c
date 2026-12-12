@@ -682,6 +682,7 @@ void xmv200_awb_set_gain(uint32_t chn, uint32_t gain) {
   if (chn < MAX_CHN && awb[chn].on) {
     awb[chn].gain = gain;
     black_level(chn, &awb[chn]);
+    xmv200_nr_set_gain(chn, awb[chn].isp, gain);
   }
 }
 

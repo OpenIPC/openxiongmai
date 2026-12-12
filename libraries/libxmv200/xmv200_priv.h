@@ -144,9 +144,13 @@ int xmv200_isp_cmd(uint32_t cmd, void *arg);
 /* the running ISP's configuration, or NULL */
 const struct xmv200_isp_cfg *xmv200_isp_running(void);
 int xmv200_isp_flip_window(uint32_t c);
+/* nr.c: noise reduction for the sensor's total gain (100 = 1x), from the
+ * ISP context awb.c found in the page; and its blocks forgotten */
+void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, uint32_t gain);
+void xmv200_nr_reset(void);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
-#define XMV200_IMG_BLOCKS 4
+#define XMV200_IMG_BLOCKS 7
 #define XMV200_IMG_MAX 0x200
 const uint8_t *xmv200_isp_image_block(uint32_t chn, uint32_t cmd,
                                       uint32_t *size);
