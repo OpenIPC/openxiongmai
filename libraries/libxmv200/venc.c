@@ -474,6 +474,9 @@ struct xmv200_venc {
   struct xmv200_buf stream;
   uint8_t *stream_map;
   uint32_t frame, recon, poc;
+  /* v3: QP added over rate control's after a picture overran its output,
+   * one less every GOP without one */
+  uint32_t lift;
   uint32_t regs[MAX_REGS][2];
   /* rate control */
   struct xmv200_venc_rc rc;
@@ -895,6 +898,15 @@ static void venc_regs(struct xmv200_venc *v) {
   }
 }
 
+static uint32_t clampu(uint32_t x, uint32_t lo, uint32_t hi) {
+  return x < lo ? lo : x > hi ? hi : x;
+}
+
+/* the lowest QP rate control may use: VBR keeps its quality floor */
+static uint32_t rc_floor(const struct xmv200_venc_rc *rc) {
+  return rc->mode == XMV200_RC_VBR && rc->qp > rc->qp_min ? rc->qp : rc->qp_min;
+}
+
 int xmv200_venc_create(struct xmv200_venc **pv, uint32_t width,
                        uint32_t height, uint32_t fps, uint32_t qp,
                        uint32_t gop) {
@@ -909,8 +921,8 @@ int xmv200_venc_create(struct xmv200_venc **pv, uint32_t width,
   v->height = height;
   v->hc = (height + 31) & ~31u;
   v->fps = fps ? fps : 25;
-  v->qp = qp ? qp : 35;
-  v->qp_i = v->qp + v->e->qp_i_up;
+  v->qp = qp ? clampu(qp, 1, 51) : 35;
+  v->qp_i = clampu(v->qp + v->e->qp_i_up, 1, 51);
   v->gop = gop ? gop : 2 * v->fps;
   v->rc.mode = XMV200_RC_FIXQP;
   v->rc.qp = v->qp;
@@ -972,7 +984,7 @@ int xmv200_venc_create_h264(struct xmv200_venc **pv, uint32_t width,
   v->width = width;
   v->height = height;
   v->fps = fps ? fps : 25;
-  v->qp = qp ? qp : 35;
+  v->qp = qp ? clampu(qp, 1, 51) : 35;
   v->qp_i = v->qp;
   v->gop = gop ? gop : 2 * v->fps;
   v->rc.mode = XMV200_RC_FIXQP;
@@ -1017,10 +1029,6 @@ void xmv200_venc_destroy(struct xmv200_venc *v) {
 
 void xmv200_venc_request_idr(struct xmv200_venc *v) { v->frame = 0; }
 
-static uint32_t clampu(uint32_t x, uint32_t lo, uint32_t hi) {
-  return x < lo ? lo : x > hi ? hi : x;
-}
-
 int xmv200_venc_set_rc(struct xmv200_venc *v,
                        const struct xmv200_venc_rc *rc) {
   struct xmv200_venc_rc r = *rc;
@@ -1046,6 +1054,8 @@ int xmv200_venc_set_rc(struct xmv200_venc *v,
   r.fps = v->fps;
   if (r.mode != v->rc.mode || r.mode == XMV200_RC_FIXQP)
     v->qp = clampu(r.qp, r.qp_min, r.qp_max);
+  else /* new bounds hold from the next picture, a running stream's too */
+    v->qp = clampu(v->qp, rc_floor(&r), r.qp_max);
   v->qp_i = clampu(v->qp + v->e->qp_i_up, 1, 51);
   if (r.mode != v->rc.mode)
     v->fill = 0;
@@ -1114,9 +1124,11 @@ static void rate_control(struct xmv200_venc *v, int idr, uint32_t bytes) {
     step = -2;
   else if (r < 0.88)
     step = -1;
-  lo = rc->mode == XMV200_RC_VBR ? (rc->qp > rc->qp_min ? rc->qp : rc->qp_min)
-                                 : rc->qp_min;
-  v->qp = clampu((uint32_t)((int)v->qp + step), lo, rc->qp_max);
+  lo = rc_floor(rc);
+  /* signed until clamped: a step down from 1 is not a wrap to the top */
+  v->qp = (int)v->qp + step < (int)lo ? lo
+                                      : clampu((uint32_t)((int)v->qp + step),
+                                               lo, rc->qp_max);
   v->qp_i = clampu(v->qp + v->e->qp_i_up, 1, 51);
 }
 
@@ -1128,6 +1140,19 @@ static const uint8_t jpeg_zigzag[64] = {
     12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+
+/* v3: a picture overran its output (the job failed, or filled the room and
+ * stopped there). The engine is reset, still locked, as at create; the
+ * pictures that follow are coarser, from an IDR, as the reference is gone.
+ * Measured on an XM530V200 (OpenIPC/majestic#466): a 1080p stream held at
+ * QP 16 on a dark scene overran every picture and, without this, stopped. */
+static void overran(struct xmv200_venc *v) {
+  uint32_t key = 0x10002;
+
+  ioctl(v->fd_hevc, HEVC_RESET, &key);
+  v->lift = v->lift + 6 > 51 ? 51 : v->lift + 6;
+  xmv200_venc_request_idr(v);
+}
 
 static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
                   uint8_t *out, int cap) {
@@ -1189,8 +1214,10 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
    * below it in the ring */
   uint32_t ref = idr ? lsz : v->recon, rec = idr ? 0 : (v->recon + rsz - band) % rsz;
   if (e->map == MAP_V3) {
-    const uint32_t q = idr ? v->qp_i : v->qp;
+    const uint32_t q = clampu((idr ? v->qp_i : v->qp) + v->lift, 1, 51);
 
+    if (idr && v->lift)
+      v->lift--;
     reg(v, 0x040, !idr);
     reg(v, 0x044, q);
     /* The engine picks each CU's QP itself, between +0x2A8 and +0x2AC; the
@@ -1315,11 +1342,23 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
   }
   if (ioctl(v->fd_hevc, e->job_cmd, job) < 0 ||
       ioctl(v->fd_hevc, e->wait_cmd, job) < 0) {
+    /* v3: a picture that overran its output leaves the engine stopped;
+     * reset it (as at create), still locked, and come back coarser, from
+     * an IDR (the reference is gone) */
+    if (e->map == MAP_V3)
+      overran(v);
+    ioctl(v->fd_hevc, HEVC_UNLOCK, 0);
+    return -1;
+  }
+  len = e->map == MAP_XM232 ? job[18] : job[11];
+  /* v3: a picture that filled its room stopped there, cut short */
+  if (e->map == MAP_V3 && len > 0 &&
+      (uint32_t)len >= ((v->stream.size - HDR_ROOM) & ~0x3fu)) {
+    overran(v);
     ioctl(v->fd_hevc, HEVC_UNLOCK, 0);
     return -1;
   }
   ioctl(v->fd_hevc, HEVC_UNLOCK, 0);
-  len = e->map == MAP_XM232 ? job[18] : job[11];
   if (e->map == MAP_XM232)
     v->jlen = job[26];
   if (len <= 0 || (uint32_t)len > v->stream.size - HDR_ROOM || n + len + 2 > cap)
