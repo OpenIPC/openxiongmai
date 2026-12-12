@@ -324,14 +324,22 @@ static void hdmi_timing(u32 dev)
  * +0x45280 on): the IT content flag set (PB3 bit 7), as this is a recorder's
  * screen, not TV video, and its checksum, which the set-up leaves at 0.
  * Without the flag a monitor may place a CEA mode by the standard's fixed
- * timing: a Dell P2217H cut the top of 1280x720.
+ * timing: a Dell P2217H cut the top of 1280x720. The video code is put
+ * right for the 25 and 30 Hz modes.
  */
-static void hdmi_avi_it(void)
+static void hdmi_avi_it(u32 sync)
 {
 	u32 o, sum = 0;
 
 	W(0x4527c, 6);
 	W(0x45298, R(0x45298) | 0x80);
+	/* the set-ups give 1080p25/30 and 720p30 the 60 Hz video codes */
+	if (sync == 0x5)
+		W(0x4529c, 33);
+	else if (sync == 0x6)
+		W(0x4529c, 34);
+	else if (sync == 0x9)
+		W(0x4529c, 62);
 	W(0x4528c, 0);
 	for (o = 0x45280; o <= 0x452c0; o += 4)
 		sum += R(o) & 0xff;
@@ -972,10 +980,21 @@ static int vo_set_pub_attr(const u32 *r)
 		W(0x57004, 21);
 		W(0x57008, 4);
 	}
+	if (intf & INTF_HDMI) {
+		/* mark the AVI InfoFrame's header unwritten: only the modes
+		 * that set HDMI up write it, and only those get the timing */
+		W(0x4527c, 6);
+		W(0x45280, 0);
+	}
 	vo_set_timing(dev, intf, sync, r);
 	if (intf & INTF_HDMI) {
-		hdmi_timing(dev);
-		hdmi_avi_it();
+		W(0x4527c, 6);
+		if (R(0x45280) == 0x82) {
+			hdmi_timing(dev);
+			hdmi_avi_it(sync);
+		} else {
+			W(0x45020, 0);
+		}
 	}
 	W(d + 0x10, r[4]);
 	W(d + 0x4018, 1);
