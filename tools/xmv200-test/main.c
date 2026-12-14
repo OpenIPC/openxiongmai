@@ -481,7 +481,9 @@ int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "encode")) {
     /* the recorded board: main 2304x2592 (two sensors spliced) on venc
      * channel 0, sub 640x720 on channel 1 */
-    static uint8_t buf[2 << 20];
+    /* the main stream's room (half its luma picture, 2.85 MiB) and the
+     * headers */
+    static uint8_t buf[4 << 20];
     struct xmv200_venc *e[2];
     FILE *out[2] = {fopen("/tmp/main.h265", "wb"), fopen("/tmp/sub.h265", "wb")};
     int n = argc > 2 ? atoi(argv[2]) : 30, got[2] = {0, 0};

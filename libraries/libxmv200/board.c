@@ -134,6 +134,21 @@ static const struct {
          .fps = 12},
     },
     {
+        /* XM530V200 IPG-X6C-WEQ with an SC2336P on one MIPI lane and an
+         * SC2336P on DVP, the DVP lens mounted turned (OpenIPC/majestic#466):
+         * as x2-wq2-pair, two cameras. What "auto" gives for that pair. */
+        "x6c-weq-dvp",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"SC2336P", 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {"SC2336P", 0, 0x32, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 4,
+         .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
+                    {640, 360, 2}},
+         .fps = 12},
+    },
+    {
         /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720 */
         "x6e-weq",
@@ -331,6 +346,21 @@ static const struct xmv200_sns *dvp_pair(const char *name, const char *family) {
   return NULL;
 }
 
+/* The MIPI lanes a tuning's receiver is set up for (0x30004008: 0x...44 on
+ * one, 0x...48 on two, in the SC2336 and SC2336P tunings), 0 where it does
+ * not say */
+static int tuning_lanes(const struct xmv200_sns_tuning *t) {
+  for (int i = 0; i < t->n_mipi; i++)
+    if (t->mipi[i].addr == 0x30004008)
+      switch (t->mipi[i].val & 0xc) {
+      case 0x4:
+        return 1;
+      case 0x8:
+        return 2;
+      }
+  return 0;
+}
+
 static const struct xmv200_sns *sensor_named(const char *name,
                                              const char *family) {
   for (int i = 0; i < xmv200_sns_n; i++)
@@ -380,15 +410,82 @@ static int mode_fits(const struct xmv200_sns *sn,
 }
 
 /* sn's sensor on its family in the layout's mode: the first tuning that
- * is, or NULL */
+ * is, or NULL. online 1 or 0: the first with the BPU online (0x4962 mode 0)
+ * or not, if there is one; -1: either. */
 static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
-                                        const struct xmv200_layout_sensor *ls) {
+                                        const struct xmv200_layout_sensor *ls,
+                                        int online) {
+  const struct xmv200_sns *any = NULL;
+
   for (int i = 0; sn && i < xmv200_sns_n; i++)
     if (!strcasecmp(xmv200_sns_tab[i].name, sn->name) &&
         !strcmp(xmv200_sns_tab[i].tuning->chip, sn->tuning->chip) &&
-        mode_fits(&xmv200_sns_tab[i], ls))
-      return &xmv200_sns_tab[i];
-  return NULL;
+        mode_fits(&xmv200_sns_tab[i], ls)) {
+      if (online < 0 ||
+          (xmv200_tuning_bpu(xmv200_sns_tab[i].tuning) == 0) == online)
+        return &xmv200_sns_tab[i];
+      if (!any)
+        any = &xmv200_sns_tab[i];
+    }
+  return any;
+}
+
+/* Whether the BPU runs online: on a chip that does so with little RAM
+ * (chip.c online_mb), as much as the camera has; -1 elsewhere. Only where
+ * the online store can make the layout's streams: one sensor (it takes VPSS
+ * group 0 alone, unspliced), no stream larger than its picture (it only
+ * scales down), and open_isp with open_vpss (vpss_isp_online) loaded. */
+static int bpu_online(const struct xmv200_sns *sn,
+                      const struct xmv200_layout *l) {
+  const struct xmv200_chip *cp = xmv200_chip_of(sn->tuning);
+  const struct xmv200_layout_sensor *ls = &l->sensor[0];
+  uint32_t ram = cp->online_mb ? xmv200_ram_mb() : 0;
+  uint32_t w = ls->width ? ls->width : sn->tuning->width & ~0xfu;
+  uint32_t h = ls->height ? ls->height : sn->tuning->height & ~0x7u;
+
+  if (!cp->online_mb)
+    return -1;
+  if (!ram || ram > cp->online_mb)
+    return 0;
+  if (l->n_sensors != 1 || access("/sys/module/open_isp", F_OK) ||
+      access("/sys/module/open_vpss", F_OK)) {
+    fprintf(stderr,
+            "libxmv200: %u MB of RAM, but the BPU online needs one sensor "
+            "and open_isp with open_vpss\n",
+            ram);
+    return 0;
+  }
+  for (int s = 0; s < l->n_streams; s++)
+    if (l->stream[s].width > w || l->stream[s].height > h) {
+      fprintf(stderr,
+              "libxmv200: %u MB of RAM, but stream %d (%ux%u) is larger than "
+              "%s's %ux%u, which only the offline BPU scales up\n",
+              ram, s, l->stream[s].width, l->stream[s].height, sn->name, w, h);
+      return 0;
+    }
+  return 1;
+}
+
+/* an online tuning standing in for another of the same sensor and mode
+ * where the RAM is short (bpu_online), not a mode of its own */
+static int online_alternate(const struct xmv200_sns *s) {
+  const struct xmv200_sns_drv *drv;
+  const struct xmv200_sns_mode *m;
+
+  if (xmv200_tuning_bpu(s->tuning) || !xmv200_chip_of(s->tuning)->online_mb)
+    return 0;
+  m = xmv200_sns_find(s->name, s->tuning, &drv);
+  for (int i = 0; i < xmv200_sns_n; i++) {
+    const struct xmv200_sns *o = &xmv200_sns_tab[i];
+    const struct xmv200_sns_drv *d2;
+
+    if (o != s && !strcasecmp(o->name, s->name) &&
+        !strcmp(o->tuning->chip, s->tuning->chip) &&
+        xmv200_tuning_bpu(o->tuning) &&
+        xmv200_sns_find(o->name, o->tuning, &d2) == m)
+      return 1;
+  }
+  return 0;
 }
 
 int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
@@ -401,7 +498,7 @@ int xmv200_sensor_modes(const char *chip, struct xmv200_sensor_mode *out,
     const struct xmv200_sns_drv *drv;
     const struct xmv200_sns_mode *m;
 
-    if (strcmp(s->tuning->chip, family))
+    if (strcmp(s->tuning->chip, family) || online_alternate(s))
       continue;
     m = xmv200_sns_find(s->name, s->tuning, &drv);
     if (k < n)
@@ -683,7 +780,11 @@ static int auto_layout(struct xmv200_layout *l) {
     const char *model = s[0]->name;
 
     sensor_clocks_off();
-    if (xmv200_board_layout("x2-wq2-pair", l))
+    /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; else the
+     * X2-WQ2's */
+    if (xmv200_board_layout(strcasecmp(model, "SC2336P") ? "x2-wq2-pair"
+                                                         : "x6c-weq-dvp",
+                            l))
       return -1;
     l->sensor[0].model = l->sensor[1].model = model;
     fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",
@@ -781,6 +882,14 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
               family);
       return -1;
     }
+    /* beside DVP there is one tuning a sensor, on the lanes it is for */
+    if (n_dvp && ls->lanes && tuning_lanes(sn->tuning) &&
+        ls->lanes != tuning_lanes(sn->tuning)) {
+      fprintf(stderr,
+              "libxmv200: sensor %d: %s beside DVP is on %d lanes, not %d\n",
+              c, sn->name, tuning_lanes(sn->tuning), ls->lanes);
+      return -1;
+    }
     /* a sensor whose mode the layout leaves open: with several, the chip's
      * default (the XM535D2's two lanes frame-synced, as its X9-WE2Q);
      * alone, not synced, if there is such a tuning */
@@ -789,15 +898,16 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     const char *chip = l->chip ? l->chip : xmv200_chip_name();
 
     const struct xmv200_model *mdl = xmv200_model_of(chip);
+    int online = n_dvp ? -1 : bpu_online(sn, l);
 
     if (!n_dvp && !ls->hdr && !ls->sync && !ls->lanes) {
       if (mdl->multi_sync && l->n_sensors > 1)
         pref.sync = mdl->multi_sync, pref.lanes = mdl->multi_lanes;
       else if (l->n_sensors == 1)
         pref.sync = -1;
-      found = in_mode(sn, &pref);
+      found = in_mode(sn, &pref, online);
     }
-    if (!(sn = found ? found : n_dvp ? sn : in_mode(sn, ls))) {
+    if (!(sn = found ? found : n_dvp ? sn : in_mode(sn, ls, online))) {
       fprintf(stderr,
               "libxmv200: sensor %d: no %s tuning with hdr %d sync %d lanes "
               "%d\n",
@@ -808,6 +918,13 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
       fprintf(stderr, "libxmv200: the sensors have to be of one kind\n");
       return -1;
     }
+    if (online > 0 && !t && xmv200_tuning_bpu(sn->tuning) < 2)
+      fprintf(stderr,
+              xmv200_tuning_bpu(sn->tuning)
+                  ? "libxmv200: %u MB of RAM, but %s has no online tuning: "
+                    "the BPU offline\n"
+                  : "libxmv200: %u MB of RAM: %s with the BPU online\n",
+              xmv200_ram_mb(), sn->name);
     t = sn->tuning;
     model = sn->name;
     b->isp.sensor[c] =
@@ -1097,6 +1214,10 @@ static int layout_start(const struct xmv200_layout *l,
     }
     np = 0;
   }
+  /* the BPU online where RAM is short (chip.c online_mb): two buffers a
+   * stream, as the vendor's vi.ko pipeline has */
+  int two = chip->online_mb && !xmv200_tuning_bpu(b->isp.tuning);
+
   for (int s = 0; !chip->vi_mu && s < b->n_streams; s++) {
     uint32_t size = b->stream[s].width * b->stream[s].height *
                     popcount(b->stream[s].groups) * 3 / 2;
@@ -1105,10 +1226,13 @@ static int layout_start(const struct xmv200_layout *l,
      * the best fit), and a faster sensor's would take them all; 8 MP ones
      * two in all, one filled while the other is read */
     pools[np++] = (struct xmv200_vb_pool){
-        size, size >= VB_BIG ? 2 : chip->vb_count + (size < 0x100000 ? 2 : 0)};
+        size, size >= VB_BIG || two
+                  ? 2
+                  : chip->vb_count + (size < 0x100000 ? 2 : 0)};
   }
-  /* the BPU's picture: the width rounded up (SC5239AI's 2600 takes 2608) */
-  if (chip->isp_pool) {
+  /* the BPU's picture: the width rounded up (SC5239AI's 2600 takes 2608);
+   * online, the BPU's output goes straight to VPSS */
+  if (chip->isp_pool && xmv200_tuning_bpu(b->isp.tuning) == 1) {
     uint32_t size = ((b->isp.tuning->width + 15) & ~15u) *
                     ((b->isp.tuning->height + 15) & ~15u) * 3 / 2;
 

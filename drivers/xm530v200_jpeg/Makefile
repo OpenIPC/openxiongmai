@@ -8,6 +8,10 @@ open_jpeg-objs := xm530v200_jpeg.o
 ifeq ($(JPEG_CHIP),xm8521dv200)
 ccflags-y += -DJPEG_XM8521DV200
 endif
+# JPEG_CHIP=xm8536e: the XM8536E NVR's xm_jpeg.ko (its registers, /dev/xm_jpeg)
+ifeq ($(JPEG_CHIP),xm8536e)
+ccflags-y += -DJPEG_XM8536E
+endif
 else
 KDIR ?= $(HOME)/projects/cameras/sdk/XM530/os/kernel/linux-xm530
 

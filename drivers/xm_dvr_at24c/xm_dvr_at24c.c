@@ -6,6 +6,7 @@
  *
  * The bus is bit-banged on the pins given as SCL and SDA (default 166 and
  * 167; the loaders pass 78/64 on the XM8520D, 131/130 on the XM8521DV200).
+ * The XM8536D NVR's at24c.ko is this one with 166/167 built in.
  * A pin's register is 0x10020000 + 4 * pin: 0x1000 lets the line go (and
  * reads it, at bit 13), 0x400 pulls it low. Every edge waits 1 us; a byte
  * goes out or comes in with interrupts off, as theirs. A byte sent without

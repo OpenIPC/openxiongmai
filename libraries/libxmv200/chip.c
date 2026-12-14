@@ -44,6 +44,7 @@ static const struct xmv200_chip chips[] = {
         .vi_sync2 = 1,
         .hevc_reset = 0x10002,
         .isp_pool = 1,
+        .online_mb = 64,
         .vb_count = 3,
         .rx = 0x4000,
         .vicu = 0x40000,
@@ -151,9 +152,13 @@ static const struct xmv200_chip chips[] = {
     },
 };
 
+int xmv200_tuning_bpu(const struct xmv200_sns_tuning *t) {
+  return t->comm[2] & 0xff;
+}
+
 const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t) {
-  /* an XM535D1/D2 tuning with the BPU online (0x4962 word 2's low byte 0) */
-  if (t->chip && !strcmp(t->chip, "xm535") && !(t->comm[2] & 0xff))
+  /* an XM535D1/D2 tuning with the BPU online */
+  if (t->chip && !strcmp(t->chip, "xm535") && !xmv200_tuning_bpu(t))
     return &chips[3];
   for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++)
     if (t->chip && !strcmp(t->chip, chips[i].name))

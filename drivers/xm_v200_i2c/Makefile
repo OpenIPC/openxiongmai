@@ -18,6 +18,10 @@ endif
 ifeq ($(I2C_CHIP),xm8520d)
 ccflags-y += -DI2C_CHIP_XM8520D
 endif
+# the XM8536D NVR's: the XM8520D's without the pin mux at open
+ifeq ($(I2C_CHIP),xm8536d)
+ccflags-y += -DI2C_CHIP_XM8520D -DI2C_CHIP_XM8536D
+endif
 ifeq ($(I2C_CHIP),xm8521dv200)
 ccflags-y += -DI2C_CHIP_XM8521DV200
 endif
