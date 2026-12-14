@@ -112,6 +112,10 @@
 struct chip {
   const char *name;
   uint32_t ctrl1[2], ctrl3[2], ctrl4[2], mvc;
+  /* ctrl1, ctrl3 and ctrl4's skip penalty come from the vendor's per-QP
+   * tables each frame (mode_favours()), the constants above being only
+   * what they were at the QP they were captured at */
+  int per_qp;
   uint32_t ext[2][6]; /* 0x180-0x194 */
   uint32_t r1b8[2], r1bc, r1c0;
   uint32_t strm_size; /* fits the vendor's stream buffer on XM510 */
@@ -126,6 +130,7 @@ static const struct chip chip_xm530 = {
     {0x00009c28, 0x0000c433},
     {0x2d000087, 0x33000087},
     0x80002000,
+    1,
     {{0x00000003, 0x606a707a, 0x4148545a, 0x10112131, 0x11111100, 0x11111100},
      {0x00000003, 0x606a707a, 0x4148545a, 0x10112131, 0x11111100,
       0x11111100}},
@@ -142,6 +147,7 @@ static const struct chip chip_xm510 = {
     {0x00013851, 0x00013851},
     {0x400000aa, 0x400000aa},
     0x00002000,
+    0,
     {{0xa87088e8, 0xc8081070, 0x070b0b01, 0x800cba98, 0x76543210, 0},
      {0x6098ff28, 0x08406040, 0x070bff06, 0x800cba98, 0x76543210, 0}},
     {0, 0},
@@ -171,9 +177,16 @@ struct xmvenc {
  * following P frames pay back over about a second. A frame's size
  * roughly halves for every 6 QP steps, so a P frame's QP moves by
  * 6*log2(actual/wanted), damped and capped at 2 per frame. IDR frames
- * aim at IDR_WEIGHT P budgets with a QP of their own, when there are P
- * frames to pay that back; with every frame an IDR (gop 1), they follow
- * the buffer the way P frames do.
+ * aim at about a third of their GOP's bits (IDR_GOP_SHARE, at least
+ * IDR_WEIGHT P budgets) with a QP of their own, when there are P frames
+ * to pay that back; with every frame an IDR (gop 1), they follow the
+ * buffer the way P frames do. P frames stay IP_QP_OFFSET above the IDR,
+ * even with bits to spare: a sharp keyframe that the P frames mostly skip
+ * over holds still, where P frames at the IDR's QP code the sensor's
+ * noise afresh every frame and the flat parts of the picture shimmer
+ * (OpenIPC/majestic#473). The vendor's library runs both, measured on
+ * identical frames through tools/vi-inject: its keyframes 2 (light noise)
+ * to 10 (heavy) QP under its P frames.
  *
  * In VBR the buffer never goes below zero: bits a frame did not use are
  * not banked for later ones. Banked, a long still scene ran up a credit
@@ -183,6 +196,8 @@ struct xmvenc {
  * makes them instead of growing to fill the budget.
  */
 #define IDR_WEIGHT 4.0
+#define IDR_GOP_SHARE 0.35
+#define IP_QP_OFFSET 3
 
 struct rc {
   int on, qp_i, qp_p, qmin, qmax, gop, vbr;
@@ -702,7 +717,8 @@ static void rc_update(struct rc *rc, int idr, uint32_t bits) {
   if (rc->vbr && rc->buffer < 0)
     rc->buffer = 0;
   if (idr && rc->gop > 1) {
-    double d = 6 * log2(bits / (rc->budget * IDR_WEIGHT));
+    double w = rc->gop * IDR_GOP_SHARE;
+    double d = 6 * log2(bits / (rc->budget * (w > IDR_WEIGHT ? w : IDR_WEIGHT)));
 
     rc->qp_i = clampi(rc->qp_i + clampi((int)lround(d / 2), -3, 3), rc->qmin,
                       rc->qmax);
@@ -715,6 +731,9 @@ static void rc_update(struct rc *rc, int idr, uint32_t bits) {
   /* keep IDR frames at least as good as P frames */
   if (rc->gop > 1 && rc->qp_i > rc->qp_p)
     rc->qp_i = rc->qp_p;
+  /* and the P frames coarser than it */
+  if (rc->gop > 1 && rc->qp_p < rc->qp_i + IP_QP_OFFSET)
+    rc->qp_p = clampi(rc->qp_i + IP_QP_OFFSET, rc->qmin, rc->qmax);
 }
 
 /* MMZ block for a channel: xmvenc_<what> for channel 0, as the earlier
@@ -934,6 +953,57 @@ static void program_jpeg(struct xmvenc_chn *chn, uint32_t in_y, uint32_t in_c,
   }
 }
 
+/* The vendor's mode decision biases by QP, from its libh264
+ * (H264CodeFrame.o: h264Intra16FavorADD2, h264SkipSadPenaltyADD,
+ * h264DiffMvPenalty, h264DiffMvPenalty4p; encasiccontroller.o:
+ * h264PrevModeFavorADD), Hantro's tables as the vendor ships them. It
+ * writes them each frame from the frame's QP -- read back from its
+ * registers on an XM530 at QP 41-43, field for field -- where this library
+ * wrote the values of QP 26 (IDR) and 28 (P) whatever the QP: at a QP the
+ * bitrate holds high, intra blocks then won in still P frames, and flat
+ * areas flickered blocky (OpenIPC/majestic#473). */
+static const uint16_t intra16_favor[52] = {
+    109, 112, 115, 119, 122, 126, 129, 133, 137, 141, 145, 149, 154,
+    158, 163, 168, 173, 178, 183, 189, 194, 200, 207, 213, 220, 227,
+    235, 243, 252, 262, 273, 285, 299, 315, 334, 356, 383, 416, 456,
+    507, 570, 650, 753, 885, 1055, 1274, 1559, 1930, 2412, 3041, 3863,
+    4937};
+static const uint8_t prev_mode_favor[52] = {
+    9,   9,   10,  11,  11,  12,  13,  14,  15,  16,  18,  19,  20,
+    22,  23,  25,  27,  29,  31,  33,  35,  38,  40,  43,  47,  50,
+    53,  57,  61,  66,  70,  75,  81,  86,  92,  99,  106, 113, 121,
+    129, 138, 147, 157, 167, 178, 190, 202, 215, 228, 242, 255, 255};
+static const uint8_t skip_sad_penalty[52] = {
+    255, 241, 227, 215, 203, 191, 181, 170, 161, 152, 143, 135, 128,
+    121, 114, 108, 102, 96,  90,  85,  81,  76,  72,  68,  64,  60,
+    57,  54,  51,  48,  45,  43,  40,  38,  36,  34,  32,  30,  29,
+    27,  25,  24,  23,  21,  20,  19,  18,  17,  16,  15,  14,  14};
+static const uint16_t diff_mv_penalty[52] = {
+    2,   2,   3,   3,   3,   4,   4,   4,   5,   6,   6,   7,   8,
+    9,   10,  11,  13,  14,  16,  18,  20,  23,  26,  29,  32,  36,
+    40,  45,  51,  57,  64,  72,  81,  91,  102, 114, 128, 144, 161,
+    181, 203, 228, 256, 287, 323, 362, 406, 456, 512, 575, 645, 724};
+static const uint16_t diff_mv_penalty_4p[52] = {
+    2,   2,   2,   3,   3,   3,   4,   4,   5,   5,   6,   7,   8,
+    9,   10,  11,  12,  14,  16,  17,  20,  22,  25,  28,  31,  35,
+    39,  44,  49,  55,  62,  70,  78,  88,  98,  110, 124, 139, 156,
+    175, 197, 221, 248, 278, 312, 351, 394, 442, 496, 557, 625, 701};
+
+static int clamp_qp(int qp) { return qp < 10 ? 10 : qp > 51 ? 51 : qp; }
+
+/* 0x044: the previous-mode favour [23:16], indexed QP+10 for an IDR and
+ * QP+11 for a P frame, and the intra 16x16 favour [15:0], QP and QP+3 */
+static uint32_t mode_favours(int qp, int idr) {
+  return (uint32_t)prev_mode_favor[clamp_qp(qp + (idr ? 10 : 11))] << 16 |
+         intra16_favor[clamp_qp(idr ? qp : qp + 3)];
+}
+
+/* 0x04c: the quarter-pel [19:10] and the whole MV difference penalties */
+static uint32_t mv_penalties(int qp) {
+  qp = clamp_qp(qp);
+  return (uint32_t)diff_mv_penalty_4p[qp] << 10 | diff_mv_penalty[qp];
+}
+
 static void program_h264(struct xmvenc_chn *chn, uint32_t in_y, uint32_t in_c,
                          uint32_t out, uint32_t limit, int idr, int qp) {
   volatile uint32_t *regs = chn->enc->regs;
@@ -961,13 +1031,18 @@ static void program_h264(struct xmvenc_chn *chn, uint32_t in_y, uint32_t in_c,
   W(REG_ENC_CTRL0,
     ((uint32_t)chn->attr.qp << 26) | (chn->idr_pic_id << 1));
   /* 8290: per-frame-type constant, vendor values */
-  W(REG_ENC_CTRL1, chip->ctrl1[!idr]);
+  W(REG_ENC_CTRL1, chip->per_qp ? mode_favours(qp, idr) : chip->ctrl1[!idr]);
   /* deblocking mode as vendor, quarter-pel MV off, CABAC with
    * cabac_init_idc 0 or CAVLC, and (8290) frame_num */
   W(REG_ENC_CTRL2, 0xc0400000 | (cabac << 18) | chn->frame_num);
   /* MV penalties and skip/inter favour, vendor values per frame type */
-  W(REG_ENC_CTRL3, chip->ctrl3[!idr]);
-  W(REG_ENC_CTRL4, chip->ctrl4[!idr]);
+  W(REG_ENC_CTRL3, chip->per_qp ? mv_penalties(qp) : chip->ctrl3[!idr]);
+  /* the skip penalty [31:24] for P frames; IDR has no skip, and the inter
+   * favour [15:0] is the vendor's constant either way */
+  W(REG_ENC_CTRL4, chip->per_qp && !idr
+                       ? (uint32_t)skip_sad_penalty[clamp_qp(qp)] << 24 |
+                             (chip->ctrl4[1] & 0xffffff)
+                       : chip->ctrl4[!idr]);
   W(REG_STR_HDR_REM_MSB, 0);
   W(REG_STR_HDR_REM_LSB, 0);
   /* in 8-byte units, as MPP's VEPU1 HAL */
