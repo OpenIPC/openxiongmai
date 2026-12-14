@@ -2570,7 +2570,11 @@ static XM_S32 ispSampleMain() {
 #else
     case P1536_:
       stAttr.stDestSize.u32Width = 2304;
-      stAttr.stDestSize.u32Height = 1296;
+      /* SC4236's 4M request keeps the 3M clocks with a 1448-line window
+       * (GetIspWndRect()): its picture is 1440 lines, not squeezed into
+       * 1296 */
+      stAttr.stDestSize.u32Height =
+          stAttr.stCapRect.u32Height >= 1440 ? 1440 : 1296;
       break;
 #endif
     case P960_:
