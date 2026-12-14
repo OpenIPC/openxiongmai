@@ -100,6 +100,8 @@ extern int mmz_get_addr(const char *name, u32 *size, u32 *phys);
 #define VI_IOC_INIT _IO('V', 6)
 #define VI_IOC_SET_RATE _IOW('V', 7, struct vi_mode)
 #define VI_IOC_SET_MODE _IOW('V', 8, struct vi_mode)
+/* Test frames in place of the captured ones: see vi_inject() */
+#define VI_IOC_INJECT _IOW('V', 9, struct vi_inject)
 
 #define VI_MODE_BIND 2
 #define VI_BIND_DESTS 2 /* bind val: REG_BIND_IDX0 or REG_BIND_IDX1 */
@@ -120,6 +122,12 @@ struct vi_chn_attr {
 
 struct vi_mode {
 	u32 way, mode, val;
+};
+
+/* count frames of the way's size, NV12, back to back from phys (in MMZ);
+ * count 0 stops */
+struct vi_inject {
+	u32 way, phys, count;
 };
 
 struct vi_frame {
@@ -153,6 +161,9 @@ struct vi_way {
 	bool irq_en, store_en;
 	struct timeval last_irq;
 	u32 frame_us;
+	/* injected test frames: inj_count of them from inj_phys, the next
+	 * handed out being inj_next (before wq: VI init clears them) */
+	u32 inj_phys, inj_count, inj_next;
 	wait_queue_head_t wq;
 };
 
@@ -296,6 +307,7 @@ static int vi_set_chn(u32 way, u32 w, u32 h)
 	}
 	v = &ways[way];
 	frame = w * h + w * h / 2;
+	v->inj_count = 0; /* test frames of the old size */
 	snprintf(name, sizeof(name), "vi_way[%u]", way);
 
 	spin_lock_irqsave(&vi_lock, flags);
@@ -470,6 +482,13 @@ static int vi_take_frame(struct vi_frame *f, struct file *owner, bool nonblock)
 	memmove(v->ready, v->ready + 1, v->nready);
 	f->phys_y = v->buf[k].phys_y;
 	f->phys_c = v->buf[k].phys_c;
+	if (v->inj_count) {
+		/* the captured frame paces the way and is held and released
+		 * as ever; its consumer reads the next test frame instead */
+		f->phys_y = v->inj_phys + v->inj_next * (v->w * v->h * 3 / 2);
+		f->phys_c = f->phys_y + v->w * v->h;
+		v->inj_next = (v->inj_next + 1) % v->inj_count;
+	}
 	f->w = v->w;
 	f->h = v->h;
 	f->pts = v->buf[k].pts;
@@ -485,6 +504,30 @@ int vi_get_frame(struct vi_frame *f)
 	return vi_take_frame(f, NULL, false);
 }
 EXPORT_SYMBOL(vi_get_frame);
+
+/* A lab hook: every frame the way hands out (to /dev/vi and to the kernel's
+ * vi_get_frame alike) reads one of count test frames from phys instead, in
+ * turn, so the encoders can be compared on identical, known pictures. The
+ * caller owns the block; a new size or VI init stops it. */
+static int vi_inject(const struct vi_inject *in)
+{
+	struct vi_way *v;
+	unsigned long flags;
+
+	if (in->way >= VI_WAYS)
+		return -EINVAL;
+	v = &ways[in->way];
+	if (in->count && (!v->w || !v->h || in->phys < 0x80000000u))
+		return -EINVAL;
+	spin_lock_irqsave(&vi_lock, flags);
+	v->inj_phys = in->phys;
+	v->inj_count = in->count;
+	v->inj_next = 0;
+	spin_unlock_irqrestore(&vi_lock, flags);
+	pr_info("VI: way %u %s\n", in->way,
+		in->count ? "takes injected test frames" : "back to capture");
+	return 0;
+}
 
 /* Give buffer k of the way back to the hardware; vi_lock held */
 static void vi_put_buf(u32 way, u32 k)
@@ -612,6 +655,7 @@ static long vi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		struct vi_chn_attr chn;
 		struct vi_frame frame;
 		struct vi_mode mode;
+		struct vi_inject inject;
 		u32 way;
 	} a;
 	int ret;
@@ -672,6 +716,8 @@ static long vi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		ret = vi_set_mode(&a.mode, false);
 		mutex_unlock(&vi_cfg_lock);
 		return ret;
+	case VI_IOC_INJECT:
+		return vi_inject(&a.inject);
 	default:
 		pr_err("vi_ioctl: cmd error\n");
 		return 0;
@@ -697,6 +743,10 @@ static int vi_seq_show(struct seq_file *s, void *unused)
 			   v->store_en ? "Y" : "N", v->rate, v->mask,
 			   v->frame_us, v->recv, v->sent, v->dropped, v->held);
 	}
+	for (i = 0; i < VI_WAYS; i++)
+		if (ways[i].inj_count)
+			seq_printf(s, "\nWay %d: %u injected test frames at %08x\n",
+				   i, ways[i].inj_count, ways[i].inj_phys);
 	return 0;
 }
 
