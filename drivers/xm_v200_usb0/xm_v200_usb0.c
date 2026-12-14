@@ -134,6 +134,30 @@ static int dvr_phy(u32 phy)
 	iounmap(sys);
 	return 0;
 }
+
+/*
+ * A controller's VBUS-valid override (GOTGCTL bits 2 and 3). On the
+ * NBD88X09S-KL (XM8536D) the UTMI PHY never reports VBUS valid, so 100 ms
+ * after a port is powered the core drops the power itself and latches
+ * "overcurrent changed", with or without a device; nothing enumerates.
+ * dwc2's core reset at probe keeps these bits.
+ */
+#define GOTGCTL			0x000
+#define GOTGCTL_VBVALOEN	BIT(2)
+#define GOTGCTL_VBVALOVAL	BIT(3)
+
+static int dvr_vbus_valid(u32 ctrl_base)
+{
+	void __iomem *ctrl;
+
+	ctrl = ioremap(ctrl_base, 0x1000);
+	if (!ctrl)
+		return -ENOMEM;
+	writel(readl(ctrl + GOTGCTL) | GOTGCTL_VBVALOEN | GOTGCTL_VBVALOVAL,
+	       ctrl + GOTGCTL);
+	iounmap(ctrl);
+	return 0;
+}
 #else
 /* a port's PHY: its control at sys + phy, its block at ctrl_base */
 static int dvr_phy(u32 phy, u32 ctrl_base)
@@ -168,6 +192,10 @@ static int __init xm_usb0_load(void)
 	ret = dvr_phy(0x114);
 	if (!ret)
 		ret = dvr_phy(0x140);
+	if (!ret)
+		ret = dvr_vbus_valid(0x50300000);
+	if (!ret)
+		ret = dvr_vbus_valid(0x50400000);
 #else
 	ret = dvr_phy(0x108, 0x100e0000);
 	if (!ret)
