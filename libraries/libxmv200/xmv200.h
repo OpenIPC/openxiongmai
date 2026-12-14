@@ -41,6 +41,10 @@ int xmv200_mmz_alloc(struct xmv200_buf *b, const char *name, uint32_t size,
 /* unmaps a block and gives it back (the V200 series' list allocator frees
  * it; a block from before the last reset is only unmapped) */
 void xmv200_mmz_free(struct xmv200_buf *b);
+/* The camera's RAM in MB: the top of the MMZ, which the module loader puts
+ * at the end of RAM (U-Boot's totalmem); 0 where mmz.ko does not show its
+ * zone. Linux's own share (/proc/meminfo) is only what mem= leaves it. */
+uint32_t xmv200_ram_mb(void);
 /* A block allocated cached: writes back and drops the CPU's cache lines of
  * [off, off + len), so a device reads what the CPU wrote there and the CPU
  * then reads what the device writes (open_mmz's flush; -1 where mmz.ko has

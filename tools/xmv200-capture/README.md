@@ -99,6 +99,23 @@ Its `isp.ko` commands carry no size, so `CAP_ISZ` lists them from the module's `
 
 A tuning holds the mode, not the board: the program is channel 0's, and libxmv200 builds what depends on the layout from the board's description. That covers the channel index and input, the receiver, the VI device and the windows.
 
+## The BPU online (64 MB products)
+
+The XM530V200's 64 MB products load `vi.ko` instead of `vpss.ko`, and their `isp` daemon starts the BPU online (0x4962 word 2 `0x10100`). Their firmware gives the `<sensor>_online` tunings libxmv200 takes where RAM is that short. Run them with `RAM=64M`, on a qemu-bench with the second SDHCI (their `loadpublic` loads `sdio1_sd.ko`, which waits for it) and the online store's interrupt (SPI 36), `CAP_NCH=1` and `CAP_MMAP`. Their handlers:
+
+| firmware (`isp.ko`) | isp | vi | vb | hevc | mmz | sys | venc | `CAP_MMAP` |
+|---|---|---|---|---|---|---|---|---|
+| 85X40 V5.00.R02.20230704, X3-WR-BL V5.00.R02.20230826 | 0xbf025000+0x584 | 0xbf03f000+0x261c | 0xbf00a000+0x814 | 0xbf05f000+0x500 | 0xbf005000+0xb44 | 0xbf00f000+0x94 | 0xbf058000+0x2fc | 0xbf025000+0x3a4 |
+
+The X2-WQ, X2-WQ-M and X2-WR firmware (2022 and early 2023) has an older `isp.ko`, whose 0x4962 is laid out one byte further on: its captures don't fit `open_isp`. The daemon doesn't name the sensor on the console, so name the tuning from the chip ID (`sensors_xm530v200.list`) and keep it only where its sensor runs are its driver's (`make -C ../xmv200-sns check`; a busy host can let the AE write more runs before the snapshot: capture again). The 2023 daemons' SC223A, SC2336 and SC2336P tables are not the drivers' (1088 and 1086 lines), and their SC1346 and SC1A4T runs differ: those sensors' online tunings are their offline ones made online by `derive_online.py`, which writes the four differences every captured pair shows:
+
+```sh
+./derive_online.py ../../libraries/libxmv200/sns_sc2336_tuning.c sc2336_online \
+    > ../../libraries/libxmv200/sns_sc2336_online_tuning.c
+```
+
+`gen_all.sh` makes both: a capture directory `<id>.online` gives `sns_<sensor>_online_tuning.c`, named from `<id>`'s capture's console, and the sensors in `derive_online.list` without such a capture get theirs from `derive_online.py`.
+
 ## Other modes
 
 A stock firmware runs its sensor in the mode its product settings choose (`/mnt/custom/CustomConfig/Isp.json`). To capture another mode, `isp_json.py` makes an image with those settings changed:
@@ -117,6 +134,16 @@ Name the tuning after its mode (`sc2336_2lane`, `sc2336_xm535_nosync`). The regi
 ./isp_json.py stock.bin nolane.bin -MipiAttr
 IMAGE=nolane.bin ./capture.sh cb3a captures/nolane_cb3a
 ./gen_tuning.py captures/nolane_cb3a/merged.trace ... sc2336_2lane
+```
+
+## A pair no capture has
+
+A MIPI sensor beside a DVP one takes a tuning captured that way (`sns_dvp_pairs.c`): its receiver is set up for the pair and its ISP program differs from the sensor's own. Where only another sensor's pair was captured, `derive_pair.py` makes one from it and the sensor's own tuning: the pair's ISP side, and the sensor's register runs and receiver lanes (`0x30004008`). The IPG-X6C-WEQ's SC2336P on one MIPI lane beside a DVP one is the X2-WQ2's pair (an SC2336 on two lanes) with `sns_sc2336p_tuning.c`'s runs and lanes:
+
+```sh
+./derive_pair.py ../../libraries/libxmv200/sns_sc2336_x2wq2_tuning.c \
+    ../../libraries/libxmv200/sns_sc2336p_tuning.c sc2336p_dvp_pair \
+    > ../../libraries/libxmv200/sns_sc2336p_dvp_pair_tuning.c
 ```
 
 None of this is read at run time. The streamer picks the mode in its layout (`hdr`, `sync`, `lanes` in `struct xmv200_layout_sensor`), and `xmv200_sensor_modes()` lists the modes there are tunings for.
