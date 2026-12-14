@@ -1256,6 +1256,35 @@ static void GetProductInfo() {
     stSnsAttr.u8InputMode = stComboDevAttr.input_mode;
     cmos_set_sns_attr(&stSnsAttr);
     break;
+  case SENSOR_CHIP_SC223A:
+    /* the vendor's: 2-lane 10-bit MIPI, 1928 x 1088 of 2640 x 1125 (25 fps)
+     * at 74.25M, the sensor at 27M */
+    gstProductInfo.u8StdType =
+        (gstParamIn.u8Vstd == VSTDNULL) ? PALS : gstParamIn.u8Vstd;
+    gstProductInfo.u8RsltType = P1080_;
+    gstProductInfo.bHsyncRecEn = XM_TRUE;
+    gu8PclkEdge = 0;
+    gstProductInfo.SnsBwide = SENSBWIDE_10BIT;
+    gstProductInfo.u8SensorClk = SENSORCLK_27M;
+    gstProductInfo.SnsConnect = SENSCONT_MIPI;
+    stComboDevAttr.input_mode = gstProductInfo.SnsConnect;
+    stComboDevAttr.mipi_attr.MipiCtrl = 0x001400b8;
+    stComboDevAttr.mipi_attr.lane = MIPI_2LANE;
+    stComboDevAttr.mipi_attr.depth = MIPI_10BIT;
+    stComboDevAttr.mipi_attr.snsAllPixs = 2640;
+    stComboDevAttr.mipi_attr.snsAllLine = 1125;
+    stComboDevAttr.mipi_attr.snsActiveLine = 1088;
+    stComboDevAttr.mipi_attr.snsActivePixs = 1928;
+    stComboDevAttr.mipi_attr.bMpDvpclk = 74250000;
+    stComboDevAttr.mipi_attr.bAllPixs = stComboDevAttr.mipi_attr.snsAllPixs;
+    stComboDevAttr.mipi_attr.snsMpOutclk =
+        stComboDevAttr.mipi_attr.bMpDvpclk * au8Bit[gstProductInfo.SnsBwide] /
+        (1 << stComboDevAttr.mipi_attr.lane) / 2;
+    stComboDevAttr.mipi_attr.delay = 0x01010101;
+    cmos_get_sns_attr(&stSnsAttr);
+    stSnsAttr.u8InputMode = stComboDevAttr.input_mode;
+    cmos_set_sns_attr(&stSnsAttr);
+    break;
   case SENSOR_CHIP_IMX323:
   case SENSOR_CHIP_SC2235:
     gstProductInfo.u8RsltType = P1080_;
@@ -2255,6 +2284,15 @@ static XM_S32 GetIspWndRect(XM_U8 u8Fps, RECT_S *pstRect) {
     pstRect->s32Y = 1;
     pstRect->u32Height = 1080;
     pstRect->u32Width = 1920;
+    break;
+  case SENSOR_CHIP_SC223A:
+    /* The vendor's window is 1926 x 1088 at 3,2, two lines past the 1088
+     * the sensor sends; majestic streams the whole window. Same start, so
+     * the Bayer phase is the vendor's, and exactly 1080p. */
+    pstRect->s32X = 3;
+    pstRect->s32Y = 2;
+    pstRect->u32Width = 1920;
+    pstRect->u32Height = 1080;
     break;
   case SENSOR_CHIP_SC2235E:
     pstRect->s32X = 1;

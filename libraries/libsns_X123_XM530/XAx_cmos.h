@@ -211,3 +211,9 @@ XM_S32
 cmos_init_sensor_exp_function_q03(ISP_SENSOR_EXP_FUNC_S *pstSensorExpFunc);
 XM_S32 cmos_init_ae_exp_function_q03(AE_SENSOR_EXP_FUNC_S *pstExpFuncs);
 XM_S32 cmos_init_awb_exp_function_q03(AWB_SENSOR_EXP_FUNC_S *pstExpFuncs);
+
+XM_U32 sensor_getlist_sc223a(XM_U16 *pu16Num);
+XM_S32
+cmos_init_sensor_exp_function_sc223a(ISP_SENSOR_EXP_FUNC_S *pstSensorExpFunc);
+XM_S32 cmos_init_ae_exp_function_sc223a(AE_SENSOR_EXP_FUNC_S *pstExpFuncs);
+XM_S32 cmos_init_awb_exp_function_sc223a(AWB_SENSOR_EXP_FUNC_S *pstExpFuncs);
