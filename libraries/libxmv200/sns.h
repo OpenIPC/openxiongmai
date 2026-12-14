@@ -42,6 +42,9 @@ struct xmv200_sns_attr {
    * channel's sensor the master, 0 a slave (Isp.json SensorSync); and
    * SensorSyncMode, its low nibble the slaves' EFSYNC timing */
   uint32_t sync_roles, sync_cfg;
+  /* DVP: a vertical flip moves the Bayer pattern a row, so the window
+   * starts a line lower (measured on XM530V200's SC2336 and SC2336P) */
+  int flip_row;
 };
 
 struct xmv200_sns_mode {
@@ -100,6 +103,10 @@ struct xmv200_sns_drv {
   void (*dgain_calc)(uint32_t gain, uint32_t *reg, uint32_t *real);
   void (*set_gain)(const struct xmv200_sns_dev *d, uint32_t again_idx,
                    uint32_t dgain_reg);
+  /* how many steps of the analog gain set_gain held back below again_idx
+   * (each a doubling: the SC2336's temperature cap), 0 for none; NULL: it
+   * writes what it is given */
+  uint32_t (*again_held)(const struct xmv200_sns_dev *d, uint32_t again_idx);
   void (*set_flip)(const struct xmv200_sns_dev *d, int mirror, int flip);
   /* sensors other than SmartSens: whether one answers at addr as this
    * sensor, as the vendor's libsns probes it, and the addresses it probes

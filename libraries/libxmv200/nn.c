@@ -34,9 +34,11 @@
 #define NN_QUERY 0xc0046301  /* {wait, handle, done} */
 #define NN_DROP 0xc0046302
 
-#define MAX_NODES 128
+/* lpr-world-v2-rec.dpu (OpenIPC/xmdpu-models v2) has 215 layers in 38
+ * segments; a layer is about 300 bytes here */
+#define MAX_NODES 256
 #define MAX_IN_C 512 /* the input's channels */
-#define MAX_SEGS 32
+#define MAX_SEGS 64
 #define MAX_IN 2
 #define ABSENT 0x7fff
 
@@ -338,7 +340,9 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
     g->dpu = r_u32(&r) == 1;
     g->n = (int)r_u32(&r);
     g->first = nn->n_node;
-    if (g->n < 1 || nn->n_node + g->n > MAX_NODES)
+    /* an accelerator segment's layers are counted in 8 bits of the command
+     * that runs it (run_segment) */
+    if (g->n < 1 || nn->n_node + g->n > MAX_NODES || (g->dpu && g->n > 255))
       return -1;
     nn->n_node += g->n;
     r_skip(&r, 4 * (size_t)g->n); /* node ids */
