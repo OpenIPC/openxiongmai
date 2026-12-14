@@ -2324,7 +2324,13 @@ static XM_S32 GetIspWndRect(XM_U8 u8Fps, RECT_S *pstRect) {
   case SENSOR_CHIP_SC4236:
     pstRect->s32X = 0x1;
     pstRect->s32Y = 0x04;
-    pstRect->u32Height = 1296;
+    /* A 4M request takes the 1448 lines the receiver above gets, as
+     * SC5239's 4M window does -- the stock firmware drives this sensor as
+     * an SC5239 and streams its full height. The width stays 2300: past it
+     * the sensor sends no picture (a 2552-wide window had a striped band
+     * on the right, OpenIPC/majestic#473). Otherwise the 3M window it
+     * always had. */
+    pstRect->u32Height = gstParamIn.enRslt == P4M_ ? 1448 : 1296;
     pstRect->u32Width = 2300;
     break;
   case SENSOR_CHIP_SC5239:
