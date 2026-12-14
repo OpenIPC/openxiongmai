@@ -187,8 +187,7 @@ XM_S32 sensor_write_register_sch(XM_U8 I2cCh, XM_U32 addr, XM_U32 data) {
   i2c_data.addr_byte_num = gSnsRegAddrByte;
   i2c_data.data = data;
   i2c_data.data_byte_num = gSnsRegDataByte;
-  XM_I2C_Ioctl(CMD_I2C_WRITE, &i2c_data);
-  return 0;
+  return XM_I2C_Ioctl(CMD_I2C_WRITE, &i2c_data) ? XM_FAILURE : XM_SUCCESS;
 }
 XM_S32 sensor_write_register(XM_U32 addr, XM_U32 data) {
   return sensor_write_register_sch(0, addr, data);
