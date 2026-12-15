@@ -31,6 +31,7 @@ Each way's buffers come from one MMZ block named `vi_way[N]`, sized buffers × w
 | 6 `INIT` | none | Stops the store engines and 3D noise reduction, waits 200 ms for their DMA to finish, then resets VI and forgets every way. |
 | 7 `SET_RATE` | `{way, rate, keep_mask}` | Sets the store engine's frame rate and keep mask, then does what `SET_MODE` does with the same argument (the vendor driver does this too). |
 | 8 `SET_MODE` | `{way, mode, val}` | Mode 2 passes each filled buffer straight to the engine `val` selects (0 or 1) instead of to `GET_FRAME`. This path is untested. |
+| 9 `INJECT` (`_IOWR`) | `{way, w, h, count, done}` | Test frames: from then on `GET_FRAME` hands out the `count` NV12 frames at the start of the MMZ block `vi_inject[way]`, in turn, one for each frame captured, in place of the captured picture, so encoders can be compared on identical input. Needs `CAP_SYS_RAWIO`; `w`×`h` must be the way's size and all `count` frames must fit in the block, or it fails with `EINVAL`. Sets `done` to 1 when taken, which tells a caller this driver has it (an unknown request returns 0 too). `count` 0 goes back to capture, as do `SET_CHN` and `INIT`. `tools/vi-inject` loads a file and issues it. Not in the vendor driver. |
 
 Errors return −1 (`EPERM`), as the vendor driver does, except `EAGAIN` from a non-blocking `GET_FRAME`. Unknown requests log `vi_ioctl: cmd error` and return 0.
 

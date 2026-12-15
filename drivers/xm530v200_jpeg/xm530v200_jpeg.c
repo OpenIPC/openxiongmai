@@ -19,6 +19,12 @@
  * JPEG_CHIP=xm8521dv200: the XM8521DV200 DVR's jpeg.ko, the same with its
  * registers moved (+0x30 done, +0x34 the error bits, the picture's
  * registers from +0x20) and the reset held 100 us.
+ *
+ * JPEG_CHIP=xm8536e: the XM8536E NVR's xm_jpeg.ko, the XM8521DV200's
+ * registers at /dev/xm_jpeg, without the clock switch: its wait is 0x4a02,
+ * which takes nothing and returns 0 once the picture is done. An error
+ * clears +0x00, +0x20 and +0x24. Theirs then never wakes the waiter; this
+ * one wakes it with -EIO, and a signal ends the wait with -ERESTARTSYS.
  */
 
 #include <linux/delay.h>
@@ -43,6 +49,14 @@
 #define JPEG_GIVE 0x4a05
 #define JPEG_RESET 0x4a06
 
+#ifdef JPEG_XM8536E
+#define JPEG_XM8521DV200
+#define JPEG_NAME "xm_jpeg"
+#define JPEG_WAIT_NVR 0x4a02
+#else
+#define JPEG_NAME "jpeg"
+#endif
+
 #ifdef JPEG_XM8521DV200
 #define R_DONE 0x30
 #define R_ERR 0x34
@@ -55,8 +69,10 @@
 #define RESET_US 100
 #endif
 
+#ifndef JPEG_XM8536E
 static unsigned int switch_en;
 module_param(switch_en, uint, 0444);
+#endif
 
 struct reg {
 	u32 off, val, changed;
@@ -81,6 +97,7 @@ static void jpeg_reset(void)
 	status = 0;
 }
 
+#ifndef JPEG_XM8536E
 /* the encoder's clock from the other PLL (bit 8 of 0x20000074), or back */
 static void switch_clk(int fast)
 {
@@ -97,6 +114,7 @@ static void switch_clk(int fast)
 		udelay(1000);
 	}
 }
+#endif
 
 static irqreturn_t jpeg_interrupt(int irq, void *dev)
 {
@@ -113,8 +131,10 @@ static irqreturn_t jpeg_interrupt(int irq, void *dev)
 	if (err) {
 		pr_err("JPEG_MIS_ERR: %x\n", err);
 		writel(0, regs);
+#ifndef JPEG_XM8536E
 		writel(0, regs + R_CLR + 0x8);
 		writel(0, regs + R_CLR + 0xc);
+#endif
 		writel(0, regs + R_CLR);
 		writel(0, regs + R_CLR + 0x4);
 		for (i = 0; i < 5; i++)
@@ -140,15 +160,19 @@ static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (down_interruptible(&hw_sem))
 			return -ERESTARTSYS;
 		owner = file;
+#ifndef JPEG_XM8536E
 		if (switch_en)
 			switch_clk(1);
+#endif
 		return 0;
 	case JPEG_GIVE:
 		/* only the owner gives the encoder back (and gates its clock) */
 		if (owner != file)
 			return -EPERM;
+#ifndef JPEG_XM8536E
 		if (switch_en)
 			switch_clk(0);
+#endif
 		owner = NULL;
 		up(&hw_sem);
 		return 0;
@@ -173,6 +197,28 @@ static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		hw[0].changed = 0;
 		mutex_unlock(&reg_lock);
 		return 0;
+#ifdef JPEG_XM8536E
+	case JPEG_WAIT_NVR:
+		/* theirs waits for ever; this one a second, as the DVRs' */
+		t = wait_event_interruptible_timeout(jpeg_wq, status, HZ);
+		if (t < 0)
+			return -ERESTARTSYS;
+		if (!t) {
+			/* the engine reset, so a late result cannot end the
+			 * next job's wait
+			 */
+			pr_err("jpeg: timeout\n");
+			mutex_lock(&reg_lock);
+			jpeg_reset();
+			synchronize_irq(JPEG_IRQ);
+			status = 0;
+			mutex_unlock(&reg_lock);
+			return -ETIMEDOUT;
+		}
+		v = status;
+		status = 0;
+		return v & 2 ? -EIO : 0;
+#else
 	case JPEG_WAIT:
 		t = wait_event_interruptible_timeout(jpeg_wq, status, HZ);
 		if (!t) {
@@ -184,6 +230,7 @@ static long jpeg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		v = status;
 		status = 0;
 		return copy_to_user((void __user *)arg, &v, 4) ? -EFAULT : 0;
+#endif
 	}
 	pr_err("jpeg: unknown cmd\n");
 	return -ENOTTY;
@@ -206,7 +253,7 @@ static const struct file_operations jpeg_fops = {
 
 static struct miscdevice jpeg_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
-	.name = "jpeg",
+	.name = JPEG_NAME,
 	.fops = &jpeg_fops,
 };
 
@@ -229,8 +276,10 @@ static int __init xm530v200_jpeg_init(void)
 		free_irq(JPEG_IRQ, NULL);
 		goto unmap;
 	}
+#ifndef JPEG_XM8536E
 	if (switch_en)
 		pr_info("jpeg switch pll enabled\n");
+#endif
 	pr_info("jpeg: openxiongmai xm530v200_jpeg\n");
 	return 0;
 unmap:

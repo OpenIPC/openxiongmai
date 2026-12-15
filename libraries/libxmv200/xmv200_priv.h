@@ -62,6 +62,10 @@ struct xmv200_chip {
   uint32_t hevc_reset;  /* hevc.ko 0x40044806 */
   int vb_mode;          /* vb.ko 0x40044205 {1} before the pools */
   int isp_pool;         /* a VB pool for the ISP's output to VPSS */
+  /* the BPU online (no ISP buffers, no ISP pool, the VPSS fed straight)
+   * on a camera with this much RAM (MB) or less, where the sensor has a
+   * tuning for that, as the vendor loads vi.ko there; 0: as the layout */
+  uint32_t online_mb;
   int vb_count;         /* buffers per stream pool */
   int venc_v2;          /* 0x41044901 as the XM535's Sofia fills it */
   uint32_t rx, vicu;    /* VI's MIPI receiver and first VICU, from VI */
@@ -96,6 +100,9 @@ struct xmv200_chip {
   int n_dvp_pads;
 };
 const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t);
+/* the BPU a tuning was captured with (0x4962 word 2's low byte): 0 online,
+ * 1 offline, 2 HDR (online too) */
+int xmv200_tuning_bpu(const struct xmv200_sns_tuning *t);
 
 /* What differs between chips of one family (the XM535D1 and D2 share
  * theirs): the tunings' family, the sensor drivers' (NULL: the family's),
@@ -143,9 +150,14 @@ int xmv200_isp_stats(int fd, uint32_t chn, void *buf, size_t len);
 int xmv200_isp_cmd(uint32_t cmd, void *arg);
 /* the running ISP's configuration, or NULL */
 const struct xmv200_isp_cfg *xmv200_isp_running(void);
+int xmv200_isp_flip_window(uint32_t c);
+/* nr.c: noise reduction for the sensor's total gain (100 = 1x), from the
+ * ISP context awb.c found in the page; and its blocks forgotten */
+void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, uint32_t gain);
+void xmv200_nr_reset(void);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
-#define XMV200_IMG_BLOCKS 4
+#define XMV200_IMG_BLOCKS 7
 #define XMV200_IMG_MAX 0x200
 const uint8_t *xmv200_isp_image_block(uint32_t chn, uint32_t cmd,
                                       uint32_t *size);

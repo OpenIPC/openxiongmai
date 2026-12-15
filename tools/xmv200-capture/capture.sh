@@ -3,6 +3,7 @@
 # capture.sh CHIP_ID OUTDIR [GDB_PORT]
 #   MACHINE  qemu-bench machine (xm530v200); CAP_H / CAP_ISZ for another
 #            chip's modules (see cap.py)
+#   RAM      the machine's RAM (128M); 64M for a 64 MB board's firmware
 #   SENSOR_MODEL  another sensor model than SmartSens, qemu-bench's
 #            TYPE@ADDR (e.g. hisi-imx335@1a); CHIP_ID then only names it.
 #            hisi-smartsens@ADDR: the SmartSens CHIP_ID at another address
@@ -23,7 +24,7 @@ hisi-smartsens@*) SNS=sensor=$SENSOR_MODEL,sensor-id=$ID ;; # at another address
 esac
 mkdir -p "$O"; rm -f "$O/merged.trace"; cp "$IMAGE" "$O/flash.bin"
 XM_REGTRACE="$O/merged.trace" timeout 500 "$QEMU" \
-    -M "${MACHINE:-xm530v200}",flash-file="$O/flash.bin","$SNS" -m 128M \
+    -M "${MACHINE:-xm530v200}",flash-file="$O/flash.bin","$SNS" -m "${RAM:-128M}" \
     -nic user,restrict=on -display none -serial file:"$O/console.log" \
     -monitor none -gdb tcp::"$P" -S > "$O/qemu.out" 2>&1 &
 Q=$!; sleep 2
