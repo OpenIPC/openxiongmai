@@ -270,6 +270,9 @@ static XM_S32 OpenDev() {
 static XM_S32 CloseDev() {
   if (gI2CDevFd >= 0) {
     close(gI2CDevFd);
+    /* so the next transfer opens the device again instead of using a
+     * closed (or reused) descriptor */
+    gI2CDevFd = -1;
   }
   return 0;
 }
