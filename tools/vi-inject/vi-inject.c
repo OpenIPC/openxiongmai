@@ -9,10 +9,13 @@
  *        vi-inject [-c way] -s
  *
  * file.nv12 holds N frames of width x height NV12, back to back; they are
- * copied into an MMZ block named "vi_inject" and handed out in turn, one
- * per captured frame, which still paces the way. The way must already be
- * set up at that size (start majestic first). -s goes back to capture.
- * The block stays allocated (MMZ has no free); a later run reuses it.
+ * copied into an MMZ block named "vi_inject[way]" and handed out in turn,
+ * one per captured frame, which still paces the way. The way must already
+ * be set up at that size (start majestic first); the driver refuses
+ * another. -s goes back to capture. A load stops any injection on the way
+ * first and lets the frames already handed out go back before it writes
+ * the block, so an encoder never reads a half-written frame. The block
+ * stays allocated; a later run on the way reuses it.
  */
 #define _DEFAULT_SOURCE
 #include <errno.h>
@@ -27,9 +30,26 @@
 #include <unistd.h>
 
 struct vi_inject {
-  uint32_t way, phys, count;
+  uint32_t way, w, h, count;
+  uint32_t done; /* set by a driver that took the request */
 };
-#define VI_IOC_INJECT _IOW('V', 9, struct vi_inject)
+#define VI_IOC_INJECT _IOWR('V', 9, struct vi_inject)
+
+/* frames handed out before a stop are back well within this */
+#define DRAIN_US 300000
+
+static int inject(int fd, struct vi_inject *in) {
+  in->done = 0;
+  if (ioctl(fd, VI_IOC_INJECT, in) < 0) {
+    perror("VI_IOC_INJECT");
+    return -1;
+  }
+  if (!in->done) {
+    fprintf(stderr, "/dev/vi: this driver has no test-frame injection\n");
+    return -1;
+  }
+  return 0;
+}
 
 /* /dev/mmz's records: 44 bytes on XM530/XM550, 40 on XM510 */
 #define MMZ_CMD(dir, nr, size)                                                 \
@@ -67,7 +87,7 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
-  struct vi_inject in = {0, 0, 0};
+  struct vi_inject in = {0, 0, 0, 0, 0};
   unsigned w = 0, h = 0;
   int stop = 0, opt;
 
@@ -94,15 +114,14 @@ int main(int argc, char **argv) {
     perror("/dev/vi");
     return 1;
   }
-  if (stop) {
-    if (ioctl(fd_vi, VI_IOC_INJECT, &in) < 0) {
-      perror("VI_IOC_INJECT");
-      return 1;
-    }
-    return 0;
-  }
-  if (optind != argc - 1 || !w || !h)
+  if (stop)
+    return inject(fd_vi, &in) ? 1 : 0;
+  if (optind != argc - 1)
     return usage();
+  if (w < 16 || w > 8192 || h < 16 || h > 8192 || (w | h) & 1) {
+    fprintf(stderr, "%ux%u: width and height are even, 16 to 8192\n", w, h);
+    return 2;
+  }
 
   const char *path = argv[optind];
   struct stat st;
@@ -111,13 +130,22 @@ int main(int argc, char **argv) {
     perror(path);
     return 1;
   }
-  const uint32_t frame = w * h * 3 / 2;
-  if (st.st_size < (off_t)frame || st.st_size % frame) {
-    fprintf(stderr, "%s: %lld bytes is not a whole number of %ux%u frames\n",
+  const uint64_t frame = (uint64_t)w * h * 3 / 2;
+  if (st.st_size < (off_t)frame || (uint64_t)st.st_size % frame ||
+      (uint64_t)st.st_size > 0x40000000u) {
+    fprintf(stderr, "%s: %lld bytes is not a whole number of %ux%u frames "
+                    "(up to 1 GiB)\n",
             path, (long long)st.st_size, w, h);
     return 1;
   }
   const uint32_t size = (uint32_t)st.st_size;
+  char name[16];
+  snprintf(name, sizeof(name), "vi_inject[%u]", in.way);
+
+  /* nothing may be reading the block while it is written */
+  if (inject(fd_vi, &in))
+    return 1;
+  usleep(DRAIN_US);
 
   int fd_mmz = open("/dev/mmz", O_RDWR);
   if (fd_mmz < 0) {
@@ -125,10 +153,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   uint32_t got = size, phys = 0;
-  if (mmz_call(fd_mmz, MMZ_ALLOC, "vi_inject", &got, &phys) != 0 ||
+  if (mmz_call(fd_mmz, MMZ_ALLOC, name, &got, &phys) != 0 ||
       got < size) {
     got = 0;
-    if (mmz_call(fd_mmz, MMZ_GET, "vi_inject", &got, &phys) != 0 ||
+    if (mmz_call(fd_mmz, MMZ_GET, name, &got, &phys) != 0 ||
         got < size) {
       fprintf(stderr, "mmz: no %u-byte block (an earlier, smaller one?)\n",
               size);
@@ -157,13 +185,12 @@ int main(int argc, char **argv) {
   }
   munmap(dst, map);
 
-  in.phys = phys;
-  in.count = size / frame;
-  if (ioctl(fd_vi, VI_IOC_INJECT, &in) < 0) {
-    perror("VI_IOC_INJECT");
+  in.w = w;
+  in.h = h;
+  in.count = (uint32_t)(size / frame);
+  if (inject(fd_vi, &in))
     return 1;
-  }
-  printf("way %u: %u frames of %ux%u from %08x\n", in.way, in.count, w, h,
-         phys);
+  printf("way %u: %u frames of %ux%u from %s at %08x\n", in.way, in.count, w,
+         h, name, phys);
   return 0;
 }

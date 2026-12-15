@@ -201,6 +201,12 @@ struct xmvenc {
 
 struct rc {
   int on, qp_i, qp_p, qmin, qmax, gop, vbr;
+  /* the QP the last IDR was encoded at: the P frames after it are held
+   * against that, not against the next IDR's */
+  int qp_ref;
+  /* a keyframe interval in time (a pipe's gop_us), whose gop is only a
+   * placeholder */
+  double gop_s;
   double budget, buffer, fps, kbps;
 };
 
@@ -712,12 +718,26 @@ static double rc_want(const struct rc *rc) {
   return want < rc->budget / 4 ? rc->budget / 4 : want;
 }
 
-static void rc_update(struct rc *rc, int idr, uint32_t bits) {
+/* Frames from one IDR to the next: in time, at the rate frames are
+ * encoded at, where the pipe times them */
+static double rc_gop_frames(const struct rc *rc) {
+  if (rc->gop_s > 0) {
+    double n = rc->gop_s * rc->fps;
+    return n < 1 ? 1 : n;
+  }
+  return rc->gop;
+}
+
+static void rc_update(struct rc *rc, int idr, uint32_t bits, int qp) {
+  const int gop = rc_gop_frames(rc) > 1;
+
   rc->buffer += bits - rc->budget;
   if (rc->vbr && rc->buffer < 0)
     rc->buffer = 0;
-  if (idr && rc->gop > 1) {
-    double w = rc->gop * IDR_GOP_SHARE;
+  if (idr)
+    rc->qp_ref = qp;
+  if (idr && gop) {
+    double w = rc_gop_frames(rc) * IDR_GOP_SHARE;
     double d = 6 * log2(bits / (rc->budget * (w > IDR_WEIGHT ? w : IDR_WEIGHT)));
 
     rc->qp_i = clampi(rc->qp_i + clampi((int)lround(d / 2), -3, 3), rc->qmin,
@@ -729,11 +749,11 @@ static void rc_update(struct rc *rc, int idr, uint32_t bits) {
                  rc->qmin, rc->qmax);
   }
   /* keep IDR frames at least as good as P frames */
-  if (rc->gop > 1 && rc->qp_i > rc->qp_p)
+  if (gop && rc->qp_i > rc->qp_p)
     rc->qp_i = rc->qp_p;
-  /* and the P frames coarser than it */
-  if (rc->gop > 1 && rc->qp_p < rc->qp_i + IP_QP_OFFSET)
-    rc->qp_p = clampi(rc->qp_i + IP_QP_OFFSET, rc->qmin, rc->qmax);
+  /* and the P frames coarser than the IDR they follow */
+  if (gop && rc->qp_p < rc->qp_ref + IP_QP_OFFSET)
+    rc->qp_p = clampi(rc->qp_ref + IP_QP_OFFSET, rc->qmin, rc->qmax);
 }
 
 /* MMZ block for a channel: xmvenc_<what> for channel 0, as the earlier
@@ -850,6 +870,8 @@ struct xmvenc_chn *xmvenc_chn_create(struct xmvenc *enc, int id,
     chn->rc.budget = a->kbps * 1000 / a->fps;
     chn->rc.qp_i = chn->rc.qp_p = clampi(a->qp, a->qmin, a->qmax);
     chn->rc.gop = a->gop;
+    chn->rc.gop_s = a->gop_us / 1e6;
+    chn->rc.qp_ref = chn->rc.qp_i;
     chn->rc.vbr = a->vbr;
   }
   pthread_mutex_unlock(&enc->setup);
@@ -1162,7 +1184,7 @@ int xmvenc__encode_at(struct xmvenc_chn *chn, uint32_t phys_y,
   out->data = chn->strm.virt + off;
   out->us = (t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000;
   if (chn->rc.on)
-    rc_update(&chn->rc, idr, out->len * 8);
+    rc_update(&chn->rc, idr, out->len * 8, qp);
   if (!jpeg)
     chn->gop_pos = (chn->gop_pos + 1) % chn->attr.gop;
   chn->n++;

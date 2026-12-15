@@ -8,14 +8,18 @@ of them.
       texture like foliage, hard-edged dark blocks like parked cars -- each
       with fresh temporal noise of that sigma (luma; half of it on chroma),
       and scene.clean.y, the noise-free luma the measurements compare with.
-      --move adds a block crossing the snow, 16 pixels a frame.
+      --move adds a block crossing the snow, 16 pixels a frame; the rows it
+      crosses are kept in scene.json and left out of every measurement.
 
   bench.py measure scene.nv12 stream.(h264|mp4) [--skip-frames 15]
       decodes the stream and reports: bitrate (from the stream's
       timestamps), P-frame QP, the P-frame macroblock mix (skip, inter,
       intra 16x16, intra 4x4), luma PSNR against the clean scene, and
       flicker -- the mean frame-to-frame change of the decoded flat areas,
-      beside what the input's noise alone gives there.
+      beside what the input's noise alone gives there. The stream needs
+      timestamps (a container) or a frame rate in its headers; a decode or
+      analysis that fails, or leaves fewer than two frames after
+      --skip-frames, is an error rather than a row of zeros.
 
 Needs numpy, ffmpeg and ffprobe. The scene is static, so no frame
 alignment is needed: every decoded frame is held against the same clean
@@ -35,6 +39,13 @@ def regions(w, h):
     trees = (slice(h * 3 // 10, h * 5 // 10), slice(0, w))
     snow = (slice(h * 5 // 10, h), slice(0, w))
     return sky, trees, snow
+
+
+def move_rows(h):
+    """The rows --move's block crosses, with the margin the mask leaves
+    round edges"""
+    y = h * 8 // 10
+    return max(0, y - 16), min(h, y + 64 + 16)
 
 
 def flat_mask(w, h):
@@ -99,28 +110,52 @@ def gen(a):
             c = uv + rng.normal(0, a.sigma / 2, uv.shape)
             f.write(np.clip(np.rint(y), 0, 255).astype(np.uint8).tobytes())
             f.write(np.clip(np.rint(c), 0, 255).astype(np.uint8).tobytes())
-    np.clip(np.rint(base), 0, 255).astype(np.uint8).tofile(
-        re.sub(r"\.nv12$", "", a.out) + ".clean.y")
+    stem = re.sub(r"\.nv12$", "", a.out)
+    np.clip(np.rint(base), 0, 255).astype(np.uint8).tofile(stem + ".clean.y")
+    with open(stem + ".json", "w") as f:
+        json.dump({"width": w, "height": h, "frames": a.n,
+                   "move_rows": list(move_rows(h)) if a.move else None}, f)
     print(f"{a.out}: {a.n} frames {w}x{h}, noise sigma {a.sigma}"
           f"{', moving block' if a.move else ''}")
 
 
+def run(cmd, binary=False):
+    r = subprocess.run(cmd, capture_output=True, text=not binary)
+    if r.returncode:
+        err = r.stderr if not binary else r.stderr.decode(errors="replace")
+        sys.exit(f"{cmd[0]} failed ({r.returncode}): {err.strip()[-400:]}")
+    return r
+
+
+# the symbols ffmpeg's -debug mb_type prints for a macroblock
+MB_FIRST = set("SPAiIdDgG><X|=+-?")
+
+
 def measure(a):
-    probe = json.loads(subprocess.run(
+    probe = json.loads(run(
         ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
-         "stream=width,height:packet=pts_time,size,flags", "-of", "json",
-         a.stream], capture_output=True, text=True).stdout)
-    w, h = probe["streams"][0]["width"], probe["streams"][0]["height"]
+         "stream=width,height,avg_frame_rate,r_frame_rate:"
+         "packet=pts_time,size,flags", "-of", "json", a.stream]).stdout)
+    st = probe["streams"][0]
+    w, h = st["width"], st["height"]
     pk = probe["packets"]
     t = [float(p["pts_time"]) for p in pk if p.get("pts_time") not in (None, "N/A")]
-    dur = (max(t) - min(t)) * len(t) / max(1, len(t) - 1) if len(t) > 1 else 1
+    if len(t) > 1:
+        dur = (max(t) - min(t)) * len(t) / (len(t) - 1)
+    else:
+        num, _, den = (st.get("avg_frame_rate") or st.get("r_frame_rate")
+                       or "0/0").partition("/")
+        fps = float(num) / float(den) if den and float(den) else 0
+        if not fps:
+            sys.exit(f"{a.stream}: no timestamps and no frame rate: record it "
+                     "into a container (.mp4, .mkv)")
+        dur = len(pk) / fps
     kbps = sum(int(p["size"]) for p in pk) * 8 / dur / 1000
 
     # slice QP: pic_init_qp + slice_qp_delta
-    trace = subprocess.run(["ffmpeg", "-hide_banner", "-i", a.stream, "-c",
-                            "copy", "-bsf:v", "trace_headers", "-f", "null",
-                            "-"], capture_output=True, text=True).stderr
-    init, qp_p, qp_i, st = 26, [], [], 0
+    trace = run(["ffmpeg", "-hide_banner", "-i", a.stream, "-c", "copy",
+                 "-bsf:v", "trace_headers", "-f", "null", "-"]).stderr
+    init, qp_p, qp_i, sl = 26, [], [], 0
     for line in trace.splitlines():
         m = re.search(r"(\w+)\s+[01]+ = (-?\d+)$", line)
         if not m:
@@ -129,58 +164,92 @@ def measure(a):
         if k == "pic_init_qp_minus26":
             init = 26 + v
         elif k == "slice_type":
-            st = v % 5
+            sl = v % 5
         elif k == "slice_qp_delta":
-            (qp_i if st == 2 else qp_p).append(init + v)
+            (qp_i if sl == 2 else qp_p).append(init + v)
+    if not qp_p:
+        sys.exit(f"{a.stream}: no P slices in the headers' trace")
 
-    # macroblock mix of the P frames after the first few
-    dbg = subprocess.run(["ffmpeg", "-hide_banner", "-debug", "mb_type", "-i",
-                          a.stream, "-f", "null", "-"],
-                         capture_output=True, text=True).stderr
+    # macroblock mix of the P frames after the first few; every other
+    # frame type ends the run, and only macroblock symbols count
+    dbg = run(["ffmpeg", "-hide_banner", "-debug", "mb_type", "-i", a.stream,
+               "-f", "null", "-"]).stderr
     cnt, fr, inp = {}, 0, False
     for line in dbg.splitlines():
-        if "New frame, type: P" in line:
-            fr += 1
-            inp = fr > a.skip_frames
-        elif "New frame, type: I" in line:
-            inp = False
-        elif inp and line.startswith("[h264 @"):
-            for c in re.sub(r"^\[h264 @ [^]]*\] *", "", line).split():
-                if not c.isdigit():
-                    cnt[c[0]] = cnt.get(c[0], 0) + 1
-    tot = max(1, sum(cnt.values()))
+        m = re.search(r"New frame, type: (\w)", line)
+        if m:
+            if m.group(1) == "P":
+                fr += 1
+                inp = fr > a.skip_frames
+            else:
+                inp = False
+            continue
+        if not inp or not line.startswith("[h264 @"):
+            continue
+        toks = re.sub(r"^\[h264 @ [^]]*\] *", "", line).split()
+        mbs = [c for c in toks if not c.isdigit()]
+        if mbs and all(c[0] in MB_FIRST and len(c) <= 3 for c in mbs):
+            for c in mbs:
+                cnt[c[0]] = cnt.get(c[0], 0) + 1
+    tot = sum(cnt.values())
+    if not tot:
+        sys.exit(f"{a.stream}: no P-frame macroblocks in the decoder's debug "
+                 f"output (fewer than {a.skip_frames + 1} P frames?)")
     mix = {k: 100.0 * cnt.get(c, 0) / tot
            for k, c in (("skip", "S"), ("inter", ">"), ("i16", "I"),
                         ("i4", "i"))}
 
-    # decoded luma against the clean scene, and its flicker in flat areas
-    clean = np.fromfile(re.sub(r"\.nv12$", "", a.scene) + ".clean.y",
-                        np.uint8).astype(np.float32)
+    # decoded luma against the clean scene, and its flicker in flat areas,
+    # a frame at a time
+    stem = re.sub(r"\.nv12$", "", a.scene)
+    clean = np.fromfile(stem + ".clean.y", np.uint8).astype(np.float32)
     if clean.size != w * h:
-        sys.exit(f"the stream is {w}x{h}, the scene is not")
+        sys.exit("the stream is {}x{}, the scene is not".format(w, h))
     clean = clean.reshape(h, w)
-    # the decoder's own 4:2:0 planes, Y as coded: "-pix_fmt gray" would
-    # rescale limited-range luma to full range (+14 on the snow)
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", a.stream, "-f",
-                          "rawvideo", "-"], capture_output=True).stdout
-    yuv = np.frombuffer(raw, np.uint8).reshape(-1, w * h * 3 // 2)
-    dec = yuv[:, :w * h].reshape(-1, h, w).astype(np.float32)
-    dec = dec[a.skip_frames:]
-    mask = flat_mask(w, h)
-    mse = ((dec - clean) ** 2).mean(axis=(1, 2))
-    psnr = float(np.mean(10 * np.log10(255 ** 2 / np.maximum(mse, 1e-6))))
-    flick = float(np.mean([np.abs(dec[i] - dec[i - 1])[mask].mean()
-                           for i in range(1, len(dec))]))
-    # what the input's noise alone gives: frame to frame of the source
-    src = np.fromfile(a.scene, np.uint8)
+    use = np.ones((h, w), bool)
+    try:
+        with open(stem + ".json") as f:
+            rows = json.load(f).get("move_rows")
+        if rows:
+            use[rows[0]:rows[1], :] = False
+    except FileNotFoundError:
+        pass
+    mask = flat_mask(w, h) & use
     fsz = w * h * 3 // 2
-    n = src.size // fsz
-    ys = [src[i * fsz:i * fsz + w * h].reshape(h, w).astype(np.float32)
-          for i in range(n)]
-    src_flick = float(np.mean([np.abs(ys[i] - ys[i - 1])[mask].mean()
-                               for i in range(1, n)])) if n > 1 else 0.0
+    dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", a.stream, "-f",
+                            "rawvideo", "-"], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE)
+    n, psnrs, flicks, prev = 0, [], [], None
+    while True:
+        buf = dec.stdout.read(fsz)
+        if len(buf) < fsz:
+            break
+        n += 1
+        if n <= a.skip_frames:
+            continue
+        y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w).astype(np.float32)
+        mse = float(((y - clean) ** 2)[use].mean())
+        psnrs.append(10 * np.log10(255 ** 2 / max(mse, 1e-6)))
+        if prev is not None:
+            flicks.append(float(np.abs(y - prev)[mask].mean()))
+        prev = y
+    err = dec.stderr.read().decode(errors="replace")
+    if dec.wait():
+        sys.exit(f"ffmpeg could not decode {a.stream}: {err.strip()[-400:]}")
+    if len(psnrs) < 2:
+        sys.exit(f"{a.stream}: {len(psnrs)} frames after --skip-frames "
+                 f"{a.skip_frames}; two at least are needed")
+    psnr, flick = float(np.mean(psnrs)), float(np.mean(flicks))
 
-    print(f"{a.stream}: {kbps:.0f} kbps, P QP {np.mean(qp_p) if qp_p else 0:.1f}"
+    # what the input's noise alone gives: frame to frame of the source
+    src = np.memmap(a.scene, np.uint8, "r")
+    ns = src.size // fsz
+    src_flick = float(np.mean([
+        np.abs(src[i * fsz:i * fsz + w * h].reshape(h, w).astype(np.float32) -
+               src[(i - 1) * fsz:(i - 1) * fsz + w * h].reshape(h, w))[mask].mean()
+        for i in range(1, ns)])) if ns > 1 else 0.0
+
+    print(f"{a.stream}: {kbps:.0f} kbps, P QP {np.mean(qp_p):.1f}"
           f" (I {np.mean(qp_i) if qp_i else 0:.1f}), P MBs skip {mix['skip']:.1f}%"
           f" inter {mix['inter']:.1f}% i16 {mix['i16']:.1f}% i4 {mix['i4']:.1f}%,"
           f" PSNR {psnr:.2f} dB, flicker {flick:.2f} (input noise {src_flick:.2f})")

@@ -101,7 +101,7 @@ extern int mmz_get_addr(const char *name, u32 *size, u32 *phys);
 #define VI_IOC_SET_RATE _IOW('V', 7, struct vi_mode)
 #define VI_IOC_SET_MODE _IOW('V', 8, struct vi_mode)
 /* Test frames in place of the captured ones: see vi_inject() */
-#define VI_IOC_INJECT _IOW('V', 9, struct vi_inject)
+#define VI_IOC_INJECT _IOWR('V', 9, struct vi_inject)
 
 #define VI_MODE_BIND 2
 #define VI_BIND_DESTS 2 /* bind val: REG_BIND_IDX0 or REG_BIND_IDX1 */
@@ -124,10 +124,13 @@ struct vi_mode {
 	u32 way, mode, val;
 };
 
-/* count frames of the way's size, NV12, back to back from phys (in MMZ);
- * count 0 stops */
+/* count frames of w x h, NV12, back to back at the start of the MMZ block
+ * named vi_inject[way]; count 0 stops. w and h must be the way's. The
+ * driver sets done to 1 when it took the request (a driver without INJECT
+ * returns 0 for it and leaves done alone). */
 struct vi_inject {
-	u32 way, phys, count;
+	u32 way, w, h, count;
+	u32 done;
 };
 
 struct vi_frame {
@@ -307,10 +310,10 @@ static int vi_set_chn(u32 way, u32 w, u32 h)
 	}
 	v = &ways[way];
 	frame = w * h + w * h / 2;
-	v->inj_count = 0; /* test frames of the old size */
 	snprintf(name, sizeof(name), "vi_way[%u]", way);
 
 	spin_lock_irqsave(&vi_lock, flags);
+	v->inj_count = 0; /* test frames of the old size */
 	v->w = w;
 	v->h = h;
 	if (way < VI_HW_WAYS)
@@ -506,24 +509,44 @@ int vi_get_frame(struct vi_frame *f)
 EXPORT_SYMBOL(vi_get_frame);
 
 /* A lab hook: every frame the way hands out (to /dev/vi and to the kernel's
- * vi_get_frame alike) reads one of count test frames from phys instead, in
- * turn, so the encoders can be compared on identical, known pictures. The
- * caller owns the block; a new size or VI init stops it. */
-static int vi_inject(const struct vi_inject *in)
+ * vi_get_frame alike) reads one of count test frames from the MMZ block
+ * vi_inject[way] instead, in turn, so the encoders can be compared on
+ * identical, known pictures. Raw I/O privilege, as it hands the encoders
+ * memory; the frames must be of the way's size and all fit in the block,
+ * which MMZ keeps for as long as anything may read it. A new size or VI
+ * init stops it. Called under vi_cfg_lock, which SET_CHN and INIT take
+ * too. */
+static int vi_inject(struct vi_inject *in)
 {
 	struct vi_way *v;
+	char name[16];
+	u32 size = 0, phys = 0;
+	u64 frame;
 	unsigned long flags;
 
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
 	if (in->way >= VI_WAYS)
 		return -EINVAL;
 	v = &ways[in->way];
-	if (in->count && (!v->w || !v->h || in->phys < 0x80000000u))
-		return -EINVAL;
+	if (in->count) {
+		snprintf(name, sizeof(name), "vi_inject[%u]", in->way);
+		if (mmz_get_addr(name, &size, &phys) || phys < 0x80000000u)
+			return -EINVAL;
+		frame = (u64)in->w * in->h * 3 / 2;
+		if (!frame || frame * in->count > size)
+			return -EINVAL;
+	}
 	spin_lock_irqsave(&vi_lock, flags);
-	v->inj_phys = in->phys;
+	if (in->count && (in->w != v->w || in->h != v->h)) {
+		spin_unlock_irqrestore(&vi_lock, flags);
+		return -EINVAL;
+	}
+	v->inj_phys = phys;
 	v->inj_count = in->count;
 	v->inj_next = 0;
 	spin_unlock_irqrestore(&vi_lock, flags);
+	in->done = 1;
 	pr_info("VI: way %u %s\n", in->way,
 		in->count ? "takes injected test frames" : "back to capture");
 	return 0;
@@ -717,7 +740,12 @@ static long vi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&vi_cfg_lock);
 		return ret;
 	case VI_IOC_INJECT:
-		return vi_inject(&a.inject);
+		mutex_lock(&vi_cfg_lock);
+		ret = vi_inject(&a.inject);
+		mutex_unlock(&vi_cfg_lock);
+		if (!ret && copy_to_user(uarg, &a.inject, sizeof(a.inject)))
+			return -EFAULT;
+		return ret;
 	default:
 		pr_err("vi_ioctl: cmd error\n");
 		return 0;
