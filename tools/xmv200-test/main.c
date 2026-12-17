@@ -257,12 +257,13 @@ static int run(const char *board, int n, int osd) {
     xmv200_ae_frame(&f);
     /* XMV200_AE=1: AE's state every 8 frames */
     if (getenv("XMV200_AE") && i % (4 * (int)info.n_streams) == 0) {
-      uint32_t luma, lines, gain;
-      int src = xmv200_ae_state(0, &luma, &lines, &gain);
+      struct xmv200_ae_info ae;
+      int src = xmv200_ae_state(0, &ae);
 
-      printf("ae frame %d: %s luma %u lines %u gain %u.%02ux\n", i,
-             src == 1 ? "stats" : "frames", luma, lines, gain >> 8,
-             (gain & 0xff) * 100 / 256);
+      printf("ae frame %d: %s luma %u lines %u gain %u.%02ux of %ux%s\n", i,
+             src == 1 ? "stats" : "frames", ae.luma, ae.lines, ae.gain >> 8,
+             (ae.gain & 0xff) * 100 / 256, ae.gain_max >> 8,
+             ae.at_max ? " (at max)" : "");
       uint16_t wg[3], ct;
 
       if (!xmv200_awb_state(0, wg, &ct))

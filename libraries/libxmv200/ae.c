@@ -87,6 +87,8 @@ struct ae_state {
   uint32_t lines;     /* exposure */
   int again;          /* SmartSens without a driver: index into again_reg */
   uint32_t again_idx, again_real; /* with a driver: its step, 1/32 */
+  uint32_t again_held; /* steps of it the driver held back (again_held) */
+  uint8_t again_top;   /* the split asked for the analog gain's most */
   uint32_t dgain_reg, dgain_real;
   uint32_t dgain;     /* ISP, 0x100 = 1x */
   uint32_t r, b;      /* white balance */
@@ -198,6 +200,7 @@ static void apply(struct ae_state *a) {
     /* what the sensor took: its driver may hold the analog gain back */
     if (drv->again_held)
       held = drv->again_held(&d, a->again_idx);
+    a->again_held = held;
   } else {
     xmv200_i2c_write(s->bus, s->addr, 0x3e02, 2, (a->lines << 4) & 0xff, 1);
     xmv200_i2c_write(s->bus, s->addr, 0x3e01, 2, (a->lines >> 4) & 0xff, 1);
@@ -252,6 +255,7 @@ static void split(struct ae_state *a, uint64_t total) {
     uint32_t dmax = lim && lim->dgain_max ? lim->dgain_max : 0x20;
     uint64_t g32 = gain >> 3; /* 1/32 */
 
+    a->again_top = g32 >= amax;
     drv->again_calc(g32 < amax ? (uint32_t)g32 : amax, &idx, &real);
     if (!real)
       real = 0x20;
@@ -268,6 +272,7 @@ static void split(struct ae_state *a, uint64_t total) {
     a->again = 0;
     while (a->again < 4 && gain >= (0x200u << a->again))
       a->again++;
+    a->again_top = a->again >= 4;
     gain >>= a->again;
   }
   a->dgain = gain > ISP_DGAIN_MAX ? ISP_DGAIN_MAX : gain < 0x100 ? 0x100 : gain;
@@ -444,13 +449,40 @@ static void awb_step(struct ae_state *a, int u, int v) {
     a->b = 0x400;
 }
 
-/* the last metered luma (8 bits) and exposure of sensor c, for the tools */
-int xmv200_ae_state(int c, uint32_t *luma, uint32_t *lines, uint32_t *gain) {
+/* Exposure and analog gain both at their most, so any more is digital
+ * gain. Not the same as digital gain above 1x: anti-flicker keeps the
+ * exposure to whole half periods of the mains, and between two of them the
+ * split makes up the rest with digital gain while the analog is still 1x
+ * (seen at 1.7x on an SC2336P at 60 Hz, OpenIPC/majestic#488). From the
+ * split's own record, not the driver's again_calc, which may keep state
+ * (SC1345) and is the AE thread's to call. */
+static int analog_spent(const struct ae_state *a) {
+  return a->lines >= lines_for(UINT64_MAX, a->max_lines) && a->again_top;
+}
+
+/* the last metered luma (8 bits) and exposure of sensor c, and whether AE
+ * has run out: total is clamped to total_max() on both paths, so reaching
+ * it is exact */
+int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
+  const struct ae_state *a;
+  uint64_t max;
+
   if (c < 0 || c >= n_sns)
     return -1;
-  *luma = st[c].luma;
-  *lines = st[c].lines;
-  *gain = (uint32_t)(st[c].total / (st[c].lines ? st[c].lines : 1));
+  a = &st[c];
+  max = total_max(a);
+  out->luma = a->luma;
+  out->lines = a->lines;
+  out->exposure_us =
+      line_rate ? (uint32_t)((uint64_t)a->lines * 1000000 / line_rate) : 0;
+  /* the gains as the sensor took them: a driver may hold the analog back
+   * (SC2336's temperature cap), by whole doublings as apply() counts them */
+  out->gain =
+      (uint32_t)(a->total / (a->lines ? a->lines : 1) >> a->again_held);
+  out->gain_max = (uint32_t)(max / (a->max_lines ? a->max_lines : 1));
+  out->again = drv ? a->again_real << 3 >> a->again_held : 0x100u << a->again;
+  out->at_max = a->total >= max;
+  out->analog_spent = analog_spent(a);
   return stats_ok;
 }
 
