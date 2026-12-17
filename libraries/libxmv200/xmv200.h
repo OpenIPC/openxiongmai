@@ -251,16 +251,18 @@ struct xmv200_ae_info {
                          * the tuning's, 57 on the XM530V200 */
   uint32_t lines;       /* exposure, sensor lines */
   uint32_t exposure_us; /* the same in microseconds, 0 without a driver */
-  uint32_t gain;        /* total gain, 0x100 = 1x: sensor and ISP */
+  uint32_t gain;        /* total gain, 0x100 = 1x: sensor and ISP, as the
+                         * sensor took it */
   uint32_t gain_max;    /* the most total gain at the longest exposure */
-  uint32_t again;       /* the sensor's analog gain, 0x100 = 1x: first in
-                         * the split, so gain / again is the digital gain
-                         * (the sensor's and the ISP's), above 1x only once
-                         * the analog gain is spent */
+  uint32_t again;       /* the sensor's analog gain, 0x100 = 1x, as it took
+                         * it (a driver may hold it back for temperature):
+                         * gain / again is the digital gain, the sensor's
+                         * and the ISP's */
   uint8_t at_max;       /* no exposure or gain left: the scene is darker
                          * than the AE can reach its target in */
-  uint8_t analog_spent; /* exposure and analog gain at their most: what is
-                         * left is digital gain, the picture's noise */
+  uint8_t analog_spent; /* exposure and analog gain at their most, the
+                         * latter as asked for, a temperature cap or not:
+                         * what is left is digital gain, the picture's noise */
 };
 int xmv200_ae_state(int c, struct xmv200_ae_info *out);
 /* AWB's last result for a sensor: R, G, B gains (0x100 = 1x) and the
