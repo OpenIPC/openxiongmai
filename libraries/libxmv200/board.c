@@ -430,6 +430,9 @@ static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
   return any;
 }
 
+/* the tallest picture the BPU runs offline in little RAM */
+#define ONLINE_MIN_HEIGHT 1088
+
 /* Whether the BPU runs online: on a chip that does so with little RAM
  * (chip.c online_mb), as much as the camera has; -1 elsewhere. Only where
  * the online store can make the layout's streams: one sensor (it takes VPSS
@@ -447,6 +450,19 @@ static int bpu_online(const struct xmv200_sns *sn,
     return -1;
   if (!ram || ram > cp->online_mb)
     return 0;
+  /* Offline fits 64 MB up to 1080p, as every such camera ran before the
+   * online path, and the online path has not run 1080p sensors on silicon:
+   * an X4C-WQ-BL (SC2336P, 64 MB) got no picture through it at all, and
+   * has 7.6 MB of MMZ left offline at 720p + 360p + JPEG
+   * (OpenIPC/majestic#488). Online is for the larger sensors, which offline
+   * leaves without video at 64 MB. */
+  if (sn->tuning->height <= ONLINE_MIN_HEIGHT) {
+    fprintf(stderr,
+            "libxmv200: %u MB of RAM: %s with the BPU offline, which fits up "
+            "to %u lines\n",
+            ram, sn->name, ONLINE_MIN_HEIGHT);
+    return 0;
+  }
   if (l->n_sensors != 1 || access("/sys/module/open_isp", F_OK) ||
       access("/sys/module/open_vpss", F_OK)) {
     fprintf(stderr,
