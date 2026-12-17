@@ -244,11 +244,25 @@ void xmv200_frame_release(struct xmv200_frame *f);
  * frame before releasing it (it takes the streams its sensors are in, and
  * samples every third of each). */
 void xmv200_ae_frame(const struct xmv200_frame *f);
-/* AE's state for sensor c: the last metered luma (8-bit, linear; the
- * target is the tuning's, 57 on the XM530V200), exposure lines and total
- * gain (0x100 = 1x). 1 on the ISP's statistics, 0 on the frames, -1 for no
- * such sensor. */
-int xmv200_ae_state(int c, uint32_t *luma, uint32_t *lines, uint32_t *gain);
+/* AE's state for sensor c. 1 on the ISP's statistics, 0 on the frames, -1
+ * for no such sensor (and *out untouched). */
+struct xmv200_ae_info {
+  uint32_t luma;        /* the last metered, 8-bit, linear; the target is
+                         * the tuning's, 57 on the XM530V200 */
+  uint32_t lines;       /* exposure, sensor lines */
+  uint32_t exposure_us; /* the same in microseconds, 0 without a driver */
+  uint32_t gain;        /* total gain, 0x100 = 1x: sensor and ISP */
+  uint32_t gain_max;    /* the most total gain at the longest exposure */
+  uint32_t again;       /* the sensor's analog gain, 0x100 = 1x: first in
+                         * the split, so gain / again is the digital gain
+                         * (the sensor's and the ISP's), above 1x only once
+                         * the analog gain is spent */
+  uint8_t at_max;       /* no exposure or gain left: the scene is darker
+                         * than the AE can reach its target in */
+  uint8_t analog_spent; /* exposure and analog gain at their most: what is
+                         * left is digital gain, the picture's noise */
+};
+int xmv200_ae_state(int c, struct xmv200_ae_info *out);
 /* AWB's last result for a sensor: R, G, B gains (0x100 = 1x) and the
  * colour temperature (K); -1 without its calibration */
 int xmv200_awb_state(uint32_t sensor, uint16_t gain[3], uint16_t *ct);

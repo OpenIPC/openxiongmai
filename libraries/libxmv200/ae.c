@@ -444,13 +444,45 @@ static void awb_step(struct ae_state *a, int u, int v) {
     a->b = 0x400;
 }
 
-/* the last metered luma (8 bits) and exposure of sensor c, for the tools */
-int xmv200_ae_state(int c, uint32_t *luma, uint32_t *lines, uint32_t *gain) {
+/* Exposure and analog gain both at their most, so any more is digital
+ * gain. Not the same as digital gain above 1x: anti-flicker keeps the
+ * exposure to whole half periods of the mains, and between two of them the
+ * split makes up the rest with digital gain while the analog is still 1x
+ * (seen at 1.7x on an SC2336P at 60 Hz, OpenIPC/majestic#488). */
+static int analog_spent(const struct ae_state *a) {
+  if (a->lines < lines_for(UINT64_MAX, a->max_lines))
+    return 0;
+  if (drv) {
+    const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
+    uint32_t idx = 0, real = 0;
+
+    drv->again_calc(lim && lim->again_max ? lim->again_max : 0x200, &idx,
+                    &real);
+    return a->again_real >= (real ? real : 0x20);
+  }
+  return a->again >= 4;
+}
+
+/* the last metered luma (8 bits) and exposure of sensor c, and whether AE
+ * has run out: total is clamped to total_max() on both paths, so reaching
+ * it is exact */
+int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
+  const struct ae_state *a;
+  uint64_t max;
+
   if (c < 0 || c >= n_sns)
     return -1;
-  *luma = st[c].luma;
-  *lines = st[c].lines;
-  *gain = (uint32_t)(st[c].total / (st[c].lines ? st[c].lines : 1));
+  a = &st[c];
+  max = total_max(a);
+  out->luma = a->luma;
+  out->lines = a->lines;
+  out->exposure_us =
+      line_rate ? (uint32_t)((uint64_t)a->lines * 1000000 / line_rate) : 0;
+  out->gain = (uint32_t)(a->total / (a->lines ? a->lines : 1));
+  out->gain_max = (uint32_t)(max / (a->max_lines ? a->max_lines : 1));
+  out->again = drv ? a->again_real << 3 : 0x100u << a->again;
+  out->at_max = a->total >= max;
+  out->analog_spent = analog_spent(a);
   return stats_ok;
 }
 
