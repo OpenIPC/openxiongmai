@@ -854,6 +854,11 @@ static void on_setup(u32 in_w, u32 in_h)
 {
 	u32 i, k, h[7], v[7];
 
+	/* the input stage's source: 0 the BPU, as online needs it; the
+	 * offline jobs leave their 1 (memory) here (update_regs), and with
+	 * it the store sees no frame: IRQ 68 stays quiet, the input
+	 * measures (0x2530..0x253c) 0. vi.ko never writes it */
+	reg_w(0x12004, 0);
 	reg_w(0x87044, 0x1e);
 	for (i = 0; i < N_CHN; i++) {
 		struct chn *c = &grps[0].chn[i];
@@ -1310,6 +1315,16 @@ static long vpss_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		c->dst_rate = w[8];
 		c->mirror = w[9];
 		c->flip = w[10];
+		if (w[0] == 0 && w[1] == 0) {
+			/* as vi.ko's vi_set_chn_attr: isp.ko crops the BPU's
+			 * picture to channel 0 at 0x34081000 a frame after it
+			 * is set. Left to create_grp's attributes it is x 1,
+			 * w 0, h 0 ("IspKo: set cut 0x1 0x1 0x0 0x0"), and
+			 * online channel 0's store stops after one frame */
+			u32 va[8] = { 0, 0, 0, 0, 0, 0, w[5], w[6] };
+
+			vpss_isp_set_attr(0, w[5], w[6], va);
+		}
 		back = cmd == VPSS_SET_CHN_ATTR2;
 		break;
 	case VPSS_ENABLE_CHN:
