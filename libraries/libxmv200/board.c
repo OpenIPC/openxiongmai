@@ -1226,7 +1226,11 @@ static int layout_start(const struct xmv200_layout *l,
   int online = chip->online_mb && !xmv200_tuning_bpu(b->isp.tuning);
 
   for (int s = 0; !chip->vi_mu && s < b->n_streams; s++) {
-    uint32_t size = b->stream[s].width * b->stream[s].height *
+    /* online, open_vpss asks for the width rounded up to 16
+     * (on_frame_start): a 1912-wide stream's 1912 buffers would fit none */
+    uint32_t width = online ? (b->stream[s].width + 15) & ~15u
+                            : b->stream[s].width;
+    uint32_t size = width * b->stream[s].height *
                     popcount(b->stream[s].groups) * 3 / 2;
 
     /* small pictures get two more: equal sizes share buffers (vb.ko takes
