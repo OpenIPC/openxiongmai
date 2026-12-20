@@ -1572,7 +1572,6 @@ static long hantrodec_ioctl(struct file *filp, unsigned int cmd,
 #endif
   }
   case HANTRODEC_IOCS_DEC_PULL_REG: {
-	printk("%s:case HANTRODEC_IOCS_DEC_PULL_REG\n",__func__);
     struct core_desc core;
 
     /* get registers from user space*/
@@ -1582,7 +1581,6 @@ static long hantrodec_ioctl(struct file *filp, unsigned int cmd,
       return -EFAULT;
     }
 
-	printk("%s:return DecRefreshRegs!\n",__func__);
     decoder_dev_clk_lock();
     ret =  DecRefreshRegs(&hantrodec_data, &core);
     decoder_dev_clk_unlock();
@@ -2393,7 +2391,6 @@ irqreturn_t hantrodec_isr(int irq, void *dev_id, struct pt_regs *regs)
 irqreturn_t hantrodec_isr(int irq, void *dev_id)
 #endif
 {
-  printk("%s:start!\n",__func__);
   unsigned long flags;
   unsigned int handled = 0;
   int i;
@@ -2433,7 +2430,6 @@ irqreturn_t hantrodec_isr(int irq, void *dev_id)
   }
 
   (void)hwregs;
-  printk("%s:end!\n",__func__);
   return IRQ_RETVAL(handled);
 }
 
