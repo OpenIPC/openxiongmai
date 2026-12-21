@@ -26,6 +26,9 @@
 /* a VB buffer this big (an 8 MP picture, 12 MB; 5 MP is 7 MB) is one of two:
  * three of each, for the stream and the ISP output, would not fit MMZ */
 #define VB_BIG 0x800000
+/* the largest picture an online stream gets a third buffer for (1080p's
+ * 3 MB is in; 5 MP's three would not fit 64 MB beside its ISP's) */
+#define ONLINE_THIRD 0x400000
 
 /* the ISP's PLL, as the mode's program writes it: through /dev/mem with the
  * clock block unlocked and a wait after each control write (0x10), or
@@ -430,9 +433,6 @@ static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
   return any;
 }
 
-/* the tallest picture the BPU runs offline in little RAM */
-#define ONLINE_MIN_HEIGHT 1088
-
 /* Whether the BPU runs online: on a chip that does so with little RAM
  * (chip.c online_mb), as much as the camera has; -1 elsewhere. Only where
  * the online store can make the layout's streams: one sensor (it takes VPSS
@@ -450,19 +450,6 @@ static int bpu_online(const struct xmv200_sns *sn,
     return -1;
   if (!ram || ram > cp->online_mb)
     return 0;
-  /* Offline fits 64 MB up to 1080p, as every such camera ran before the
-   * online path, and the online path has not run 1080p sensors on silicon:
-   * an X4C-WQ-BL (SC2336P, 64 MB) got no picture through it at all, and
-   * has 7.6 MB of MMZ left offline at 720p + 360p + JPEG
-   * (OpenIPC/majestic#488). Online is for the larger sensors, which offline
-   * leaves without video at 64 MB. */
-  if (sn->tuning->height <= ONLINE_MIN_HEIGHT) {
-    fprintf(stderr,
-            "libxmv200: %u MB of RAM: %s with the BPU offline, which fits up "
-            "to %u lines\n",
-            ram, sn->name, ONLINE_MIN_HEIGHT);
-    return 0;
-  }
   if (l->n_sensors != 1 || access("/sys/module/open_isp", F_OK) ||
       access("/sys/module/open_vpss", F_OK)) {
     fprintf(stderr,
@@ -1231,20 +1218,31 @@ static int layout_start(const struct xmv200_layout *l,
     np = 0;
   }
   /* the BPU online where RAM is short (chip.c online_mb): two buffers a
-   * stream, as the vendor's vi.ko pipeline has */
-  int two = chip->online_mb && !xmv200_tuning_bpu(b->isp.tuning);
+   * stream, as the vendor's vi.ko pipeline has, and three for pictures up
+   * to ONLINE_THIRD: open_vpss hands a picture on at the next one's end,
+   * so with VENC holding another a frame start can find none (majestic,
+   * SC2336P 1080p + 360p: the 360p stream lost 22% of its frames with two,
+   * none with three, for 3.4 MB of MMZ) */
+  int online = chip->online_mb && !xmv200_tuning_bpu(b->isp.tuning);
 
   for (int s = 0; !chip->vi_mu && s < b->n_streams; s++) {
-    uint32_t size = b->stream[s].width * b->stream[s].height *
+    /* online, open_vpss asks for the width rounded up to 16
+     * (on_frame_start): a 1912-wide stream's 1912 buffers would fit none */
+    uint32_t width = online ? (b->stream[s].width + 15) & ~15u
+                            : b->stream[s].width;
+    uint32_t size = width * b->stream[s].height *
                     popcount(b->stream[s].groups) * 3 / 2;
 
     /* small pictures get two more: equal sizes share buffers (vb.ko takes
      * the best fit), and a faster sensor's would take them all; 8 MP ones
      * two in all, one filled while the other is read */
-    pools[np++] = (struct xmv200_vb_pool){
-        size, size >= VB_BIG || two
-                  ? 2
-                  : chip->vb_count + (size < 0x100000 ? 2 : 0)};
+    uint32_t count = chip->vb_count + (size < 0x100000 ? 2 : 0);
+
+    if (online)
+      count = size <= ONLINE_THIRD ? 3 : 2;
+    else if (size >= VB_BIG)
+      count = 2;
+    pools[np++] = (struct xmv200_vb_pool){size, count};
   }
   /* the BPU's picture: the width rounded up (SC5239AI's 2600 takes 2608);
    * online, the BPU's output goes straight to VPSS */
