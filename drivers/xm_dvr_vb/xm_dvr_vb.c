@@ -31,10 +31,10 @@
  * 0x10 rounded to 32 bytes, each with the "MEMORY BARRIERS" marker in its
  * last 16 (the XM8521DV200's fills the buffers with 0xaa first). A new
  * 0x4200 frees the blocks it made before, where every buffer is back on the
- * free list and MMZ still has each block under its name at its address (not
- * after an MMZ reset, which forgot them); the vendor's leaves them in MMZ
- * until a reset, and so does this with an MMZ module that cannot look a
- * block up or free it. The get and put calls take a record
+ * free list and no MMZ reset came since they were made (open_mmz's
+ * mmz_free_named checks that and the name at the address under its lock);
+ * the vendor's leaves them in MMZ until a reset, and so does this with an
+ * MMZ module without that call. The get and put calls take a record
  * {list, size, a copy of the descriptor, its address, ms}; a put sets the
  * picture fields, the PTS and the bind from the copy. The address is checked
  * here (the vendor's takes it on trust), and so is a buffer already on a
@@ -61,8 +61,8 @@
 int mmz_alloc(const char *name, u32 size, u32 *phys);
 /* taken with symbol_get(): open_mmz has both, an MMZ module without them
  * keeps the vendor's behaviour (the blocks stay until an MMZ reset) */
-extern int mmz_get_addr(const char *name, u32 *size, u32 *phys);
-extern int mmz_free(u32 phys, u32 *size);
+extern u32 mmz_resets(void);
+extern int mmz_free_named(const char *name, u32 phys, u32 gen);
 
 #define N_LISTS 4
 #define MAX_POOLS 32
@@ -115,7 +115,8 @@ static struct {
 /* the MMZ block of each pool made, freed when the pools are made again */
 static struct {
 	char name[32];
-	u32 phys, len;
+	u32 phys, gen; /* gen: MMZ's resets before it was allocated */
+	bool known; /* gen read: MMZ can tell it is still ours */
 } blocks[MAX_POOLS];
 static u32 nblocks;
 
@@ -316,27 +317,33 @@ static void fill_io(u32 phys, const void *src, int byte, u32 len)
 	iounmap(p);
 }
 
-/* The blocks of the pools made before back to MMZ: only one MMZ still has
- * under its name at its address, since after an MMZ reset that address may
- * be another's block */
+/* MMZ's reset count now, if it keeps one */
+static bool mmz_gen(u32 *gen)
+{
+	u32 (*get)(void) = symbol_get(mmz_resets);
+
+	if (!get)
+		return false;
+	*gen = get();
+	symbol_put(mmz_resets);
+	return true;
+}
+
+/* The blocks of the pools made before back to MMZ. MMZ checks under its
+ * lock that each is still the block allocated (no reset since, the name at
+ * that address), since after a reset the address may be another's. */
 static void free_blocks(void)
 {
-	int (*get_addr)(const char *name, u32 *size, u32 *phys);
-	int (*free_block)(u32 phys, u32 *size);
-	u32 i, size, phys;
+	int (*free_named)(const char *name, u32 phys, u32 gen);
+	u32 i;
 
-	get_addr = symbol_get(mmz_get_addr);
-	free_block = symbol_get(mmz_free);
-	for (i = 0; get_addr && free_block && i < nblocks; i++) {
-		if (get_addr(blocks[i].name, &size, &phys) ||
-		    phys != blocks[i].phys || size < blocks[i].len)
-			continue;
-		free_block(phys, &size);
-	}
-	if (get_addr)
-		symbol_put(mmz_get_addr);
-	if (free_block)
-		symbol_put(mmz_free);
+	free_named = symbol_get(mmz_free_named);
+	for (i = 0; free_named && i < nblocks; i++)
+		if (blocks[i].known)
+			free_named(blocks[i].name, blocks[i].phys,
+				   blocks[i].gen);
+	if (free_named)
+		symbol_put(mmz_free_named);
 	nblocks = 0;
 }
 
@@ -388,13 +395,15 @@ static int vb_create(void)
 			goto fail;
 		}
 		snprintf(name, sizeof(name), "vb[%x][%d]", size, count);
+		/* read before: a reset in between makes it older, and the
+		 * block is kept rather than freed */
+		blocks[nblocks].known = mmz_gen(&blocks[nblocks].gen);
 		if (mmz_alloc(name, count * span, &phys)) {
 			pr_err("VB: mmz malloc memory failed\n");
 			goto fail;
 		}
 		strlcpy(blocks[nblocks].name, name, sizeof(blocks[0].name));
 		blocks[nblocks].phys = phys;
-		blocks[nblocks].len = count * span;
 		nblocks++;
 		spin_lock_irqsave(&vb_lock, flags);
 		at = free_slot(size);
