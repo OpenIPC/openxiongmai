@@ -35,11 +35,11 @@ The lists:
 | ioctl | |
 |-------|-|
 | `0x41044201` | the pools: `{count, {size, count}[32]}` |
-| `0x4200` | make them: an MMZ block `vb[size][count]` per pool, of count buffers of size + 0x10 rounded to 32 bytes, each with the "MEMORY BARRIERS" marker in its last 16 bytes; the XM8521DV200's fills the buffers with 0xaa. Making them again forgets the buffers but leaves their blocks in MMZ, as the vendor's does, so whoever does that resets MMZ first. |
+| `0x4200` | make them: an MMZ block `vb[size][count]` per pool, of count buffers of size + 0x10 rounded to 32 bytes, each with the "MEMORY BARRIERS" marker in its last 16 bytes; the XM8521DV200's fills the buffers with 0xaa. Making them again frees the blocks made before, when every buffer is back on the free list and MMZ still has each block under its name at its address (an MMZ reset in between forgot them, and their addresses may be someone else's by then). The vendor's leaves them in MMZ until a reset, and so does this with an MMZ module that has no `mmz_get_addr`/`mmz_free`, or while a buffer is queued for VPSS, VENC or var. Unloading the module frees them too. |
 | `0xc0504202` / `0x40504202` (`0xc0584202` / `0x40584202` on the XM8521DV200) | get and put from user space: `{list, size, a copy of the descriptor, its address, ms}`. A get fills the copy and the address. A put sets stride, width, height, the PTS and the bind (and word 9 on the XM8521DV200) from the copy, then gives the buffer to the list. |
 
 `/proc/umap/vb` lists the pools, every buffer with its marker check (and reference count on the XM8521DV200), and each list.
 
-This driver checks what the vendor's takes on trust: a put's descriptor address must be one of its buffers (`-EINVAL`), a buffer already on a list is not put on another (-1), and pool sizes that would wrap are refused.
+This driver checks what the vendor's takes on trust, and frees what the vendor's leaks: a put's descriptor address must be one of its buffers (`-EINVAL`), a buffer already on a list is not put on another (-1), and pool sizes that would wrap are refused.
 
 Against the vendor `vb.ko` of the AHB88X04R-LM-V3 and AHB88X08R-LM-V3 boards in qemu-bench, a program setting pools, making them, taking and queueing buffers on every list, waiting on empty lists, and making them again printed the same records and `/proc/umap/vb`, but for the descriptor addresses.

@@ -30,8 +30,11 @@
  * them, one MMZ block "vb[size][count]" per pool of count buffers of size +
  * 0x10 rounded to 32 bytes, each with the "MEMORY BARRIERS" marker in its
  * last 16 (the XM8521DV200's fills the buffers with 0xaa first). A new
- * 0x4200 forgets the buffers but not their blocks, as the vendor's: whoever
- * makes pools again resets MMZ first. The get and put calls take a record
+ * 0x4200 frees the blocks it made before, where every buffer is back on the
+ * free list and MMZ still has each block under its name at its address (not
+ * after an MMZ reset, which forgot them); the vendor's leaves them in MMZ
+ * until a reset, and so does this with an MMZ module that cannot look a
+ * block up or free it. The get and put calls take a record
  * {list, size, a copy of the descriptor, its address, ms}; a put sets the
  * picture fields, the PTS and the bind from the copy. The address is checked
  * here (the vendor's takes it on trust), and so is a buffer already on a
@@ -56,6 +59,10 @@
 #include <asm/cacheflush.h>
 
 int mmz_alloc(const char *name, u32 size, u32 *phys);
+/* taken with symbol_get(): open_mmz has both, an MMZ module without them
+ * keeps the vendor's behaviour (the blocks stay until an MMZ reset) */
+extern int mmz_get_addr(const char *name, u32 *size, u32 *phys);
+extern int mmz_free(u32 phys, u32 *size);
 
 #define N_LISTS 4
 #define MAX_POOLS 32
@@ -104,6 +111,13 @@ static struct {
 static struct {
 	u32 cur, min;
 } counts[MAX_POOLS];
+
+/* the MMZ block of each pool made, freed when the pools are made again */
+static struct {
+	char name[32];
+	u32 phys, len;
+} blocks[MAX_POOLS];
+static u32 nblocks;
 
 static struct list_head lists[N_LISTS];
 static wait_queue_head_t waits[N_LISTS];
@@ -302,12 +316,37 @@ static void fill_io(u32 phys, const void *src, int byte, u32 len)
 	iounmap(p);
 }
 
-/* The pools as configured. Their blocks stay with MMZ, as the vendor's. */
+/* The blocks of the pools made before back to MMZ: only one MMZ still has
+ * under its name at its address, since after an MMZ reset that address may
+ * be another's block */
+static void free_blocks(void)
+{
+	int (*get_addr)(const char *name, u32 *size, u32 *phys);
+	int (*free_block)(u32 phys, u32 *size);
+	u32 i, size, phys;
+
+	get_addr = symbol_get(mmz_get_addr);
+	free_block = symbol_get(mmz_free);
+	for (i = 0; get_addr && free_block && i < nblocks; i++) {
+		if (get_addr(blocks[i].name, &size, &phys) ||
+		    phys != blocks[i].phys || size < blocks[i].len)
+			continue;
+		free_block(phys, &size);
+	}
+	if (get_addr)
+		symbol_put(mmz_get_addr);
+	if (free_block)
+		symbol_put(mmz_free);
+	nblocks = 0;
+}
+
+/* The pools as configured, the blocks of the ones before freed */
 static int vb_create(void)
 {
 	struct vb_buf *b, *n;
 	unsigned long flags;
 	LIST_HEAD(gone);
+	bool idle = true;
 	u32 i, j;
 	int k;
 
@@ -321,12 +360,21 @@ static int vb_create(void)
 			pr_err("VB: a buffer is in use, the pools stay\n");
 			return -EBUSY;
 		}
+	/* one queued for VPSS, VENC or var may still be read or written by
+	 * the hardware: its block stays, as before */
+	for (k = 1; k < N_LISTS; k++)
+		if (!list_empty(&lists[k]))
+			idle = false;
 	list_splice_init(&all_bufs, &gone);
 	for (k = 0; k < N_LISTS; k++)
 		INIT_LIST_HEAD(&lists[k]);
 	spin_unlock_irqrestore(&vb_lock, flags);
 	list_for_each_entry_safe (b, n, &gone, all)
 		kfree(b);
+	if (idle)
+		free_blocks();
+	else
+		nblocks = 0;
 
 	for (i = 0; i < npools(); i++) {
 		u32 size = cfg.pool[i].size, count = cfg.pool[i].count;
@@ -344,6 +392,10 @@ static int vb_create(void)
 			pr_err("VB: mmz malloc memory failed\n");
 			goto fail;
 		}
+		strlcpy(blocks[nblocks].name, name, sizeof(blocks[0].name));
+		blocks[nblocks].phys = phys;
+		blocks[nblocks].len = count * span;
+		nblocks++;
 		spin_lock_irqsave(&vb_lock, flags);
 		at = free_slot(size);
 		spin_unlock_irqrestore(&vb_lock, flags);
@@ -597,6 +649,8 @@ static void __exit xm_dvr_vb_exit(void)
 	remove_proc_entry("umap/vb", NULL);
 	list_for_each_entry_safe (b, n, &all_bufs, all)
 		kfree(b);
+	/* the modules that queue buffers depend on this one, so are gone */
+	free_blocks();
 }
 
 module_init(xm_dvr_vb_init);
