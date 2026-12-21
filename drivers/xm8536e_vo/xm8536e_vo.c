@@ -101,6 +101,7 @@
 #define REG_FRAME_ST 0x4044
 #define REG_IMG 0x6000
 #define REG_IMG_SCALE 0x8000
+#define IMG_LINE_MAX 4096 /* bytes the image layer reads per line */
 #define REG_CUR 0x9000
 #define REG_CUR_PIC 0xa000
 #define REG_CSC0 0xc000
@@ -1002,7 +1003,7 @@ static int vo_set_image_layer(u32 d, const u32 *a)
 	u32 scale = off + REG_IMG_SCALE - REG_IMG;
 	unsigned long flags;
 
-	if (!dw || !dh)
+	if (!dw || !dh || w * (fmt ? 4 : 2) > IMG_LINE_MAX)
 		return -1;
 	spin_lock_irqsave(&v->lock, flags);
 	memcpy(v->img_attr, a, sizeof(v->img_attr));

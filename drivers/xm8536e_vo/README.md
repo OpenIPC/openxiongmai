@@ -25,7 +25,7 @@ The ioctls take `{dev, chn, ms, -, a[12]}`:
 | `0x40504f02` | a channel: a1 x, a2 y, a3 width (the stride is it rounded to 16), a4 height, a6 priority |
 | `0x40504f03` / `04` | a channel on / off (off frees a picture-in-picture channel's block) |
 | `0x40504f05` | the video layer: width, height, x, y, display width, height |
-| `0x40504f06` / `07` / `08` | the image layer: format, address, size, position, effect; on; off |
+| `0x40504f06` / `07` / `08` | the image layer: format, address, size, position, effect; on; off. A line is at most 4096 bytes (2048 pixels of ARGB1555, 1024 of ARGB8888); a wider layer is refused |
 | `0x40504f09` / `0a` / `0b` / `0c` | the cursor: position, size, effect; on; off; its picture |
 | `0x40504f0d` / `0e` | a channel shown / hidden (the strobe at +0 is polled up to 120 ms until it clears) |
 | `0x40504f0f` / `10` | write-back: its source (bit 1 the device); size, frame rate in and out |
@@ -52,6 +52,9 @@ After the timing it waits up to 120 ms for the HDMI PHY's two PLLs to lock (+0x4
 - A write-back frame given back (`0x40504f15`) must be one handed out; `xm_vo.ko` takes any address.
 - The EDID reads run from a timer, as in `xm_vo.ko`; the CEA parser checks its bounds.
 - The `/proc/umap/vo` layout follows `xm_vo.ko`'s headings, not its every column.
+- An image layer wider than its 4096-byte line is refused. `xm_vo.ko` takes it, and the screen shows each line's end wrapped to the left and its start lost.
+
+On hardware (an XM8536E NVR with OpenIPC's `xm8536e_lite`, the monitor watched by a camera): the image layer reads at most 4096 bytes a line. ARGB8888 at 1024 pixels shows as drawn, at 1152 and 1280 it does not; ARGB1555 at 1280 does (alpha1 `+0x40` set, or every pixel is transparent). No register in the image, scaler or display blocks, nor any that `xm_vo.ko` writes, moves that limit. An ARGB8888 layer of 1024 pixels scaled to 1280 shows as drawn. A thin vertical seam where the layer's reads meet moves with `+0x08`, the read burst.
 
 Tested in qemu-bench's `xm8536e` (not on hardware):
 - In place of the vendor module under the stock DVR application (NBD88X16S-KL-V3 flash): the same console, GUI and wizard, and live view of an IP camera decoding (vdec 949 against 987 frames, 14 fps both).
