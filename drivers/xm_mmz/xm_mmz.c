@@ -709,18 +709,32 @@ static void reap_work_fn(struct work_struct *work)
 	reap_stale(false);
 }
 
-/* The block at phys back to the zone, and its size (allocator=list); the
- * XM5x0's releases blocks only by a reset */
-int mmz_free(u32 phys, u32 *size)
+/* The resets so far: a block allocated under one count is the same block
+ * only while the count stays (mmz_free_named) */
+static u32 resets;
+
+u32 mmz_resets(void)
+{
+	unsigned long flags;
+	u32 n;
+
+	spin_lock_irqsave(&mmz_lock, flags);
+	n = resets;
+	spin_unlock_irqrestore(&mmz_lock, flags);
+	return n;
+}
+EXPORT_SYMBOL(mmz_resets);
+
+/* The used block at phys, of that name if one is given, back to the zone
+ * (allocator=list), and its size; with the lock held, dropped on return. */
+static int free_locked(u32 phys, const char *name, u32 *size,
+		       unsigned long flags)
 {
 	struct mmz_block *b, *found = NULL;
-	unsigned long flags;
 
-	if (!use_list)
-		return 0;
-	spin_lock_irqsave(&mmz_lock, flags);
 	list_for_each_entry (b, &blocks, list)
-		if (!b->free && b->phys == phys) {
+		if (!b->free && b->phys == phys &&
+		    (!name || !strncmp(b->name, name, MMZ_NAME_LEN))) {
 			found = b;
 			break;
 		}
@@ -762,7 +776,39 @@ int mmz_free(u32 phys, u32 *size)
 	kfree(found);
 	return 0;
 }
+
+/* The block at phys back to the zone, and its size (allocator=list); the
+ * XM5x0's releases blocks only by a reset */
+int mmz_free(u32 phys, u32 *size)
+{
+	unsigned long flags;
+
+	if (!use_list)
+		return 0;
+	spin_lock_irqsave(&mmz_lock, flags);
+	return free_locked(phys, NULL, size, flags);
+}
 EXPORT_SYMBOL(mmz_free);
+
+/* A kernel caller's own block back: the one of that name at phys, only
+ * if no reset came since mmz_resets() said `gen` (it was allocated
+ * then). Checked and freed under one lock, so a block another owner
+ * took after a reset, at the address and under the name, is never
+ * freed, and a block of the same name elsewhere doesn't hide it. */
+int mmz_free_named(const char *name, u32 phys, u32 gen)
+{
+	unsigned long flags;
+
+	if (!use_list)
+		return -1;
+	spin_lock_irqsave(&mmz_lock, flags);
+	if (resets != gen) {
+		spin_unlock_irqrestore(&mmz_lock, flags);
+		return -1;
+	}
+	return free_locked(phys, name, NULL, flags);
+}
+EXPORT_SYMBOL(mmz_free_named);
 
 int mmz_get_addr(const char *name, u32 *size, u32 *phys)
 {
@@ -807,6 +853,7 @@ static void reset_blocks(bool refill)
 	if (zone)
 		list_add(&zone->list, &blocks);
 	reset_at = jiffies;
+	resets++;
 	/* a block forgotten before is held again: whatever ran meanwhile may
 	 * have left the hardware writing to it */
 	list_for_each_entry (b, &cma_blocks, list) {

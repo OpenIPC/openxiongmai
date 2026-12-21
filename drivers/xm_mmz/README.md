@@ -105,7 +105,9 @@ With the vendor's 2560x1440 H.264 stream, which wants more than the 21 MB, three
 | `int mmz_alloc_cached(const char *name, u32 size, u32 *phys)` | The same, cached |
 | `int media_mem_alloc(const char *name, u32 size, u32 *phys, int cached)` | Either |
 | `int mmz_get_addr(const char *name, u32 *size, u32 *phys)` | Look a block up by name |
-| `int mmz_free(void)` | Does nothing, as in the vendor module |
+| `int mmz_free(u32 phys, u32 *size)` | Frees the block at `phys` with `allocator=list`; otherwise does nothing, as in the vendor module |
+| `u32 mmz_resets(void)` | How many resets so far. Not in any vendor module |
+| `int mmz_free_named(const char *name, u32 phys, u32 gen)` | With `allocator=list`, frees the block named `name` at `phys`, but only if no reset came since `mmz_resets()` returned `gen`. Checked under one lock, so a block another owner took after a reset is never freed. For `xm_dvr_vb`; not in any vendor module |
 
 They return 0 or −1.
 
