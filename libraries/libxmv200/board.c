@@ -483,6 +483,15 @@ static int bpu_online(const struct xmv200_sns *sn,
   return 1;
 }
 
+/* one mode, or two register tables for it (the vendor's builds differ) */
+static int same_mode(const struct xmv200_sns_mode *a,
+                     const struct xmv200_sns_mode *b) {
+  return a == b ||
+         (a && b && mode_lanes(a) == mode_lanes(b) &&
+          !a->attr.p720 == !b->attr.p720 && !a->attr.hdr == !b->attr.hdr &&
+          !a->attr.sync == !b->attr.sync);
+}
+
 /* an online tuning standing in for another of the same sensor and mode
  * where the RAM is short (bpu_online), not a mode of its own */
 static int online_alternate(const struct xmv200_sns *s) {
@@ -499,7 +508,7 @@ static int online_alternate(const struct xmv200_sns *s) {
     if (o != s && !strcasecmp(o->name, s->name) &&
         !strcmp(o->tuning->chip, s->tuning->chip) &&
         xmv200_tuning_bpu(o->tuning) &&
-        xmv200_sns_find(o->name, o->tuning, &d2) == m)
+        same_mode(xmv200_sns_find(o->name, o->tuning, &d2), m))
       return 1;
   }
   return 0;

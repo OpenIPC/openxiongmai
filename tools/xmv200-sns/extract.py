@@ -30,6 +30,11 @@ BUILDS = {
     # X6C-WEQ's V5.04.R02.20241125 firmware
     "7d3a3a1ffcc84eb6d7bf3c41b8b9c2c8": (
         "xm530v200", [(0x8000, 0, 0x9666C), (0xA7000, 0x97000, 0x60C0)]),
+    # the XM530V200's 64 MB products' ("[libsns]:Dec  9 2023 10:09:47 27056"),
+    # from the X4C-WQ-BL's V5.00.R02.20231215 firmware: the tables of the
+    # sensors it runs online that are not the X6C-WEQ's
+    "55740b5186a6afa8f338b17f6efe7adb": (
+        "xm530v200_x4c", [(0x8000, 0, 0x7C2D4), (0x8C2D4, 0x7C2D4, 0x4BA8)]),
     # the XM533's ("Aug 26 2025 13:20:22 b7cb00d"), X3-WQ-B V5.04.R02.20250828
     "8002f9bb4c854d0058bca563df2d328b": (
         "xm533", [(0x8000, 0, 0x536A0), (0x636A0, 0x536A0, 0x1648)]),
