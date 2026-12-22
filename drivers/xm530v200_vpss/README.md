@@ -14,7 +14,7 @@ HDR is different. There the ISP's BPU runs online: its output goes straight to t
 - While the ISP is online, the driver programs group 0's channels into the scalers and the store.
 - At each channel's frame start (IRQ 68, +0x8705C) it programs the next buffer. At the frame end (+0x8704C) the filled buffer goes on to the channel's binding, as above.
 
-The online path covers one group and no splices or VO.
+The online path covers one group and no splices or VO. `/sys/module/open_vpss/parameters/online_store` is 1 on a module whose online store works; libxmv200 keeps sensors up to 1080p offline without it (older modules let no picture through).
 
 The engine scales in two stages. First the input, cropped by the group, goes to a middle picture as large as the largest channel or the input (at most 2640 wide). Then each channel is scaled from that. A channel the size of an uncropped input takes the input buffer itself. Splicing puts two groups' channels into one picture: modes 1/2 top/bottom, 3/4 left/right.
 

@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "xmv200.h"
+#include "xmv200_priv.h"
 
 static int open_once(int *fd, const char *path) {
   if (*fd < 0)
@@ -162,7 +163,7 @@ static int mmz_fd = -1;
 #define MMZ_LIVE 64
 static uint32_t mmz_live[MMZ_LIVE];
 
-static uint32_t mmz_param(const char *mod, const char *name) {
+static uint32_t mod_param(const char *mod, const char *name) {
   char path[96], line[32];
   FILE *f;
   int ok;
@@ -179,14 +180,18 @@ uint32_t xmv200_ram_mb(void) {
   static const char *mods[] = {"open_mmz", "mmz"};
 
   for (unsigned i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
-    uint32_t start = mmz_param(mods[i], "mmz_start"),
-             size = mmz_param(mods[i], "mmz_size");
+    uint32_t start = mod_param(mods[i], "mmz_start"),
+             size = mod_param(mods[i], "mmz_size");
 
     /* the V200 series' DDR starts at 0x80000000 */
     if (start >= 0x80000000u && size)
       return (start - 0x80000000u + size) >> 20;
   }
   return 0;
+}
+
+int xmv200_online_store(void) {
+  return mod_param("open_vpss", "online_store") == 1;
 }
 
 int xmv200_mmz_reset(void) {
