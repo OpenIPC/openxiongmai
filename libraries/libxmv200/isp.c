@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "awb.h"
@@ -644,6 +645,35 @@ int xmv200_isp_start(const struct xmv200_isp_cfg *cfg) {
   return 0;
 }
 
+/* The frame that ISP_EXIT cut into, let out: isp.ko only clears the
+ * engines' enables, and their DMA goes on for the frame they are in. With
+ * the ISP's clock cut under it (sensor_clocks_off, or the next start's PLL
+ * program) the bus is left hanging, and the board with it: then, or when
+ * the clock comes back (#110, an X2-WQ2 within 3 to 15 restarts). A frame
+ * and some, the sensors still streaming; whole, whatever signals come (a
+ * streamer stops on one). */
+static void isp_drain(void) {
+  uint32_t fps = cur_cfg.attr.fps ? cur_cfg.attr.fps : 10;
+  struct timespec t = {0, 1000000000 / (fps < 10 ? 10 : fps) + 20000000};
+
+  while (nanosleep(&t, &t) && errno == EINTR)
+    ;
+}
+
+/* An ISP left running by a process that died (a streamer killed, or
+ * crashed and started again) stopped the same way, before this one's clock
+ * program: that hung the board as well */
+void xmv200_isp_quiesce(void) {
+  uint32_t zero = 0;
+  int fd;
+
+  if (isp_fd >= 0 || (fd = open("/dev/isp", O_RDWR)) < 0)
+    return;
+  ioctl(fd, ISP_EXIT, &zero);
+  isp_drain();
+  close(fd);
+}
+
 void xmv200_isp_stop(void) {
   uint32_t zero = 0;
 
@@ -655,6 +685,7 @@ void xmv200_isp_stop(void) {
   if (isp_fd < 0)
     return;
   ioctl(isp_fd, ISP_EXIT, &zero);
+  isp_drain();
   if (isp_page)
     munmap(isp_page, isp_page_len);
   isp_page = NULL;

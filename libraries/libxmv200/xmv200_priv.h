@@ -118,6 +118,8 @@ const struct xmv200_model *xmv200_model_of(const char *chip);
 
 int xmv200_isp_start(const struct xmv200_isp_cfg *cfg);
 void xmv200_isp_stop(void);
+/* an ISP another process left running, stopped; nothing if this one runs it */
+void xmv200_isp_quiesce(void);
 /* the digital gain (isp.ko 0x4964, 0x100 = 1x) the frame thread sends with
  * every frame, on the chips that answer each frame wait */
 void xmv200_isp_set_dgain(uint32_t chn, uint32_t gain);

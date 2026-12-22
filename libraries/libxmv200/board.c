@@ -622,7 +622,7 @@ static void sensor_clocks_off(void) {
 /* the sensors answer only once they are clocked */
 static void sensor_clocks_on(const char *family) {
   const struct xmv200_chip *chip = NULL;
-  uint32_t c74 = 0xc104c103, c78 = 0xc105c0ff;
+  uint32_t c74 = 0xc104c103, c78 = 0xc105c0ff, pll, rst;
 
   for (int i = 0; i < xmv200_sns_n; i++)
     if (!strcmp(xmv200_sns_tab[i].tuning->chip, family)) {
@@ -636,6 +636,12 @@ static void sensor_clocks_on(const char *family) {
   /* the module loader set them (XM232: its 0x74 is the encoder's clock) */
   if (!chip || chip->sys_clocks || chip->vi_mu)
     return;
+  /* the PLL below is the ISP's too. Found on, with the ISP out of reset (a
+   * boot leaves both off, and a stop puts the PLL back), a process that
+   * died left the ISP running. */
+  if (chip->n_probe_pll && !xmv200_reg_read(SYS + 0x10, &pll) &&
+      pll >> 31 && !xmv200_reg_read(SYS + 0x11c, &rst) && (rst & 1))
+    xmv200_isp_quiesce();
   xmv200_reg_write(SYS, 1);
   xmv200_reg_write(SYS + 0x74, c74);
   xmv200_reg_write(SYS + 0x78, c78);
@@ -1064,6 +1070,7 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
 int xmv200_board_start(const char *name, struct xmv200_board_info *info) {
   struct xmv200_layout l;
 
+  xmv200_layout_stop(); /* a running one first: "auto" clocks the sensors */
   if (xmv200_board_layout(name, &l))
     return -1;
   return xmv200_layout_start(&l, info);

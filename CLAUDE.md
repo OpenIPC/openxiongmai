@@ -186,6 +186,7 @@ An open `libisp_XM530.so`, the vendor ISP library majestic loads (63 KB, libc on
   `sys.ko`'s bind takes the whole 0x600-byte table each time. A stream is VENC channel n and its group's VPSS channel by its place in the group.
 - **`isp.c`:**
   - `isp.ko` takes 'I' commands with no size in the number, each copying a fixed struct, plus the shared pages (mmap after `0x400c490c`, as many as the tuning's page image).
+  - `ISP_EXIT` (`0x495f`) only clears the engines' enables; their DMA goes on for the frame they are in. Cutting or reprogramming the ISP's PLL (`0x20000010`) before that frame is out hangs the board hard, then or when the clock comes back, whatever the layouts (#110). So `xmv200_isp_stop()` waits a frame after it, and a start that finds the PLL on with the reset released (`0x2000011c` = 1; a boot leaves both off) first stops the ISP a dead process left running. Keep any new clock write after such a wait.
   - Each channel runs its tuning's program (`sns_tuning.h`). The structural payloads (`0x490e`, `0x4980`, `0x4908`, `0x4912`) are built from the tuning's capture and the channel's place.
   - On the XM535, `0x490e` byte 8 is the channel's VICU/phy. `0x4980` has a 12-word form with the VI device.
   - `isp.ko`'s `iw_ioctl` checks the channel field only as `< 3` signed. A garbage channel oopses the kernel.
