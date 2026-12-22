@@ -106,12 +106,13 @@ The XM530V200's 64 MB products load `vi.ko` instead of `vpss.ko`, and their `isp
 | firmware (`isp.ko`) | isp | vi | vb | hevc | mmz | sys | venc | `CAP_MMAP` |
 |---|---|---|---|---|---|---|---|---|
 | 85X40 V5.00.R02.20230704, X3-WR-BL V5.00.R02.20230826 | 0xbf025000+0x584 | 0xbf03f000+0x261c | 0xbf00a000+0x814 | 0xbf05f000+0x500 | 0xbf005000+0xb44 | 0xbf00f000+0x94 | 0xbf058000+0x2fc | 0xbf025000+0x3a4 |
+| X4C-WQ-BL V5.00.R02.20231215 | 0xbf025000+0x584 | 0xbf040000+0x2b9c | 0xbf00a000+0x814 | 0xbf061000+0x500 | 0xbf005000+0xb44 | 0xbf00f000+0x94 | 0xbf05a000+0x2fc | 0xbf025000+0x3a4 |
 
-The X2-WQ, X2-WQ-M and X2-WR firmware (2022 and early 2023) has an older `isp.ko`, whose 0x4962 is laid out one byte further on: its captures don't fit `open_isp`. The daemon doesn't name the sensor on the console, so name the tuning from the chip ID (`sensors_xm530v200.list`) and keep it only where its sensor runs are its driver's (`make -C ../xmv200-sns check`; a busy host can let the AE write more runs before the snapshot: capture again). The 2023 daemons' SC223A, SC2336 and SC2336P tables are not the drivers' (1088 and 1086 lines), and their SC1346 and SC1A4T runs differ: those sensors' online tunings are their offline ones made online by `derive_online.py`, which writes the four differences every captured pair shows:
+The X2-WQ, X2-WQ-M and X2-WR firmware (2022 and early 2023) has an older `isp.ko`, whose 0x4962 is laid out one byte further on: its captures don't fit `open_isp`. The daemon doesn't name the sensor on the console, so name the tuning from the chip ID (`sensors_xm530v200.list`) and keep it only where its sensor runs are its driver's (`make -C ../xmv200-sns check`; a busy host can let the AE write more runs before the snapshot: capture again). The SC2336's and SC2336P's online tunings are the X4C-WQ-BL's, 1086 lines at 20 fps, captured on one lane (`MipiAttr="1LANE_10BIT"` in the image's U-Boot environment; as shipped that board runs two). The SC2336's table is the X6C-WEQ's; the SC2336P's has one write more (0x440e), so the driver has it as a mode of its own (`../xmv200-sns/xm530v200_x4c`). The 2023 daemons' SC223A table is not the driver's (1088 lines), and their SC1346 and SC1A4T runs differ: those sensors' online tunings are their offline ones made online by `derive_online.py`, which writes the four differences every captured pair shows:
 
 ```sh
-./derive_online.py ../../libraries/libxmv200/sns_sc2336_tuning.c sc2336_online \
-    > ../../libraries/libxmv200/sns_sc2336_online_tuning.c
+./derive_online.py ../../libraries/libxmv200/sns_sc223a_tuning.c sc223a_online \
+    > ../../libraries/libxmv200/sns_sc223a_online_tuning.c
 ```
 
 `gen_all.sh` makes both: a capture directory `<id>.online` gives `sns_<sensor>_online_tuning.c`, named from `<id>`'s capture's console, and the sensors in `derive_online.list` without such a capture get theirs from `derive_online.py`.

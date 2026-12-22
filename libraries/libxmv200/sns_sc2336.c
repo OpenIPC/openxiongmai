@@ -22,6 +22,8 @@ extern const struct xmv200_sns_reg sc2336_dvp[158], sc2336_720p_mipi[168],
     sc2336_mipi_1lane[158], sc2336_mipi[149], sc2336p_mipi_1lane[151],
     sc2336p_mipi[149], sc2336p_dvp[160], sc2337p_dvp[158],
     sc2337p_mipi_1lane[158], sc2337p_mipi[150];
+/* the 64 MB products' libsns's (sns_sc2336_x4c_regs.c) */
+extern const struct xmv200_sns_reg sc2336p_x4c_mipi_1lane[152];
 
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define MAX_CHN 3
@@ -382,6 +384,9 @@ static const struct xmv200_sns_mode sc2336p_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2336p_mipi_1lane),
     MODE("1080p mipi", 0, 0, 0, sc2336p_mipi),
     DVP_FLIP_ROW_MODE("1080p dvp", sc2336p_dvp),
+    /* the first mode as the 64 MB products' Dec 2023 libsns has it, with
+     * 0x440e: the online tuning's, at 20 fps */
+    MODE("1080p mipi 1 lane", 0, 1, 0, sc2336p_x4c_mipi_1lane),
 };
 static const struct xmv200_sns_mode sc2337p_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2337p_mipi_1lane),
