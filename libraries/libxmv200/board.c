@@ -23,6 +23,8 @@
 
 #define SYS 0x20000000
 #define VI 0x30000000
+/* the tallest picture the BPU runs offline in little RAM */
+#define OFFLINE_MAX_HEIGHT 1088
 /* a VB buffer this big (an 8 MP picture, 12 MB; 5 MP is 7 MB) is one of two:
  * three of each, for the stream and the ISP output, would not fit MMZ */
 #define VB_BIG 0x800000
@@ -437,7 +439,9 @@ static const struct xmv200_sns *in_mode(const struct xmv200_sns *sn,
  * (chip.c online_mb), as much as the camera has; -1 elsewhere. Only where
  * the online store can make the layout's streams: one sensor (it takes VPSS
  * group 0 alone, unspliced), no stream larger than its picture (it only
- * scales down), and open_isp with open_vpss (vpss_isp_online) loaded. */
+ * scales down), and open_isp with open_vpss (vpss_isp_online) loaded. An
+ * open_vpss without a working online store (firmware older than the
+ * streamer) lets no picture through: what fits offline stays there. */
 static int bpu_online(const struct xmv200_sns *sn,
                       const struct xmv200_layout *l) {
   const struct xmv200_chip *cp = xmv200_chip_of(sn->tuning);
@@ -457,6 +461,16 @@ static int bpu_online(const struct xmv200_sns *sn,
             "and open_isp with open_vpss\n",
             ram);
     return 0;
+  }
+  if (!xmv200_online_store()) {
+    int fits = sn->tuning->height <= OFFLINE_MAX_HEIGHT;
+
+    fprintf(stderr,
+            "libxmv200: %u MB of RAM, but this open_vpss has no working "
+            "online store (update the firmware)%s\n",
+            ram, fits ? "; the BPU stays offline" : "");
+    if (fits)
+      return 0;
   }
   for (int s = 0; s < l->n_streams; s++)
     if (l->stream[s].width > w || l->stream[s].height > h) {

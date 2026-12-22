@@ -135,6 +135,12 @@ MODULE_PARM_DESC(rst, "reset the engine: 0 never, 1 at init and each picture, 2 
 static int spec;
 module_param(spec, int, 0444);
 MODULE_PARM_DESC(spec, "the vendor's special memory modes: 0, 1 (a frame of latency), 4 (always)");
+/* For libxmv200, which runs 64 MB cameras' BPU online only where it reads 1
+ * here: modules before it let no online picture through, and a streamer can
+ * be newer than the firmware under it. 0 keeps the library offline. */
+static int online_store = 1;
+module_param(online_store, int, 0444);
+MODULE_PARM_DESC(online_store, "tells libxmv200 that the online store works: 1, or 0 to keep it offline");
 
 struct chn {
 	u32 enabled;

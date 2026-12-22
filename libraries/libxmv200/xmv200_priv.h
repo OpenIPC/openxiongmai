@@ -117,6 +117,8 @@ struct xmv200_model {
 const struct xmv200_model *xmv200_model_of(const char *chip);
 
 int xmv200_isp_start(const struct xmv200_isp_cfg *cfg);
+/* does the loaded open_vpss say its online store works */
+int xmv200_online_store(void);
 void xmv200_isp_stop(void);
 /* an ISP another process left running, stopped; nothing if this one runs it */
 void xmv200_isp_quiesce(void);
