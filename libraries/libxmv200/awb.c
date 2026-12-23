@@ -595,9 +595,11 @@ int xmv200_awb_init(const struct xmv200_isp_cfg *c) {
     uint32_t off = at[ch < n ? ch : 0];
 
     memcpy(a->ctx, t->page + off, CTX_SIZE);
-    /* the XM530V200's page: per channel 0x2a88, the ISP context at 0x8c,
-     * the AWB's 0x1188 + 0x868 after it */
-    if ((off - 0x1a7c) % 0x2a88 == 0 && off >= 0x1a7c)
+    /* the XM530V200's page: the first channel's ISP context at 0x8c, each
+     * channel's AWB context 0x1188 + 0x868 after its ISP one. The channels
+     * are 0x2a88 apart, or 0x2a34 in the 2023 isp's page (the tunings for a
+     * MIPI sensor beside a DVP one). */
+    if (t->chip && !strcmp(t->chip, "xm530v200") && at[0] == 0x1a7c)
       a->isp = t->page + off - 0x1188 - 0x868;
     a->gain = 100;
     a->chroma = 0x100;
