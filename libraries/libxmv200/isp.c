@@ -204,7 +204,8 @@ static uint32_t start_flip(const struct xmv200_isp_cfg *cfg,
 /* the image blocks a channel's program last sent: image.c's and nr.c's
  * starting point (the tuning's own setting) */
 static const uint32_t img_cmds[XMV200_IMG_BLOCKS] = {
-    0x49de, 0x49df, 0x49e4, 0x49f0, 0x4968, 0x49db, 0x49dc};
+    0x49de, 0x49df, 0x49e4, 0x49f0, 0x4968, 0x49db, 0x49dc,
+    0x49e6, 0x49e8, 0x496b, 0x4975, 0x496e, 0x497f, 0x49e3};
 static struct {
   uint32_t size;
   uint8_t data[XMV200_IMG_MAX];
