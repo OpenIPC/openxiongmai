@@ -652,10 +652,11 @@ int xmv200_isp_start(const struct xmv200_isp_cfg *cfg) {
  * program) the bus is left hanging, and the board with it: then, or when
  * the clock comes back (#110, an X2-WQ2 within 3 to 15 restarts). A frame
  * and some, the sensors still streaming; whole, whatever signals come (a
- * streamer stops on one). */
-static void isp_drain(void) {
-  uint32_t fps = cur_cfg.attr.fps ? cur_cfg.attr.fps : 10;
-  struct timespec t = {0, 1000000000 / (fps < 10 ? 10 : fps) + 20000000};
+ * streamer stops on one). frame_ms: the sensors' frame, a slow shutter's
+ * at the longest. */
+static void isp_drain(uint32_t frame_ms) {
+  uint32_t ms = frame_ms + 20;
+  struct timespec t = {ms / 1000, ms % 1000 * 1000000};
 
   while (nanosleep(&t, &t) && errno == EINTR)
     ;
@@ -671,7 +672,7 @@ void xmv200_isp_quiesce(void) {
   if (isp_fd >= 0 || (fd = open("/dev/isp", O_RDWR)) < 0)
     return;
   ioctl(fd, ISP_EXIT, &zero);
-  isp_drain();
+  isp_drain(1000 / XMV200_SLOW_FPS_MIN + 1); /* its frame rate unknown */
   close(fd);
 }
 
@@ -686,7 +687,9 @@ void xmv200_isp_stop(void) {
   if (isp_fd < 0)
     return;
   ioctl(isp_fd, ISP_EXIT, &zero);
-  isp_drain();
+  uint32_t fps = cur_cfg.attr.fps ? cur_cfg.attr.fps : 10;
+
+  isp_drain(1000 * xmv200_ae_slow() / fps + 1);
   if (isp_page)
     munmap(isp_page, isp_page_len);
   isp_page = NULL;

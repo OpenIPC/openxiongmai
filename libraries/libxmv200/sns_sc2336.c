@@ -406,6 +406,7 @@ static const struct xmv200_sns_mode sc2337p_modes[] = {
    .init = in,                                                                 \
    .ae_default = aed,                                                          \
    .set_fps = fps,                                                             \
+   .slow_vts = 0x7fff,                                                         \
    .set_vts = set_vts,                                                         \
    .set_exposure = set_exposure,                                               \
    .again_calc = again_calc,                                                   \

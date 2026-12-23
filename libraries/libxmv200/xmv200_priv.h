@@ -167,6 +167,8 @@ void xmv200_nr_reset(void);
 #define XMV200_IMG_MAX 0x220
 const uint8_t *xmv200_isp_image_block(uint32_t chn, uint32_t cmd,
                                       uint32_t *size);
+/* how many frame lengths a frame takes now (the slow shutter): 1.. */
+uint32_t xmv200_ae_slow(void);
 /* AE's anti-flicker: mains hz (50, 60), 0 off */
 void xmv200_ae_set_flicker(int hz);
 /* the running layout's streams, for the covers: each stream's picture per
