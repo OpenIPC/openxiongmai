@@ -107,6 +107,7 @@ struct awb {
   const uint8_t *isp; /* the ISP context in the page (XM530V200), or NULL */
   uint32_t gain;      /* the sensor's total gain, 100 = 1x */
   uint32_t chroma;    /* the chroma gain for it, 0x100 = 1x */
+  uint32_t floor, green; /* the zones' floor, and their green above it */
   uint32_t bl_sent;   /* the black level last sent, +1 (0: none) */
 };
 
@@ -214,6 +215,82 @@ static int zones(const uint8_t *z, int32_t r, int32_t g, int32_t b) {
 
 static uint32_t clamp_u(uint32_t v, uint32_t max) { return v > max ? max : v; }
 
+static int cmp16(const void *a, const void *b) {
+  return *(const uint16_t *)a - *(const uint16_t *)b;
+}
+
+/*
+ * The floor under the zones at high gain. The black level comes off before
+ * the noise reduction and stops at 0, so noise about black leaves a mean of
+ * its own, the same in R, G and B: 20 at 64x, 70 at 200x on two SC2336
+ * (2-line exposures), where the picture's green is 150. As colour it is
+ * white under any light, and white balance gains made for the light turn it
+ * pink. It is the darkest zones' lowest channel, at most what the gain can
+ * make of it. Taken off the zones; green: what is left there, on average.
+ * Measured on the XM530V200 only, so the others keep their zones.
+ */
+static void floor_off(struct awb *a, uint16_t *st) {
+  uint16_t lo[N_ZONES];
+  uint32_t sum = 0, p, max = a->gain * 35 / 10000;
+
+  if (!a->isp)
+    return;
+  for (int i = 0; i < N_ZONES; i++) {
+    uint16_t r = st[i], g = st[N_ZONES + i], b = st[2 * N_ZONES + i];
+
+    lo[i] = r < g ? (r < b ? r : b) : g < b ? g : b;
+  }
+  qsort(lo, N_ZONES, sizeof(lo[0]), cmp16);
+  p = lo[N_ZONES / 20];
+  p = p < max ? p : max;
+  for (int i = 0; i < 3 * N_ZONES; i++)
+    st[i] = st[i] > p ? st[i] - p : 0;
+  for (int i = 0; i < N_ZONES; i++)
+    sum += st[N_ZONES + i];
+  a->floor = p;
+  a->green = sum / N_ZONES;
+}
+
+/* a gain for the light, for the picture with the floor in it */
+static uint32_t with_floor(const struct awb *a, uint32_t gain) {
+  uint32_t s = a->green, p = a->floor;
+
+  if (!p || !gain) /* gain: 0x100 = 1x */
+    return gain;
+  return (uint32_t)(((uint64_t)(s + p) * gain << 8) /
+                    (((uint64_t)s << 8) + (uint64_t)p * gain));
+}
+
+/*
+ * In the dark (the floor a 16th of the light and more) next to no zone may
+ * look white: infrared, a status LED. The gains then follow the LED, or
+ * stay at the sensor's reference white. How far to take the whole picture
+ * as grey instead: 0..0x100, all of it from a floor as high as an 8th of the
+ * light and no whites, none with an 8th of the picture white.
+ */
+static uint32_t few_whites(const struct awb *a, uint32_t total) {
+  uint32_t dark = a->green ? a->floor * 0x400 / a->green : 0, enough = 0;
+
+  for (int i = 0; i < 64; i++)
+    enough += a->weight[i]; /* each for 8 zones: an 8th of the picture */
+  if (!a->floor || dark <= 0x40 || total >= enough)
+    return 0;
+  dark = dark < 0x80 ? (dark - 0x40) * 4 : 0x100;
+  return dark * (enough - total) / enough;
+}
+
+/* the gain making a channel's mean green's, 0x400 = 1x */
+static uint32_t grey_gain(const uint16_t *c, const uint16_t *g) {
+  uint32_t sc = 0, sg = 0;
+
+  for (int i = 0; i < N_ZONES; i++) {
+    sc += c[i];
+    sg += g[i];
+  }
+  return clamp_u((uint32_t)(((uint64_t)sg * 0x400 + sc / 2) / (sc ? sc : 1)),
+                 0x1000);
+}
+
 /* the core (the daemon's per-frame run): 0 with new gains, -1 too few
  * white zones */
 static int core(int c, struct awb *a, const uint16_t *st) {
@@ -222,6 +299,7 @@ static int core(int c, struct awb *a, const uint16_t *st) {
   uint32_t er, eg, eb, total = 0, wsum = 0, binsel, lim, k;
   uint32_t wr = 0, wg = 0, wb = 0, ur = 0, ug = 0, ub = 0;
   uint32_t graw, braw, r10, g10, b10, nr, ng, nb, mx, mn, sat;
+  uint32_t few;
   int cyc = a->cycle;
 
   if (cyc < 1 || !a->eval_r || !a->eval_b) {
@@ -284,7 +362,8 @@ static int core(int c, struct awb *a, const uint16_t *st) {
         break;
     }
   }
-  if (a->min_zones * N_ZONES > (total & 0xffff) * 0x400)
+  few = few_whites(a, total);
+  if (a->min_zones * N_ZONES > (total & 0xffff) * 0x400 && few < 0x100)
     return -1;
   lim = a->bin_extra + (uint16_t)(binsel + bin_add[a->sat_idx < 132 ? a->sat_idx : 131]);
   if (lim < a->bin_min)
@@ -313,6 +392,10 @@ static int core(int c, struct awb *a, const uint16_t *st) {
                  0xffff);
   a->eval_r = graw;
   a->eval_b = braw;
+  if (few) {
+    graw = (graw * (0x100 - few) + grey_gain(R, G) * few) >> 8;
+    braw = (braw * (0x100 - few) + grey_gain(B, G) * few) >> 8;
+  }
   if (a->raw[0] == 0xfffe || cyc > 3) {
     a->raw[0] = graw;
     a->raw[1] = 0x400;
@@ -684,7 +767,7 @@ void xmv200_awb_set_gain(uint32_t chn, uint32_t gain) {
   if (chn < MAX_CHN && awb[chn].on) {
     awb[chn].gain = gain;
     black_level(chn, &awb[chn]);
-    xmv200_nr_set_gain(chn, awb[chn].isp, gain);
+    xmv200_nr_set_gain(chn, awb[chn].isp, awb[0].isp, gain);
   }
 }
 
@@ -715,8 +798,10 @@ int xmv200_awb_frame(uint32_t chn) {
     return 0;
   }
   if (op != 1) {
-    if (!xmv200_isp_stats(stat_fd, chn, st, sizeof(st)))
+    if (!xmv200_isp_stats(stat_fd, chn, st, sizeof(st))) {
+      floor_off(a, st);
       ok = core(chn, a, st);
+    }
   }
   if (op == 1) { /* manual */
     r = U16(a->ctx, 8);
@@ -727,6 +812,8 @@ int xmv200_awb_frame(uint32_t chn) {
     g = (a->out[1] + 1) >> 2;
     b = (a->out[2] + 1) >> 2;
     bias(a, &r, &b);
+    r = with_floor(a, r);
+    b = with_floor(a, b);
   }
   send_gains(chn, a, r, g, b);
   send_ccm(chn, a);
