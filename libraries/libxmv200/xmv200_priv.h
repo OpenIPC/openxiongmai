@@ -160,6 +160,9 @@ int xmv200_isp_flip_window(uint32_t c);
  * forgotten */
 void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, const uint8_t *first,
                         uint32_t gain);
+/* the least of 0x49e6's words 16 and 17, the hold on the sharpening's
+ * overshoot and undershoot (255: none left); 0: the tables' */
+void xmv200_nr_set_halo(uint32_t chn, uint8_t least);
 void xmv200_nr_reset(void);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
