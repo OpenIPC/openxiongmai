@@ -14,7 +14,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -73,7 +72,7 @@ static void sc2336_init(const struct xmv200_sns_dev *d,
   reset_state(d->chn);
   table(d, m);
   if (m->regs == sc2336_mipi) {
-    usleep(100);
+    xmv200_sns_delay(100);
     if (a->vmode == 25) { /* the 25 fps line timing */
       w(d, 0x3222, 0x02);
       w(d, 0x322e, 0x08);
@@ -83,7 +82,7 @@ static void sc2336_init(const struct xmv200_sns_dev *d,
       w(d, 0x3250, 0x40);
     }
   }
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void sc2336p_init(const struct xmv200_sns_dev *d,
@@ -91,7 +90,7 @@ static void sc2336p_init(const struct xmv200_sns_dev *d,
                          const struct xmv200_sns_attr *a) {
   reset_state(d->chn);
   table(d, m);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void sc2337p_init(const struct xmv200_sns_dev *d,
@@ -100,7 +99,7 @@ static void sc2337p_init(const struct xmv200_sns_dev *d,
   reset_state(d->chn);
   table(d, m);
   if (m->regs == sc2337p_mipi)
-    usleep(20000);
+    xmv200_sns_delay(20000);
 }
 
 /* ---- AE limits ---- */
@@ -432,7 +431,7 @@ static void w1_init(const struct xmv200_sns_dev *d,
                     const struct xmv200_sns_attr *a) {
   reset_state(d->chn);
   table(d, m);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void w1_ae_default(const struct xmv200_sns_attr *a,
@@ -632,7 +631,7 @@ static void xm535_init(const struct xmv200_sns_dev *d,
       w(d, m->regs[i].reg, m->regs[i].val);
     sync2_writes(d, a);
     w(d, 0x0100, 0x01);
-    usleep(20000);
+    xmv200_sns_delay(20000);
     return;
   }
   if ((m->regs == xm535_sc2336p_mipi_1lane_sync ||
@@ -649,7 +648,7 @@ static void xm535_init(const struct xmv200_sns_dev *d,
   } else {
     table(d, m);
   }
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void xm535_ae_default(const struct xmv200_sns_attr *a,
@@ -887,7 +886,7 @@ static void xm533_sc2337p_init(const struct xmv200_sns_dev *d,
   if (a->dvp || a->p720)
     return;
   table(d, m);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static const struct xmv200_sns_mode xm533_sc2336p_modes[] = {
@@ -990,7 +989,7 @@ static void xm232_init(const struct xmv200_sns_dev *d,
     w(d, 0x3652, (r(d, 0x3652) & 0xf8) | 0x02);
   w(d, 0x302c, 0x00);
   w(d, 0x0100, 0x01);
-  usleep(10000);
+  xmv200_sns_delay(10000);
 }
 
 static void xm232_ae_default(const struct xmv200_sns_attr *a,

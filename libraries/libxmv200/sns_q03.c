@@ -18,7 +18,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -54,7 +53,7 @@ static void init(const struct xmv200_sns_dev *d,
     st[d->chn].valid = 0;
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void limits(struct xmv200_sns_ae *ae, uint32_t full, uint32_t max) {
@@ -132,7 +131,7 @@ static void vts_write(const struct xmv200_sns_dev *d, uint32_t vts,
     vts = 4000;
   ae->full_lines = vts;
   ae->max_lines = vts - margin;
-  usleep(100000);
+  xmv200_sns_delay(100000);
   if (d->chn < MAX_CHN && st[d->chn].valid & 1 &&
       ae->max_lines < st[d->chn].exposure)
     set_exposure(d, ae->max_lines);

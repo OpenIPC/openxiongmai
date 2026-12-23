@@ -16,7 +16,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -56,7 +55,7 @@ static void init(const struct xmv200_sns_dev *d,
     t = f37p_mipi_25fps, n = N(f37p_mipi_25fps);
   for (int i = 0; i < n; i++)
     w(d, t[i].reg, t[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,

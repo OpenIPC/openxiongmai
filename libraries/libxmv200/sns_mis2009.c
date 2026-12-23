@@ -18,7 +18,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -53,7 +52,7 @@ static void init(const struct xmv200_sns_dev *d,
     w(d, m->regs[i].reg, m->regs[i].val);
   if (m->regs == mis2009_dvp)
     w(d, 0x3008, d->chn == 2 ? 0 : 0xff);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -131,7 +130,7 @@ static void set_vts(const struct xmv200_sns_dev *d, uint32_t vts,
   ae->max_lines = vts - 2;
   clamp_exposure(d, ae);
   w(d, 0x3006, 2);
-  usleep(100000);
+  xmv200_sns_delay(100000);
   w(d, 0x3200, vts >> 8);
   w(d, 0x3201, vts & 0xff);
   w(d, 0x3006, 0);
@@ -234,7 +233,7 @@ static void xm533_init(const struct xmv200_sns_dev *d,
     memset(&st[d->chn], 0, sizeof(st[d->chn]));
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void xm533_set_flip(const struct xmv200_sns_dev *d, int mirror,
@@ -292,7 +291,7 @@ static void xm535_init(const struct xmv200_sns_dev *d,
   if (m->regs == xm535_mis2009_dvp)
     w(d, 0x3008, 0xff);
   else
-    usleep(20000);
+    xmv200_sns_delay(20000);
 }
 
 static void xm535_set_fps(const struct xmv200_sns_dev *d,

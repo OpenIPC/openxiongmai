@@ -14,7 +14,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -55,7 +54,7 @@ static void init(const struct xmv200_sns_dev *d,
   }
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(10000);
+  xmv200_sns_delay(10000);
   w(d, 0x4418, 0x0a);
   w(d, 0x363d, 0x10);
   w(d, 0x4419, 0x80);

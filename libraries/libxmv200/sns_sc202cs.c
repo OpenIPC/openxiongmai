@@ -13,7 +13,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -52,7 +51,7 @@ static void init(const struct xmv200_sns_dev *d,
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
   w(d, 0x0100, 0x01);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,

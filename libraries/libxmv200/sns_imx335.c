@@ -14,7 +14,6 @@
  * the vendor's window registers.
  */
 
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -41,14 +40,14 @@ static void init(const struct xmv200_sns_dev *d,
   hmax_cache = 0;
   w(d, 0x3000, 1);
   w(d, 0x3004, 4);
-  usleep(50000);
+  xmv200_sns_delay(50000);
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(10000);
+  xmv200_sns_delay(10000);
   w(d, 0x3000, 0);
-  usleep(50000);
+  xmv200_sns_delay(50000);
   w(d, 0x3002, 0);
-  usleep(50000);
+  xmv200_sns_delay(50000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -113,7 +112,7 @@ static void set_vts(const struct xmv200_sns_dev *d, uint32_t vts,
   if (hmax_cache == h >> 4)
     return;
   hmax_cache = h >> 4;
-  usleep(30000);
+  xmv200_sns_delay(30000);
   w(d, 0x3034, (h & 0x7fff) >> 7);
   w(d, 0x3035, (h & 0x7fffff) >> 15);
 }

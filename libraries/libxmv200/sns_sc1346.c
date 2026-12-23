@@ -11,7 +11,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -62,11 +61,11 @@ static void init(const struct xmv200_sns_dev *d,
     table(d, sc1346_mipi, N(sc1346_mipi));
   } else {
     table(d, sc1346_dvp, N(sc1346_dvp));
-    usleep(100);
+    xmv200_sns_delay(100);
     if (a->vmode == 21)
       w(d, 0x3641, 0x02);
   }
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -236,11 +235,11 @@ static void w1_init(const struct xmv200_sns_dev *d,
     table(d, xm535w1_sc1346_mipi, N(xm535w1_sc1346_mipi));
   } else {
     table(d, xm535w1_sc1346_dvp, N(xm535w1_sc1346_dvp));
-    usleep(100);
+    xmv200_sns_delay(100);
     if (a->vmode == 21)
       w(d, 0x3641, 0x02);
   }
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static const struct xmv200_sns_mode w1_modes[] = {
@@ -305,7 +304,7 @@ static void xm535_init(const struct xmv200_sns_dev *d,
   }
   if (m->regs == xm535_sc1346_dvp) {
     table(d, m->regs, m->n);
-    usleep(100);
+    xmv200_sns_delay(100);
     if (a->vmode == 21)
       w(d, 0x3641, 0x02);
     return;

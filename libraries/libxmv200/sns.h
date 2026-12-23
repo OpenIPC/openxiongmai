@@ -169,6 +169,10 @@ uint32_t xmv200_sns_capture_fps(const struct xmv200_sns_drv *drv,
                                 uint32_t fallback);
 /* while set, xmv200_i2c_write gives the writes to it instead of the bus */
 extern void (*xmv200_i2c_divert)(uint32_t reg, uint32_t val);
+/* a driver's wait for its sensor: none while the writes are diverted, as
+ * nothing reaches it. A start does these runs for every tuning it looks
+ * at, seconds of waits in all: use it in the drivers, not usleep(). */
+void xmv200_sns_delay(uint32_t us);
 
 /* the sensor runs a tuning of mode m has */
 int xmv200_sns_n_runs(const struct xmv200_sns_drv *drv,
