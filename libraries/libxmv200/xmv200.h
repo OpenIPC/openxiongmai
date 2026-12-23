@@ -248,7 +248,8 @@ void xmv200_ae_frame(const struct xmv200_frame *f);
  * for no such sensor (and *out untouched). */
 struct xmv200_ae_info {
   uint32_t luma;        /* the last metered, 8-bit, linear; the target is
-                         * the tuning's, 57 on the XM530V200 */
+                         * the tuning's, 57 on the XM530V200. On the frames
+                         * the picture's, the target 110 */
   uint32_t lines;       /* exposure, sensor lines */
   uint32_t exposure_us; /* the same in microseconds, 0 without a driver */
   uint32_t gain;        /* total gain, 0x100 = 1x: sensor and ISP, as the
