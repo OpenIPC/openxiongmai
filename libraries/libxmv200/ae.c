@@ -95,6 +95,7 @@ struct ae_state {
   uint64_t total;     /* the exposure set, lines x gain (0x100 = 1x) */
   unsigned n;         /* statistics steps */
   uint8_t luma;       /* the last metered, 8 bits */
+  uint8_t stats_ok;   /* on the statistics, not the frames */
 };
 
 static struct ae_state st[MAX_SNS];
@@ -103,7 +104,6 @@ static struct ae_param par;
 static const struct xmv200_sns_drv *drv; /* NULL: SmartSens registers */
 static int hdr;                          /* the short frame's exposure too */
 static int n_sns, handoff;
-static int stats_ok = 1; /* AE is on the statistics, not the frames */
 static uint32_t line_rate;          /* the sensors' lines a second, or 0 */
 static volatile uint32_t flicker; /* the half period in lines, or 0 */
 static volatile int flicker_hz;
@@ -145,7 +145,6 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
   handoff = give;
   drv = c->drv;
   hdr = drv && c->attr.hdr && drv->set_exposure_short;
-  stats_ok = 1;
   stats_seen = 0;
   params(t);
   for (int i = 0; i < n_sns; i++)
@@ -153,6 +152,7 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
                               /* the frame length less the sensor's margin */
                               .max_lines = t->chn_attr[2] - 4,
                               .lines = t->exp_lines,
+                              .stats_ok = 1,
                               .again_real = 0x20,
                               .dgain_real = 0x20,
                               .dgain = 0x100,
@@ -485,7 +485,7 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
   out->again = drv ? a->again_real << 3 >> a->again_held : 0x100u << a->again;
   out->at_max = a->total >= max;
   out->analog_spent = analog_spent(a);
-  return stats_ok;
+  return a->stats_ok;
 }
 
 void xmv200_ae_frame(const struct xmv200_frame *f) {
@@ -505,7 +505,7 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
     if (st[c].where.stream != f->chn)
       continue;
     l = meter(&st[c]);
-    stats_ok = l >= 0;
+    st[c].stats_ok = l >= 0;
     if (l < 0)
       continue;
     ae_stats_step(&st[c], l);
@@ -540,7 +540,7 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
       if (!n)
         continue;
       xmv200_md_sample(c, m, f->stride, f->width, a->where.band * band, band);
-      if (!stats_ok)
+      if (!a->stats_ok)
         ae_frame_step(a, sy / n);
       if (xmv200_awb_gains(a->where.isp_chn, (uint32_t[3]){0}))
         awb_step(a, su / n, sv / n); /* no calibration: gray world */
