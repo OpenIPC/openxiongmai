@@ -90,6 +90,9 @@ struct xmv200_sns_drv {
   void (*set_fps)(const struct xmv200_sns_dev *d,
                   const struct xmv200_sns_attr *a, uint32_t fps,
                   struct xmv200_sns_ae *ae);
+  /* the longest frame length set_vts may be given for the slow shutter; 0:
+   * none, set_vts does something else or has not been tried for it */
+  uint32_t slow_vts;
   /* frame length alone (slow shutter) */
   void (*set_vts)(const struct xmv200_sns_dev *d, uint32_t vts,
                   struct xmv200_sns_ae *ae);

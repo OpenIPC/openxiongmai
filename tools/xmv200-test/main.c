@@ -223,6 +223,10 @@ static int run(const char *board, int n, int osd) {
     if (xmv200_venc_set_rc(e[0], &rc))
       fprintf(stderr, "XMV200_RC=%s: not taken\n", rcs);
   }
+  /* XMV200_SLOW=FPS: the slow shutter, down to FPS in the dark */
+  const char *slow = getenv("XMV200_SLOW");
+  if (slow && xmv200_ae_set_slow_shutter(atoi(slow)))
+    fprintf(stderr, "XMV200_SLOW=%s: not taken\n", slow);
   /* XMV200_IMAGE="brightness,contrast,saturation,hue,sharpness,mirror,
    * flip,mono,anti_flicker" (the defaults where empty): set once a few
    * pictures are out */

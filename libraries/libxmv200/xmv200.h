@@ -264,8 +264,23 @@ struct xmv200_ae_info {
   uint8_t analog_spent; /* exposure and analog gain at their most, the
                          * latter as asked for, a temperature cap or not:
                          * what is left is digital gain, the picture's noise */
+  uint32_t fps;         /* the sensors' frame rate now (the slow shutter) */
 };
 int xmv200_ae_state(int c, struct xmv200_ae_info *out);
+/*
+ * The slow shutter, off (0) after a layout start: in the dark, once the
+ * sensor's analog gain is spent, AE lengthens the frames (all sensors'
+ * together) by whole frame lengths, down to min_fps at the least. Twice the
+ * light for half the gain, so less noise, but fewer frames and more blur
+ * where things move. The frame rate comes back with the light. The rate now
+ * is xmv200_ae_info's fps: a constant bitrate wants the encoder told
+ * (xmv200_venc_set_rc). At a layout's 12 fps, 6 gives 12 or 6.
+ * -1, and nothing changed, where the running layout cannot: a sensor whose
+ * driver has no slow_vts (the XM530V200's SC2336, SC2336P and SC2337P do),
+ * HDR, min_fps under XMV200_SLOW_FPS_MIN or over half the layout's rate.
+ */
+#define XMV200_SLOW_FPS_MIN 3
+int xmv200_ae_set_slow_shutter(uint32_t min_fps);
 /* AWB's last result for a sensor: R, G, B gains (0x100 = 1x) and the
  * colour temperature (K); -1 without its calibration */
 int xmv200_awb_state(uint32_t sensor, uint16_t gain[3], uint16_t *ct);

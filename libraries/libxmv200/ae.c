@@ -84,6 +84,8 @@ static const struct ae_param ae_default = {
 struct ae_state {
   struct xmv200_ae_sensor where;
   uint32_t max_lines; /* the frame length less the sensor's margin */
+  uint32_t full, full_max; /* the frame length at the layout's rate, and
+                            * the longest exposure in it (slow shutter) */
   uint32_t lines;     /* exposure */
   int again;          /* SmartSens without a driver: index into again_reg */
   uint32_t again_idx, again_real; /* with a driver: its step, 1/32 */
@@ -107,6 +109,10 @@ static int n_sns, handoff;
 static uint32_t line_rate;          /* the sensors' lines a second, or 0 */
 static volatile uint32_t flicker; /* the half period in lines, or 0 */
 static volatile int flicker_hz;
+/* the slow shutter: the most frame lengths a frame may take (1: off), as
+ * asked for, and how many it takes now */
+static volatile uint32_t slow_max = 1;
+static uint32_t slow = 1, base_fps;
 static int isp_fd = -1, mem_fd = -1;
 static unsigned count[XMV200_MAX_STREAMS];
 
@@ -166,6 +172,12 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
     if (max)
       st[i].max_lines = max;
     st[i].lines >>= drv->exp_shift;
+  }
+  slow_max = slow = 1; /* the sensors' start programs their own rate */
+  base_fps = c->attr.fps;
+  for (int i = 0; i < n_sns; i++) {
+    st[i].full = drv ? xmv200_isp_full_lines(where[i].isp_chn) : 0;
+    st[i].full_max = st[i].max_lines;
   }
   for (int i = 0; i < n_sns; i++)
     st[i].total = (uint64_t)(st[i].lines ? st[i].lines : 1) << 8;
@@ -282,7 +294,9 @@ static void split(struct ae_state *a, uint64_t total) {
 /* the most total can be */
 static uint64_t total_max(const struct ae_state *a) {
   const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
-  uint64_t m = (uint64_t)a->max_lines << 8;
+  uint64_t m = (uint64_t)(slow_max > slow ? a->full_max * slow_max
+                                          : a->max_lines)
+               << 8;
 
   if (drv)
     m = m * (lim && lim->again_max ? lim->again_max : 0x200) / 0x20 *
@@ -459,8 +473,81 @@ static void awb_step(struct ae_state *a, int u, int v) {
  * split's own record, not the driver's again_calc, which may keep state
  * (SC1345) and is the AE thread's to call. */
 static int analog_spent(const struct ae_state *a) {
-  return a->lines >= lines_for(UINT64_MAX, a->max_lines) && a->again_top;
+  return a->lines >= lines_for(UINT64_MAX, a->max_lines) && a->again_top &&
+         slow >= slow_max;
 }
+
+/*
+ * The slow shutter. Once the analog gain is spent, more gain is digital and
+ * brings noise with the light, so the frames get longer instead, by whole
+ * frame lengths, and shorter again when they need no more than 3/4 of the
+ * analog gain, so a light at the edge does not go back and forth.
+ * The sensors change together: they share the ISP, frame by frame.
+ */
+static uint32_t slow_for(const struct ae_state *a, uint32_t now, uint32_t max) {
+  const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
+  uint64_t top = lim && lim->again_max ? lim->again_max : 0x200; /* 1/32 */
+  uint64_t one = (uint64_t)a->full_max * top << 3; /* a frame length's */
+  uint32_t f = now < max ? now : max;
+
+  while (f < max && a->total > one * f)
+    f++;
+  while (f > 1 && a->total * 4 < one * (f - 1) * 3)
+    f--;
+  return f;
+}
+
+static int slow_step(void) {
+  uint32_t want = 1, max = slow_max;
+
+  if (max == 1 && slow == 1)
+    return 0;
+  for (int i = 0; i < n_sns; i++) {
+    uint32_t f = slow_for(&st[i], slow, max);
+
+    want = f > want ? f : want;
+  }
+  if (want == slow)
+    return 0;
+  for (int i = 0; i < n_sns; i++) {
+    struct ae_state *a = &st[i];
+    struct xmv200_sns_dev d = {a->where.bus, a->where.addr, a->where.isp_chn};
+    struct xmv200_sns_ae ae = *xmv200_isp_sns_ae(a->where.isp_chn);
+
+    /* shorter: the driver takes the exposure down first */
+    drv->set_vts(&d, a->full * want, &ae);
+    a->max_lines = want == 1 ? a->full_max : ae.max_lines;
+    split(a, a->total);
+  }
+  slow = want;
+  return 1;
+}
+
+int xmv200_ae_set_slow_shutter(uint32_t min_fps) {
+  uint32_t f;
+
+  if (!min_fps) {
+    slow_max = 1;
+    return 0;
+  }
+  /* in HDR the short frame's place depends on the frame length */
+  if (!xmv200_isp_running() || !n_sns || !drv || !drv->slow_vts || hdr ||
+      min_fps < XMV200_SLOW_FPS_MIN)
+    return -1;
+  f = base_fps / min_fps;
+  for (int i = 0; i < n_sns; i++) {
+    if (!st[i].full)
+      return -1;
+    while (f > 1 && st[i].full * f > drv->slow_vts)
+      f--;
+  }
+  if (f < 2)
+    return -1;
+  slow_max = f;
+  return 0;
+}
+
+uint32_t xmv200_ae_slow(void) { return slow; }
 
 /* the last metered luma (8 bits) and exposure of sensor c, and whether AE
  * has run out: total is clamped to total_max() on both paths, so reaching
@@ -481,10 +568,13 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
    * (SC2336's temperature cap), by whole doublings as apply() counts them */
   out->gain =
       (uint32_t)(a->total / (a->lines ? a->lines : 1) >> a->again_held);
-  out->gain_max = (uint32_t)(max / (a->max_lines ? a->max_lines : 1));
+  out->gain_max = (uint32_t)(max / (slow_max > slow ? a->full_max * slow_max
+                                    : a->max_lines  ? a->max_lines
+                                                    : 1));
   out->again = drv ? a->again_real << 3 >> a->again_held : 0x100u << a->again;
   out->at_max = a->total >= max;
   out->analog_spent = analog_spent(a);
+  out->fps = base_fps / slow;
   return a->stats_ok;
 }
 
@@ -549,6 +639,8 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
     if (m)
       munmap(m, len);
   }
+  if (changed && slow_step())
+    changed = (1 << n_sns) - 1;
   for (int c = 0; c < n_sns; c++)
     if (changed & 1 << c)
       apply(&st[c]);
