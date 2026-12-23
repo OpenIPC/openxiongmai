@@ -15,7 +15,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -64,7 +63,7 @@ static void init(const struct xmv200_sns_dev *d,
   }
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 /* the vendor's limits, its gains in 1/1024 and 1/128, here in 1/32 */

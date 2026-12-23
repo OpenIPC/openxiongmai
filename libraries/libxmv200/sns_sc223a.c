@@ -20,7 +20,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -81,7 +80,7 @@ static void init(const struct xmv200_sns_dev *d,
   }
   if (m->regs == sc223a_dvp) {
     w(d, 0x0103, 0x01);
-    usleep(20000);
+    xmv200_sns_delay(20000);
     table(d, m->regs, m->n);
     if (d->chn == 2) { /* the third sensor slaves its sync */
       w(d, 0x3000, 0x00);
@@ -100,18 +99,18 @@ static void init(const struct xmv200_sns_dev *d,
     w(d, 0x322e, 0x04);
     w(d, 0x322f, 0x4a);
     w(d, 0x0100, 0x01);
-    usleep(20000);
+    xmv200_sns_delay(20000);
     return;
   }
   /* MIPI; "mipi max" (the vendor's attr +0x23 bit 0) is the table and its
    * last two writes, 0x3650/0x3651, after the pause */
   if (m->regs == sc223a_mipi_max) {
     table(d, m->regs, m->n - 2);
-    usleep(20000);
+    xmv200_sns_delay(20000);
     table(d, m->regs + m->n - 2, 2);
   } else {
     table(d, m->regs, m->n);
-    usleep(20000);
+    xmv200_sns_delay(20000);
   }
 }
 
@@ -434,7 +433,7 @@ static void w1_init(const struct xmv200_sns_dev *d,
     memset(&st[d->chn], 0, sizeof(st[d->chn]));
   table(d, m->regs, m->n);
   if (m->regs != xm535w1_sc223a_dvp)
-    usleep(20000);
+    xmv200_sns_delay(20000);
 }
 
 static void w1_ae_default(const struct xmv200_sns_attr *a,
@@ -554,7 +553,7 @@ static void xm533_init(const struct xmv200_sns_dev *d,
   if (d->chn < MAX_CHN)
     memset(&st[d->chn], 0, sizeof(st[d->chn]));
   table(d, m->regs, m->n);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void xm533_ae_default(const struct xmv200_sns_attr *a,
@@ -709,7 +708,7 @@ static void xm535_init(const struct xmv200_sns_dev *d,
     memset(&st[d->chn], 0, sizeof(st[d->chn]));
   table(d, m->regs, m->n);
   if (m->regs != xm535_sc223a_dvp)
-    usleep(20000);
+    xmv200_sns_delay(20000);
 }
 
 static const struct xmv200_sns_mode xm535_modes[] = {

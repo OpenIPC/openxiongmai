@@ -15,7 +15,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -59,7 +58,7 @@ static void init(const struct xmv200_sns_dev *d,
   if (d->chn < MAX_CHN)
     memset(&st[d->chn], 0, sizeof(st[d->chn]));
   table(d, m->regs, m->n);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -120,7 +119,7 @@ static void set_fps(const struct xmv200_sns_dev *d,
     table(d, sc3338_mipi_25fps, N(sc3338_mipi_25fps));
   } else {
     table(d, sc3338_mipi, N(sc3338_mipi));
-    usleep(20000);
+    xmv200_sns_delay(20000);
   }
   w(d, 0x320c, hts >> 9);
   w(d, 0x320d, hts >> 1 & 0xdf);

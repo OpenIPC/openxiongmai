@@ -19,7 +19,6 @@
  * (the vendor's does nothing).
  */
 
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -57,10 +56,10 @@ static void init(const struct xmv200_sns_dev *d,
   w(d, 0x3000, 1);
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
   w(d, 0x3002, 0);
   w(d, 0x304b, 10);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -156,7 +155,7 @@ static uint32_t probe(int bus, uint8_t addr) {
 
   if (xmv200_i2c_write(bus, addr, 0x3003, 2, 1, 1) < 0)
     return 0;
-  usleep(50000);
+  xmv200_sns_delay(50000);
   if (xmv200_i2c_read(bus, addr, 0x3008, 2, &hi, 1) ||
       xmv200_i2c_read(bus, addr, 0x301e, 2, &lo, 1) ||
       ((hi & 0xff) << 8 | (lo & 0xff)) != 0xa0b2 ||
@@ -202,10 +201,10 @@ static void w1_init(const struct xmv200_sns_dev *d,
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
   w(d, 0x3000, 0);
-  usleep(20000);
+  xmv200_sns_delay(20000);
   w(d, 0x3002, 0);
   w(d, 0x304b, 10);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static const struct xmv200_sns_mode w1_modes[] = {
@@ -291,10 +290,10 @@ static void xm535_init(const struct xmv200_sns_dev *d,
     for (int i = 0; i < N(xm535_imx307_10bit); i++)
       w(d, xm535_imx307_10bit[i].reg, xm535_imx307_10bit[i].val);
   w(d, 0x3000, 0);
-  usleep(20000);
+  xmv200_sns_delay(20000);
   w(d, 0x3002, 0);
   w(d, 0x304b, 10);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void xm535_set_exposure(const struct xmv200_sns_dev *d,

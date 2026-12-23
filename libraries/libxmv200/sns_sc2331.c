@@ -12,7 +12,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -54,7 +53,7 @@ static void init(const struct xmv200_sns_dev *d,
   }
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -308,7 +307,7 @@ static void xm535_sync2_init(const struct xmv200_sns_dev *d,
     w(d, m->regs[i].reg, m->regs[i].val);
   if (d->chn < MAX_CHN)
     st[d->chn].sync2 = !(role & 0xfd) ? 1 : role == 1 ? 2 : 0;
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void xm535_init(const struct xmv200_sns_dev *d,

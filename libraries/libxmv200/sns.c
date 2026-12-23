@@ -220,6 +220,11 @@ const struct xmv200_sns_drv *xmv200_sns_driver(const char *name,
   return NULL;
 }
 
+void xmv200_sns_delay(uint32_t us) {
+  if (!xmv200_i2c_divert)
+    usleep(us);
+}
+
 static struct {
   uint16_t reg;
   uint8_t val;

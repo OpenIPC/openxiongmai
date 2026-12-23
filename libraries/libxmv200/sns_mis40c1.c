@@ -17,7 +17,6 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include "sns.h"
 #include "xmv200.h"
@@ -55,10 +54,10 @@ static void init(const struct xmv200_sns_dev *d,
   for (int i = 0; i < m->n; i++) {
     w(d, m->regs[i].reg, m->regs[i].val);
     if (m->regs[i].reg == 0xffff)
-      usleep(50000);
+      xmv200_sns_delay(50000);
   }
   w(d, 0x300c, 1);
-  usleep(20000);
+  xmv200_sns_delay(20000);
 }
 
 static void ae_default(const struct xmv200_sns_attr *a,
@@ -92,7 +91,7 @@ static void clamp_exposure(const struct xmv200_sns_dev *d,
 
 static void frame_length(const struct xmv200_sns_dev *d, uint32_t vts) {
   w(d, 0x3006, 2);
-  usleep(100000);
+  xmv200_sns_delay(100000);
   w(d, 0x3105, vts >> 8);
   w(d, 0x3106, vts & 0xff);
   w(d, 0x300c, 1);
@@ -245,7 +244,7 @@ static void xm535_set_fps(const struct xmv200_sns_dev *d,
   ae->max_lines = 0x5d9;
   clamp_exposure(d, ae);
   w(d, 0x3006, 2);
-  usleep(100000);
+  xmv200_sns_delay(100000);
   w(d, 0x3105, 0x05);
   w(d, 0x3106, 0xdc);
   w(d, 0x3107, (hts & 0xffff) >> 8);
