@@ -24,6 +24,8 @@ extern const struct xmv200_sns_reg sc2336_dvp[158], sc2336_720p_mipi[168],
     sc2337p_mipi_1lane[158], sc2337p_mipi[150];
 /* the 64 MB products' libsns's (sns_sc2336_x4c_regs.c) */
 extern const struct xmv200_sns_reg sc2336p_x4c_mipi_1lane[152];
+/* the X2-WQ2's (sns_sc2336_x2wq2_regs.c) */
+extern const struct xmv200_sns_reg sc2336_x2wq2_mipi[145];
 
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define MAX_CHN 3
@@ -379,6 +381,9 @@ static const struct xmv200_sns_mode sc2336_modes[] = {
     MODE("1080p mipi", 0, 0, 0, sc2336_mipi),
     MODE("720p mipi", 0, 0, 1, sc2336_720p_mipi),
     DVP_FLIP_ROW_MODE("1080p dvp", sc2336_dvp),
+    /* the second mode as the X2-WQ2's Aug 2023 libsns has it: the tuning's
+     * for the MIPI lens beside a DVP one */
+    MODE("1080p mipi", 0, 0, 0, sc2336_x2wq2_mipi),
 };
 static const struct xmv200_sns_mode sc2336p_modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, 0, sc2336p_mipi_1lane),

@@ -35,6 +35,10 @@ BUILDS = {
     # sensors it runs online that are not the X6C-WEQ's
     "55740b5186a6afa8f338b17f6efe7adb": (
         "xm530v200_x4c", [(0x8000, 0, 0x7C2D4), (0x8C2D4, 0x7C2D4, 0x4BA8)]),
+    # the X2-WQ2's (built Aug 14 2023), from its V5.00.R02.20230816 firmware:
+    # the SC2336's two-lane mode as its paired tuning has it
+    "ef2abbed85d26c290a4a00fdb04beb97": (
+        "xm530v200_x2wq2", [(0x8000, 0, 0x7E0FC), (0x8E0FC, 0x7E0FC, 0x2978)]),
     # the XM533's ("Aug 26 2025 13:20:22 b7cb00d"), X3-WQ-B V5.04.R02.20250828
     "8002f9bb4c854d0058bca563df2d328b": (
         "xm533", [(0x8000, 0, 0x536A0), (0x636A0, 0x536A0, 0x1648)]),

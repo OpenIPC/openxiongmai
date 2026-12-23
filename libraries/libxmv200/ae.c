@@ -102,7 +102,8 @@ static int stats_seen; /* the statistics have been non-zero */
 static struct ae_param par;
 static const struct xmv200_sns_drv *drv; /* NULL: SmartSens registers */
 static int hdr;                          /* the short frame's exposure too */
-static int n_sns, handoff, stats_ok = 1;
+static int n_sns, handoff;
+static int stats_ok = 1; /* AE is on the statistics, not the frames */
 static uint32_t line_rate;          /* the sensors' lines a second, or 0 */
 static volatile uint32_t flicker; /* the half period in lines, or 0 */
 static volatile int flicker_hz;
@@ -335,8 +336,8 @@ static int meter(struct ae_state *a) {
     idx[i] = i;
     sum |= grid7[i];
   }
-  /* all zero: no statistics on this chip, until some came; after that a
-   * black picture (covered) */
+  /* all zero: a start in the dark, or a chip without statistics, until some
+   * came; after that a black picture (covered) */
   if (!sum)
     return stats_seen ? 0 : -1;
   stats_seen = 1;
@@ -421,6 +422,7 @@ static void ae_stats_step(struct ae_state *a, int luma) {
 static void ae_frame_step(struct ae_state *a, uint32_t y) {
   uint64_t want;
 
+  a->luma = y;
   if (y < 1)
     y = 1;
   if (abs((int)y - FRAME_TARGET) < 6)
@@ -495,16 +497,17 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
   if (!n_sns || mem_fd < 0 || f->chn >= XMV200_MAX_STREAMS)
     return;
   k = count[f->chn]++;
-  /* statistics: an AE step every other frame of the sensor's stream */
-  for (int c = 0; stats_ok && isp_fd >= 0 && !(k % 2) && c < n_sns; c++) {
+  /* statistics: an AE step every other frame of the sensor's stream. Without
+   * any, the frames until some come: a start in the dark reads all zero */
+  for (int c = 0; isp_fd >= 0 && !(k % 2) && c < n_sns; c++) {
     int l;
 
     if (st[c].where.stream != f->chn)
       continue;
-    if ((l = meter(&st[c])) < 0) {
-      stats_ok = 0; /* none: from the frames */
-      break;
-    }
+    l = meter(&st[c]);
+    stats_ok = l >= 0;
+    if (l < 0)
+      continue;
     ae_stats_step(&st[c], l);
     changed |= 1 << c;
   }

@@ -70,12 +70,12 @@ static int same(const struct xmv200_sns_run *r, int verbose) {
   return ok;
 }
 
-int main(int argc, char **argv) {
-  const char *family = argc > 1 ? argv[1] : NULL;
+static int check(const struct xmv200_sns *tab, int n_tab, const char *family,
+                 const char *what) {
   int bad = 0;
 
-  for (int i = 0; i < xmv200_n_sensors; i++) {
-    const struct xmv200_sns *s = &xmv200_sensors[i];
+  for (int i = 0; i < n_tab; i++) {
+    const struct xmv200_sns *s = &tab[i];
     const struct xmv200_sns_tuning *t = s->tuning;
     const struct xmv200_sns_drv *drv;
     const struct xmv200_sns_mode *m;
@@ -88,9 +88,10 @@ int main(int argc, char **argv) {
       continue;
     memset(regs, 0, sizeof(regs));
     m = xmv200_sns_find(s->name, t, &drv);
-    printf("%-9s %-9s ", t->chip, s->name);
+    printf("%-9s %-9s %s", t->chip, s->name, what);
     if (!m) {
       printf("no driver mode\n");
+      bad = 1;
       continue;
     }
     want = xmv200_sns_n_runs(drv, m);
@@ -125,4 +126,11 @@ int main(int argc, char **argv) {
     bad |= !ok;
   }
   return bad;
+}
+
+int main(int argc, char **argv) {
+  const char *family = argc > 1 ? argv[1] : NULL;
+
+  return check(xmv200_sensors, xmv200_n_sensors, family, "") |
+         check(xmv200_dvp_pairs, xmv200_n_dvp_pairs, family, "beside DVP, ");
 }
