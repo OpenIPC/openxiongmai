@@ -250,7 +250,7 @@ static uint32_t sharpen(const uint8_t *c, struct step s, uint32_t *w) {
                           p[7], 0x33,  p[4], p[5], 255 - p[10], 255 - p[11],
                           p[12], p[13], p[14], 1};
 
-  memcpy(w, v, sizeof(v));
+  memcpy(w + 1, v + 1, sizeof(v) - 4); /* word 0 is the channel */
   return 22;
 }
 
