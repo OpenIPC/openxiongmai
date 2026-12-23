@@ -64,6 +64,7 @@
 #define CAL 0xf0
 #define BINS 0x81
 #define MAX_CHN 3
+#define N(a) (sizeof(a) / sizeof((a)[0]))
 
 /* the daemon's tables: by saturation, the bins added past the mean, and
  * the speed (/64) */
@@ -86,8 +87,65 @@ static const uint8_t speed_of[132] = {
     2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
     2,  2,  2,  2,  2,  2};
 
+/*
+ * A sensor calibrated on a ColorChecker, in place of parts of the vendor's
+ * calibration.
+ *
+ * The SC2336's (an X2-WQ2, both lenses, bulbs of 3000 to 5900 K). The
+ * vendor's curve of colour temperatures has an entry out of order (2150 K
+ * at 1122, before 2800 K at 758), so everything below about 3500 K, bulbs
+ * of "5000 K" in a room of warm colours too, read 2100 K and got the matrix
+ * for candle light: green 2.1 with -0.64 of red and -0.46 of blue, which
+ * turns red to pink and makes 1.6 times the luma noise, under 1.75x of
+ * chroma gain. With these matrices and the white below, the chart's 24
+ * patches go from a dE2000 of 8-13 to 5-7, at chroma gain 1x.
+ *
+ * Neutrals lie on a line (G/R, G/B) to 3%, and so do wood and orange at its
+ * warm end: the coolest group of zones on it is the white.
+ *
+ * Measured up to 4000 K on the curve: from there to 5000 K it goes over to
+ * the vendor's calibration, daylight's included.
+ */
+struct chart_cal {
+  const char *sensor;
+  uint16_t line[2][8];  /* G/R and G/B of the neutrals, 1/1024 */
+  int16_t ccm[2][9];    /* at ct[0] and ct[1], 1/256 */
+  uint16_t ct[2];
+  uint16_t ct_vendor[2]; /* from its own to the vendor's between these */
+  uint16_t curve1;       /* the curve's entry 1, put right */
+  uint8_t sat[16];       /* as the vendor's (saturate()), by gain */
+  /* The sharpening's hold on its halos (xmv200_nr_set_halo). The vendor's
+   * 130 draws 23% of overshoot round a white patch and sharpens the noise:
+   * 190 leaves 16% and the text as sharp, in half the bits at a fixed QP. */
+  uint8_t halo;
+  /* The black level by gain, in place of the ISP context's (black_level()).
+   * Not the sensor's, which is 261 at every gain: from 4x on the chart's
+   * greys turn yellow with the raw zones unchanged (why is not known), and
+   * what a lower level leaves, times the blue gain, takes that back. Fitted
+   * at 17x and 40x. From 64x on it does nothing for the greys and makes the
+   * other colours worse: the vendor's values. */
+  uint16_t black[16];
+};
+
+static const struct chart_cal chart_cals[] = {
+    {.sensor = "SC2336",
+     .line = {{700, 780, 865, 955, 1050, 1150, 1255, 1370},
+              {3432, 3185, 2966, 2770, 2595, 2437, 2294, 2159}},
+     .ccm = {{335, -5, -74, -182, 479, -41, -159, -155, 570},
+             {303, 15, -62, -144, 434, -34, -86, -155, 497}},
+     .ct = {2900, 3700},
+     .ct_vendor = {4000, 5000},
+     .curve1 = 142,
+     .sat = {128, 128, 128, 128, 128, 128, 124, 108, 64, 48, 48, 48, 48, 48,
+             48, 48},
+     .halo = 190,
+     .black = {260, 258, 254, 248, 241, 232, 250, 245, 245, 260, 260, 260,
+               260, 260, 260, 260}},
+};
+
 struct awb {
   int on;
+  const struct chart_cal *chart; /* or NULL: the vendor's calibration */
   uint8_t ctx[CTX_SIZE]; /* the daemon's, from the page */
   /* the core's parameters (its init) */
   uint16_t speed, slope, hi, lo, bin_extra, bin_min, min_zones, pull_lo,
@@ -291,6 +349,78 @@ static uint32_t grey_gain(const uint16_t *c, const uint16_t *g) {
                  0x1000);
 }
 
+static int cmp32(const void *a, const void *b) {
+  uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+  return x < y ? -1 : x > y;
+}
+
+/*
+ * The white of a sensor with a chart calibration: of the zones on the
+ * neutrals' line (within 8%) the coolest group, a tenth of them within 16%,
+ * and its warmer third the gains (the chart's, on average). 0 where there is
+ * none, or it is cooler than the line was measured: a zone past its end
+ * counts where the vendor's calibration has it as white, so daylight, in
+ * which only wood or skin lie on the measured part, stays the vendor's.
+ */
+static int chart_white(const struct awb *a, const uint16_t *st, uint32_t *gr,
+                       uint32_t *gb) {
+  const uint16_t *lx = a->chart->line[0], *ly = a->chart->line[1];
+  uint32_t v[N_ZONES], bs[N_ZONES], n = 0, need, i, k;
+
+  for (i = 0; i < N_ZONES; i++) {
+    uint32_t r = st[i], g = st[N_ZONES + i], b = st[2 * N_ZONES + i], x, y, l;
+
+    if (r < 8 || g < 8 || b < 8 || r > 3600 || g > 3600 || b > 3600)
+      continue;
+    x = g * 0x400 / r;
+    y = g * 0x400 / b;
+    if (x < lx[0] || y > 0xffff)
+      continue;
+    if (x >= lx[7]) {
+      uint32_t mask = 0;
+
+      for (int j = 0; j < 8; j++)
+        if ((int32_t)g * cal(a, 16 + j) + (int32_t)r * cal(a, j) +
+                (int32_t)b * cal(a, 8 + j) > 0)
+          mask |= 1u << j;
+      if (mask != (uint16_t)cal(a, 0x18))
+        continue;
+      x = x < 0xffff ? x : 0xffff;
+    } else {
+      for (k = 0; x >= lx[k + 1]; k++)
+        ;
+      l = ly[k] - (ly[k] - ly[k + 1]) * (x - lx[k]) / (lx[k + 1] - lx[k]);
+      if (y * 100 < l * 92 || y * 100 > l * 108)
+        continue;
+    }
+    v[n++] = x << 16 | y;
+  }
+  if (n < N_ZONES / 16)
+    return 0;
+  need = n / 10 > 8 ? n / 10 : 8;
+  qsort(v, n, sizeof(v[0]), cmp32);
+  for (i = n; i-- >= need;) { /* v[i]: the group's coolest */
+    uint32_t lo = (uint32_t)((uint64_t)(v[i] >> 16) * 860 >> 10);
+
+    if (v[i + 1 - need] >> 16 >= lo) {
+      for (k = i; k > 0 && v[k - 1] >> 16 >= lo; k--)
+        ;
+      break;
+    }
+  }
+  if (i + 1 < need || i >= n)
+    return 0;
+  *gr = v[k + (i - k) / 3] >> 16;
+  if (*gr >= lx[7])
+    return 0;
+  for (uint32_t j = k; j <= i; j++)
+    bs[j - k] = v[j] & 0xffff;
+  qsort(bs, i - k + 1, sizeof(bs[0]), cmp32);
+  *gb = bs[(i - k) * 2 / 3];
+  return 1;
+}
+
 /* the core (the daemon's per-frame run): 0 with new gains, -1 too few
  * white zones */
 static int core(int c, struct awb *a, const uint16_t *st) {
@@ -390,6 +520,8 @@ static int core(int c, struct awb *a, const uint16_t *st) {
                  0xffff);
   braw = clamp_u((uint32_t)(((uint64_t)wg * 0x400 + wb / 2) / (wb ? wb : 1)),
                  0xffff);
+  if (a->chart)
+    chart_white(a, st, &graw, &braw);
   a->eval_r = graw;
   a->eval_b = braw;
   if (few) {
@@ -589,13 +721,13 @@ static void send_gains(uint32_t chn, struct awb *a, uint32_t r, uint32_t g,
 
 /* the saturation for the gain (the daemon's frame thread): the chroma
  * gain, and the matrix blended towards identity where low */
-static void saturate(struct awb *a, int16_t m[12]) {
+static uint32_t saturate(const struct awb *a, int16_t m[12],
+                         const uint8_t *table) {
   uint32_t s, idx = 0, frac, g = a->gain < 100 ? 100 : a->gain, q;
 
-  a->chroma = 0x100;
   if (!a->isp)
-    return;
-  if (S32(a->isp, 0x3d8) == 1) {
+    return 0x100;
+  if (!table && S32(a->isp, 0x3d8) == 1) {
     s = a->isp[0x3dc];
   } else {
     for (q = g / 100; q >>= 1;)
@@ -603,21 +735,21 @@ static void saturate(struct awb *a, int16_t m[12]) {
     if (idx > 15)
       idx = 15;
     frac = clamp_u((g - (100u << idx)) * 0xff / (100u << idx), 0xff);
-    uint32_t s0 = a->isp[0x3dd + idx], s1 = a->isp[0x3dd + (idx < 15 ? idx + 1 : 15)];
+    if (!table)
+      table = a->isp + 0x3dd;
+    uint32_t s0 = table[idx], s1 = table[idx < 15 ? idx + 1 : 15];
 
     s = s0 < s1 ? s0 + frac * (s1 - s0) / 0xff : s0 - frac * (s0 - s1) / 0xff;
   }
   s = clamp_u(s, 0xff);
-  if (S32(a->isp, 0x3d4) == 1) {
-    a->chroma = s >= 0x80 ? s * 6 - 0x200 : s << 1;
-    return;
-  }
-  if (s >= 0x80) {
-    a->chroma = s * 6 - 0x200;
-  } else if (s <= 0x40) {
+  if (S32(a->isp, 0x3d4) == 1)
+    return s >= 0x80 ? s * 6 - 0x200 : s << 1;
+  if (s >= 0x80)
+    return s * 6 - 0x200;
+  if (s <= 0x40) {
     memset(m, 0, 24);
     m[1] = m[6] = m[11] = 0x100;
-    a->chroma = s << 2;
+    return s << 2;
   } else {
     /* the off-diagonal terms by (s - 0x40) / 0x40, the diagonal what makes
      * each row 1 */
@@ -639,20 +771,53 @@ static void saturate(struct awb *a, int16_t m[12]) {
     m[9] = x;
     m[10] = y;
     m[11] = 0x100 - (x + y);
-    a->chroma = 0x100;
   }
+  return 0x100;
+}
+
+/* a chart calibration's matrix in m and chroma gain (returned), over the
+ * vendor's: all of it up to ct_vendor[0], none from ct_vendor[1] */
+static uint32_t chart_ccm(const struct awb *a, int16_t m[12],
+                          int32_t chroma) {
+  const struct chart_cal *c = a->chart;
+  int32_t ct = a->ct, t, w, own_chroma;
+  int16_t own[12] = {0};
+
+  if (ct >= c->ct_vendor[1])
+    return chroma;
+  t = ct < c->ct[0] ? c->ct[0] : ct > c->ct[1] ? c->ct[1] : ct;
+  for (int i = 0; i < 9; i++)
+    own[i / 3 * 4 + 1 + i % 3] =
+        c->ccm[0][i] +
+        (c->ccm[1][i] - c->ccm[0][i]) * (t - c->ct[0]) / (c->ct[1] - c->ct[0]);
+  own_chroma = saturate(a, own, c->sat);
+  w = 0x100;
+  if (ct > c->ct_vendor[0])
+    w = (c->ct_vendor[1] - ct) * 0x100 / (c->ct_vendor[1] - c->ct_vendor[0]);
+  for (int r = 0; r < 12; r += 4) {
+    m[r + 1] += (own[r + 1] - m[r + 1]) * w / 0x100;
+    m[r + 2] += (own[r + 2] - m[r + 2]) * w / 0x100;
+    m[r + 3] += (own[r + 3] - m[r + 3]) * w / 0x100;
+    /* the diagonal: what makes the row 1 */
+    m[r + 1 + r / 4] += 0x100 - (m[r + 1] + m[r + 2] + m[r + 3]);
+  }
+  return chroma + (own_chroma - chroma) * w / 0x100;
 }
 
 static void send_ccm(uint32_t chn, struct awb *a) {
   int16_t m[12];
   uint32_t w[13] = {chn};
 
-  uint32_t chroma = a->chroma;
+  uint32_t chroma;
 
   ccm_for(a, a->ct, m);
-  saturate(a, m);
-  if (a->isp && a->chroma != chroma)
+  chroma = saturate(a, m, NULL);
+  if (a->chart)
+    chroma = chart_ccm(a, m, chroma);
+  if (a->isp && a->chroma != chroma) {
+    a->chroma = chroma;
     xmv200_image_chroma(chn); /* the U/V gains follow */
+  }
   if (a->ccm_valid && !memcmp(m, a->ccm_sent, sizeof(m)))
     return;
   for (int i = 0; i < 12; i++)
@@ -684,8 +849,15 @@ int xmv200_awb_init(const struct xmv200_isp_cfg *c) {
      * MIPI sensor beside a DVP one). */
     if (t->chip && !strcmp(t->chip, "xm530v200") && at[0] == 0x1a7c)
       a->isp = t->page + off - 0x1188 - 0x868;
+    xmv200_nr_set_halo(ch, 0);
     a->gain = 100;
-    a->chroma = 0x100;
+    a->chroma = 0; /* none sent: the first one is, whatever it is */
+    for (unsigned k = 0; a->isp && c->drv && k < N(chart_cals); k++)
+      if (!strcmp(c->drv->name, chart_cals[k].sensor)) {
+        a->chart = &chart_cals[k];
+        xmv200_nr_set_halo(ch, a->chart->halo);
+        memcpy(a->ctx + CAL + 2 * 0x1e, &a->chart->curve1, 2);
+      }
     if (!cal(a, 0x3d) || !cal(a, 0x3e) || !cal(a, 0x3f))
       continue;
     /* the core's init (and the run's speed from the context) */
@@ -750,8 +922,11 @@ static void black_level(uint32_t chn, struct awb *a) {
     if (idx > 15)
       idx = 15;
     frac = clamp_u((g - (100u << idx)) * 0xff / (100u << idx), 0xff);
-    uint32_t b0 = U16(a->isp, 0x3b2 + idx * 2),
-             b1 = U16(a->isp, 0x3b2 + (idx < 15 ? idx + 1 : 15) * 2);
+    uint32_t next = idx < 15 ? idx + 1 : 15;
+    uint32_t b0 = a->chart ? a->chart->black[idx]
+                           : U16(a->isp, 0x3b2 + idx * 2),
+             b1 = a->chart ? a->chart->black[next]
+                           : U16(a->isp, 0x3b2 + next * 2);
 
     bl = b0 < b1 ? b0 + frac * (b1 - b0) / 0xff : b0 - frac * (b0 - b1) / 0xff;
   }

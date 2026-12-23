@@ -345,6 +345,15 @@ static uint32_t gamma_by_gain(const uint8_t *c, struct step s, uint32_t *w) {
   return 130;
 }
 
+/* The least the sharpening holds back its overshoot and undershoot, for a
+ * sensor calibrated on a chart (awb.c); 0: as the tables have it */
+static uint8_t halo[CHN];
+
+void xmv200_nr_set_halo(uint32_t chn, uint8_t least) {
+  if (chn < CHN)
+    halo[chn] = least;
+}
+
 /* every channel runs the program of the first, whose context (first) it is
  * checked against */
 static void by_gain(uint32_t chn, const uint8_t *c, const uint8_t *first,
@@ -362,8 +371,12 @@ static void by_gain(uint32_t chn, const uint8_t *c, const uint8_t *first,
       return;
     }
   }
-  if (make(c, s, w))
+  if (make(c, s, w)) {
+    if (cmd == SHARPEN && halo[chn])
+      for (int i = 16; i < 18; i++)
+        w[i] = w[i] > halo[chn] ? w[i] : halo[chn];
     send(chn, k, cmd, w, n);
+  }
 }
 
 /* the tone mapping's strength and the last picture's highest value */
