@@ -185,11 +185,13 @@ static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   w(d, 0x3007, v);
 }
 
-/* 0x3006 bit 1, as the mode's table opens; the DVP outputs off as well */
-static int standby(const struct xmv200_sns_dev *d) {
-  int r = xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 2, 1);
+/* on: the DVP outputs, as init() after the table; off: 0x3006 bit 1, as the
+ * table opens, and the outputs, tried even if the first write failed */
+static int dvp_out(const struct xmv200_sns_dev *d, int on) {
+  int r = on ? 0 : xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 2, 1);
 
-  return r | xmv200_i2c_write(d->bus, d->addr, 0x3008, 2, 0, 1) ? -1 : 0;
+  r |= xmv200_i2c_write(d->bus, d->addr, 0x3008, 2, on ? 0xff : 0, 1);
+  return r ? -1 : 0;
 }
 
 static const struct xmv200_sns_mode modes[] = {
@@ -219,7 +221,7 @@ const struct xmv200_sns_drv xmv200_sns_mis2009 = {
     .dgain_calc = dgain_calc,
     .set_gain = set_gain,
     .set_flip = set_flip,
-    .standby = standby,
+    .dvp_out = dvp_out,
 };
 
 /* ---- XM533 ---- */

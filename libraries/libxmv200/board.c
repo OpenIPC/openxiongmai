@@ -753,16 +753,16 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   for (int on = 0; on < 2 && !failed; on++) {
     int changes[16] = {0};
 
-    if (!on && drv->standby)
-      failed = drv->standby(&d) != 0;
+    if (!on && drv->dvp_out)
+      failed = drv->dvp_out(&d, 0) != 0;
     if (on) {
       for (int i = 0; i < m->n && !failed; i++)
         failed = xmv200_i2c_write(bus, addr, m->regs[i].reg, 2,
                                   m->regs[i].val, 1) != 0;
-      /* what the driver writes after the table is part of the mode too: the
-       * MIS2009's DVP outputs are off until its 0x3008 */
-      if (drv->standby && !failed)
-        drv->init(&d, m, &m->attr);
+      /* the MIS2009's DVP outputs are off until its 0x3008: were that write
+       * lost, a DVP lens would pass for MIPI and hang the board */
+      if (drv->dvp_out && !failed)
+        failed = drv->dvp_out(&d, 1) != 0;
       usleep(100000);
     }
     for (int k = 0; k < n && !failed; k++)
@@ -781,8 +781,8 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   }
   /* standby whatever happened; the pads are the caller's to put back
    * (sensor_clocks_off), on every path */
-  if (drv->standby)
-    failed |= drv->standby(&d) != 0;
+  if (drv->dvp_out)
+    failed |= drv->dvp_out(&d, 0) != 0;
   else
     xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
   if (failed) {

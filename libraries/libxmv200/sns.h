@@ -129,8 +129,10 @@ struct xmv200_sns_drv {
   const char *const *steps;
   void (*run)(const struct xmv200_sns_dev *d, int n,
               const struct xmv200_sns_ctx *c);
-  /* the sensor's stream off, 0 if it took it; NULL: SmartSens' 0x0100 = 0 */
-  int (*standby)(const struct xmv200_sns_dev *d);
+  /* for "auto"'s look at the DVP pads: on, what the DVP mode needs after its
+   * table; off, the stream and its outputs off. 0 if the sensor took it all.
+   * NULL: SmartSens', nothing and 0x0100 = 0 */
+  int (*dvp_out)(const struct xmv200_sns_dev *d, int on);
 };
 
 /* the driver for a sensor the registry names ("SC2336") on a chip family,

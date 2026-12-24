@@ -470,8 +470,12 @@ static void xm535_run(const struct xmv200_sns_dev *d, int n,
   case 2:
     xmv200_sns_ae_step(&xmv200_sns_mis4001_xm535, d, c);
     break;
-  case 3: /* mirror and flip off, in a hold */
+  case 3: /* the layout's mirror and flip, in a hold */
     v = r(d, 0x3007) | 3;
+    if (c->flip & 0x06)
+      v &= ~1u;
+    if (c->flip & 0x60)
+      v &= ~2u;
     w(d, 0x3006, 2);
     w(d, 0x3007, v);
     break;
