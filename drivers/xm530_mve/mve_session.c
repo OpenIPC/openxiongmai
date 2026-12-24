@@ -3,10 +3,10 @@
  * xm530_mve: encoder sessions, and the firmware's message queues (host
  * protocol 2).
  *
- * Locks, in the order they may nest: mve_rsrc.ko's scheduler semaphore, which
- * it holds when it runs the callbacks below; sessions_lock; a session's lock.
- * So mver_scheduler_execute(), _stop() and _(un)register_session() are called
- * with no lock of ours held. mve_base.ko uses interruptible semaphores: when a
+ * Locks, in the order they may nest: the scheduler's (mve_hw.c), held
+ * when it runs the callbacks below; sessions_lock; a session's lock. So
+ * mve_sched_execute() and mve_sched_(un)register() are called with neither of
+ * the last two held. mve_base.ko uses interruptible semaphores: when a
  * signal ends the wait it goes on without one, and releases it all the same.
  */
 
@@ -160,6 +160,7 @@ struct mve_session {
 	struct list_head node; /* sessions */
 	struct kref kref;
 	struct file *file;
+	struct mve_sched sched;
 	struct mutex lock;
 	struct mve_mmu *mmu;
 	struct mve_fw *fw;
@@ -258,8 +259,8 @@ static void answered(struct mve_session *s)
 static int q_write(struct mve_session *s, struct queue *q, u16 code, u16 size,
 		   const void *data)
 {
-	struct q_host *h = mve_rsrc_dma_mem_map(q->host);
-	struct q_mve *m = mve_rsrc_dma_mem_map(q->mve);
+	struct q_host *h = q->host->virt;
+	struct q_mve *m = q->mve->virt;
 	u32 w = ACCESS_ONCE(h->in_wpos), r = ACCESS_ONCE(m->in_rpos);
 	u32 words = 1 + DIV_ROUND_UP(size, 4), i, v;
 
@@ -290,8 +291,8 @@ static int q_write(struct mve_session *s, struct queue *q, u16 code, u16 size,
 static bool q_read(struct mve_session *s, struct queue *q, u16 *code,
 		   u16 *size, void *data, u32 max)
 {
-	struct q_host *h = mve_rsrc_dma_mem_map(q->host);
-	struct q_mve *m = mve_rsrc_dma_mem_map(q->mve);
+	struct q_host *h = q->host->virt;
+	struct q_mve *m = q->mve->virt;
 	u32 r = ACCESS_ONCE(h->out_rpos), w = ACCESS_ONCE(m->out_wpos);
 	u32 n, head, i, words, *p = data;
 
@@ -342,7 +343,7 @@ static bool schedule_session(struct mve_session *s)
 	if (!s->registered)
 		return false;
 	if (s->state == OUT)
-		ok = mver_scheduler_execute(s);
+		ok = mve_sched_execute(&s->sched);
 	return s->state != OUT && s->state != GOING_OUT && ok;
 }
 
@@ -357,7 +358,7 @@ static void switch_out(struct mve_session *s)
 	}
 	set_state(s, GOING_OUT);
 	request(s, REQ_SWITCH, 0, NULL);
-	mver_irq_signal_mve(s);
+	mve_hw_signal(&s->sched);
 }
 
 /*
@@ -497,7 +498,7 @@ int mve_session_unregister(struct mve_session *s, u64 handle)
 	} else {
 		drop_buffer(s, b);
 		if (s->registered)
-			mver_scheduler_flush_tlb(s);
+			mve_hw_flush_tlb(&s->sched);
 	}
 	mutex_unlock(&s->lock);
 	return ret;
@@ -694,7 +695,7 @@ int mve_session_enqueue(struct mve_session *s, const struct mve_user_queue *q,
 	activated = s->activated;
 	mutex_unlock(&s->lock);
 	if (activated && schedule_session(s))
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 	return ret;
 }
 
@@ -710,7 +711,7 @@ int mve_session_release_ref(struct mve_session *s, u64 handle)
 	activated = s->activated;
 	mutex_unlock(&s->lock);
 	if (activated && schedule_session(s))
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 	return MVE_OK;
 }
 
@@ -785,7 +786,7 @@ static void buffer_back(struct mve_session *s, u16 event)
  */
 static void handle_rpc(struct mve_session *s)
 {
-	struct rpc *r = mve_rsrc_dma_mem_map(s->rpc);
+	struct rpc *r = s->rpc->virt;
 	u32 id, n, max, va = 0, *pages, align;
 	char text[256];
 
@@ -804,7 +805,7 @@ static void handle_rpc(struct mve_session *s)
 		n = PAGE_ALIGN(r->param[0]) >> PAGE_SHIFT;
 		max = PAGE_ALIGN(r->param[1]) >> PAGE_SHIFT;
 		align = r->param[2] >> 8 & 0xff;
-		pages = n && n <= 0x4000 && align < 28 ? alloc_mve_pages(n) :
+		pages = n && n <= 0x4000 && align < 28 ? mve_pages_alloc(n) :
 							 NULL;
 		if (pages) {
 			va = mve_mmu_map_in(
@@ -814,7 +815,7 @@ static void handle_rpc(struct mve_session *s)
 						     MVE_REGION_BITSTREAM],
 				pages, n, max, 1u << align, true);
 			if (!va)
-				free_mve_pages(pages, n);
+				mve_pages_free(pages, n);
 		}
 		r->param[0] = va;
 		r->size = 4;
@@ -823,14 +824,14 @@ static void handle_rpc(struct mve_session *s)
 		if (!mve_mmu_resize(s->mmu, r->param[0],
 				    PAGE_ALIGN(r->param[1]) >> PAGE_SHIFT))
 			va = r->param[0];
-		mver_scheduler_flush_tlb(s);
+		mve_hw_flush_tlb(&s->sched);
 		r->param[0] = va;
 		r->size = 4;
 		break;
 	case 4: /* address */
 		if (r->param[0])
 			mve_mmu_unmap(s->mmu, r->param[0]);
-		mver_scheduler_flush_tlb(s);
+		mve_hw_flush_tlb(&s->sched);
 		r->size = 0;
 		break;
 	default:
@@ -842,7 +843,7 @@ static void handle_rpc(struct mve_session *s)
 	r->state = id >= 1 && id <= 4 ? RPC_RETURN : 0;
 	wmb();
 	if (id != 1)
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 }
 
 /* An input or output flush is done */
@@ -860,7 +861,7 @@ static void flushed(struct mve_session *s, u16 event)
 					port ? REQ_OUTPUT_FLUSH :
 					       REQ_INPUT_FLUSH,
 					0, NULL);
-				mver_irq_signal_mve(s);
+				mve_hw_signal(&s->sched);
 				return;
 			}
 		mve_queue_add(&s->events, event, 0, NULL);
@@ -896,13 +897,13 @@ static void firmware_idle(struct mve_session *s)
 {
 	if (s->idle == IDLE_1 && s->n_input && s->n_output) {
 		s->idle = IDLE_2;
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 	} else if (s->idle == IDLE_1 || s->idle == IDLE_2) {
 		s->idle = IDLE;
 		s->keep = false;
 	} else {
 		s->idle = IDLE_1;
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 	}
 }
 
@@ -921,7 +922,7 @@ static void handle_messages(struct mve_session *s)
 			if (s->state != WAITING)
 				answered(s);
 			if (s->answers)
-				mver_irq_signal_mve(s);
+				mve_hw_signal(&s->sched);
 			mve_queue_add(&s->events, EV_SWITCHED_IN, size, d);
 			break;
 		case RSP_SWITCHED_OUT:
@@ -1019,11 +1020,16 @@ static void handle_messages(struct mve_session *s)
 }
 
 /*
- * mve_rsrc.ko's scheduler calls these, with its semaphore held
+ * The scheduler calls these, with its lock held
  */
-static void irq_callback(void *cookie)
+static struct mve_session *to_session(struct mve_sched *sched)
 {
-	struct mve_session *s = cookie;
+	return container_of(sched, struct mve_session, sched);
+}
+
+static void irq_callback(struct mve_sched *sched)
+{
+	struct mve_session *s = to_session(sched);
 
 	if (!get_session(s))
 		return;
@@ -1037,35 +1043,35 @@ static void irq_callback(void *cookie)
 	mve_session_put(s);
 }
 
-/* 0 nothing now, 1 idle, 2 work, 3 no session or idle and out, 4 wants out */
-static int has_work(void *cookie)
+static enum mve_work has_work(struct mve_sched *sched)
 {
-	struct mve_session *s = cookie;
-	int ret;
+	struct mve_session *s = to_session(sched);
+	enum mve_work ret;
 
 	if (!get_session(s))
-		return 3;
+		return MVE_WORK_GONE;
 	mutex_lock(&s->lock);
 	if (s->state != OUT) {
 		if (s->out_wanted)
-			ret = 4;
+			ret = MVE_WORK_WANTS_OUT;
 		else
-			ret = !s->answers && s->idle == IDLE;
+			ret = !s->answers && s->idle == IDLE ? MVE_WORK_IDLE :
+							       MVE_WORK_NONE;
 	} else if (s->answers || s->keep || s->fw_state != s->fw_want) {
-		ret = 2;
+		ret = MVE_WORK_SOME;
 	} else if (s->idle == IDLE) {
-		ret = 3;
+		ret = MVE_WORK_GONE;
 	} else {
-		ret = s->one_frame ? 2 : 0;
+		ret = s->one_frame ? MVE_WORK_SOME : MVE_WORK_NONE;
 	}
 	mutex_unlock(&s->lock);
 	mve_session_put(s);
 	return ret;
 }
 
-static void switchout_callback(void *cookie, int only_idle)
+static void switchout_callback(struct mve_sched *sched, bool only_idle)
 {
-	struct mve_session *s = cookie;
+	struct mve_session *s = to_session(sched);
 
 	if (!get_session(s))
 		return;
@@ -1076,13 +1082,13 @@ static void switchout_callback(void *cookie, int only_idle)
 	mve_session_put(s);
 }
 
-static void switchin_callback(void *cookie)
+static void switchin_callback(struct mve_sched *sched)
 {
-	struct mve_session *s = cookie;
+	struct mve_session *s = to_session(sched);
 	struct {
 		u16 cores, frames;
 		u32 flags;
-	} job = {.cores = mver_scheduler_get_ncores()};
+	} job = {.cores = mve_hw_ncores()};
 
 	if (!get_session(s))
 		return;
@@ -1100,17 +1106,17 @@ static void switchin_callback(void *cookie)
 	}
 	if (s->state == OUT)
 		set_state(s, GOING_IN);
-	mver_irq_signal_mve(s);
+	mve_hw_signal(&s->sched);
 out:
 	mutex_unlock(&s->lock);
 	mve_session_put(s);
 }
 
-static void switchout_completed_callback(void *cookie)
+static void switchout_completed_callback(struct mve_sched *sched)
 {
-	struct mve_session *s = cookie;
+	struct mve_session *s = to_session(sched);
 
-	irq_callback(s);
+	irq_callback(sched);
 	if (!get_session(s))
 		return;
 	mutex_lock(&s->lock);
@@ -1119,24 +1125,13 @@ static void switchout_completed_callback(void *cookie)
 	mve_session_put(s);
 }
 
-/* How many pictures wait, for the clock */
-static int buffers_callback(void *cookie)
-{
-	struct mve_session *s = cookie;
-	int n;
-
-	if (!get_session(s))
-		return -1;
-	mutex_lock(&s->lock);
-	n = s->n_input;
-	if (n <= 1 && s->eos)
-		n = 2;
-	if (s->no_output_yet)
-		n += 2;
-	mutex_unlock(&s->lock);
-	mve_session_put(s);
-	return n;
-}
+static const struct mve_sched_ops sched_ops = {
+	.irq = irq_callback,
+	.has_work = has_work,
+	.switchout = switchout_callback,
+	.switchin = switchin_callback,
+	.switchout_completed = switchout_completed_callback,
+};
 
 /* A session that says nothing for 3 s is pinged, three times, then taken to
  * be dead */
@@ -1160,7 +1155,7 @@ static void watch_session(struct mve_session *s)
 				b->in_use = 0;
 		} else {
 			request(s, REQ_PING, 0, NULL);
-			mver_irq_signal_mve(s);
+			mve_hw_signal(&s->sched);
 			s->wd_state = WD_PINGED;
 			s->wd_pings++;
 		}
@@ -1168,8 +1163,7 @@ static void watch_session(struct mve_session *s)
 	mutex_unlock(&s->lock);
 	if (hung) {
 		pr_err("mve: the firmware hangs\n");
-		mver_scheduler_stop(s);
-		mver_scheduler_unregister_session(s);
+		mve_sched_unregister(&s->sched);
 	}
 }
 
@@ -1204,19 +1198,14 @@ static void watchdog(struct work_struct *work)
  */
 static int queue_create(struct mve_session *s, struct queue *q, int region)
 {
-	u32 *pages;
-
-	q->host = mve_rsrc_dma_mem_alloc(PAGE_SIZE, 0);
-	q->mve = mve_rsrc_dma_mem_alloc(PAGE_SIZE, 0);
+	q->host = mve_dma_alloc();
+	q->mve = mve_dma_alloc();
 	if (!q->host || !q->mve)
 		return -ENOMEM;
-	pages = mve_rsrc_dma_mem_get_pages(q->host);
-	if (!pages || mve_mmu_map(s->mmu, mve_regions[region].start, pages, 1,
-				  PTE_SHARED_RW | PTE_RW))
-		return -ENOMEM;
-	pages = mve_rsrc_dma_mem_get_pages(q->mve);
-	if (!pages || mve_mmu_map(s->mmu, mve_regions[region + 1].start, pages,
-				  1, PTE_SHARED_RW | PTE_RW))
+	if (mve_mmu_map(s->mmu, mve_regions[region].start, &q->host->page, 1,
+			PTE_SHARED_RW | PTE_RW) ||
+	    mve_mmu_map(s->mmu, mve_regions[region + 1].start, &q->mve->page, 1,
+			PTE_SHARED_RW | PTE_RW))
 		return -ENOMEM;
 	return 0;
 }
@@ -1225,10 +1214,8 @@ static int queue_create(struct mve_session *s, struct queue *q, int region)
  * has left the session by then */
 static void queue_destroy(struct queue *q)
 {
-	if (q->host)
-		mve_rsrc_dma_mem_free(q->host);
-	if (q->mve)
-		mve_rsrc_dma_mem_free(q->mve);
+	mve_dma_free(q->host);
+	mve_dma_free(q->mve);
 }
 
 static void release_session(struct mve_session *s)
@@ -1249,8 +1236,7 @@ static void release_session(struct mve_session *s)
 	queue_destroy(&s->msg);
 	queue_destroy(&s->in);
 	queue_destroy(&s->out);
-	if (s->rpc)
-		mve_rsrc_dma_mem_free(s->rpc);
+	mve_dma_free(s->rpc);
 	kfree(s);
 }
 
@@ -1262,7 +1248,6 @@ static void free_session(struct kref *kref)
 int mve_session_create(struct file *file, const char *role)
 {
 	struct mve_session *s, *other = NULL;
-	u32 *pages;
 
 	if (strcmp(role, ROLE))
 		return MVE_NOT_IMPLEMENTED;
@@ -1270,6 +1255,7 @@ int mve_session_create(struct file *file, const char *role)
 	if (!s)
 		return MVE_NOMEM;
 	kref_init(&s->kref);
+	mve_sched_init(&s->sched, &sched_ops);
 	mutex_init(&s->lock);
 	mutex_init(&s->config_lock);
 	s->file = file;
@@ -1288,13 +1274,11 @@ int mve_session_create(struct file *file, const char *role)
 	    queue_create(s, &s->in, MVE_REGION_IN_HOST) ||
 	    queue_create(s, &s->out, MVE_REGION_OUT_HOST))
 		goto fail;
-	s->rpc = mve_rsrc_dma_mem_alloc(PAGE_SIZE, 0);
-	pages = s->rpc ? mve_rsrc_dma_mem_get_pages(s->rpc) : NULL;
-	if (!pages || mve_mmu_map(s->mmu, mve_regions[MVE_REGION_RPC].start,
-				  pages, 1, PTE_SHARED_RW | PTE_RW))
+	s->rpc = mve_dma_alloc();
+	if (!s->rpc || mve_mmu_map(s->mmu, mve_regions[MVE_REGION_RPC].start,
+				   &s->rpc->page, 1, PTE_SHARED_RW | PTE_RW))
 		goto fail;
 
-	mver_pm_request_resume();
 	mutex_lock(&sessions_lock);
 	if (num_sessions == 1) {
 		other = list_first_entry(&sessions, struct mve_session, node);
@@ -1339,10 +1323,8 @@ void mve_session_destroy(struct file *file)
 			s->registered = false;
 			mutex_unlock(&s->lock);
 			if (registered) {
-				mver_scheduler_stop(s);
-				mver_scheduler_unregister_session(s);
+				mve_sched_unregister(&s->sched);
 			}
-			mver_pm_request_suspend();
 			mve_session_put(s);
 			return;
 		}
@@ -1351,7 +1333,7 @@ void mve_session_destroy(struct file *file)
 
 int mve_session_activate(struct mve_session *s, u32 *version)
 {
-	int ncores = mver_scheduler_get_ncores();
+	int ncores = mve_hw_ncores();
 	struct mve_fw *fw;
 	u16 ver;
 
@@ -1367,18 +1349,7 @@ int mve_session_activate(struct mve_session *s, u32 *version)
 	if (!fw)
 		return MVE_NOT_READY;
 	*version = ver;
-	if (!mver_scheduler_register_session(
-		    s, mve_mmu_ctrl(s->mmu), ncores, false, irq_callback,
-		    has_work, switchout_callback, switchin_callback,
-		    switchout_completed_callback, buffers_callback)) {
-		/* as before activation, so that it can be tried again */
-		mutex_lock(&s->lock);
-		s->activated = false;
-		s->fw = NULL;
-		mve_fw_unload(s->mmu, fw);
-		mutex_unlock(&s->lock);
-		return MVE_NOT_READY;
-	}
+	mve_sched_register(&s->sched, mve_mmu_ctrl(s->mmu));
 	mutex_lock(&s->lock);
 	s->registered = true;
 	mutex_unlock(&s->lock);
@@ -1400,12 +1371,12 @@ int mve_session_flush(struct mve_session *s, u32 flags)
 		handle_messages(s);
 	if (flags & 1) {
 		ret = request(s, REQ_INPUT_FLUSH, 0, NULL);
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 		return_pending(s, &s->pending_in, true);
 	}
 	if (flags & 2) {
 		ret |= request(s, REQ_OUTPUT_FLUSH, 0, NULL);
-		mver_irq_signal_mve(s);
+		mve_hw_signal(&s->sched);
 		return_pending(s, &s->pending_out, false);
 	}
 	if (!ret && (flags & 4)) {
@@ -1489,7 +1460,7 @@ static int config(struct mve_session *s, u32 code, const void *data, u32 size,
 		      request(s, code, size - 4, data + 4) :
 		      q_write(s, &s->in, code, size - 4, data + 4);
 	s->idle = NOT_IDLE;
-	mver_irq_signal_mve(s);
+	mve_hw_signal(&s->sched);
 	if (ret) {
 		*fw_error = ret;
 		ret = MVE_FIRMWARE;

@@ -16,50 +16,63 @@
 #include <linux/wait.h>
 
 /*
- * mve_rsrc.ko, the vendor's scheduler, register and memory driver. It is
- * given a session's address only as a cookie. Memory is in pages named by
- * their physical address, which is their DMA address on this SoC. The "track"
- * arguments name the caller for its allocation list.
+ * The engine and its scheduler (mve_hw.c). A session embeds a mve_sched; the
+ * scheduler runs its callbacks with its own lock held.
  */
-extern u32 mve_rsrc_mem_alloc_page_track(const char *func, int line);
-extern void mve_rsrc_mem_free_page_track(u32 page, const char *func, int line);
-extern u32 *mve_rsrc_mem_alloc_pages_track(u32 n, const char *func, int line);
-extern void mve_rsrc_mem_free_pages_track(u32 *pages, u32 n, const char *func,
-					  int line);
-extern u32 mve_rsrc_mem_read32(u32 addr);
-extern void mve_rsrc_mem_write32(u32 addr, u32 val);
-extern void mve_rsrc_mem_clean_cache_range(u32 addr, u32 size);
-extern void *mve_rsrc_mem_cpu_map_page(u32 page);
+enum mve_work {
+	MVE_WORK_NONE,
+	MVE_WORK_IDLE, /* in the engine with nothing to do */
+	MVE_WORK_SOME,
+	MVE_WORK_GONE, /* no session, or idle and out */
+	MVE_WORK_WANTS_OUT,
+};
+struct mve_sched;
+struct mve_sched_ops {
+	void (*irq)(struct mve_sched *s);
+	enum mve_work (*has_work)(struct mve_sched *s);
+	void (*switchout)(struct mve_sched *s, bool only_idle);
+	void (*switchin)(struct mve_sched *s);
+	void (*switchout_completed)(struct mve_sched *s);
+};
+struct mve_sched {
+	const struct mve_sched_ops *ops;
+	struct list_head node; /* in the queue for the engine */
+	u32 mmu_ctrl;
+	int slot; /* in the engine, or -1 */
+	bool registered;
+	wait_queue_head_t in_slot;
+};
+void mve_sched_init(struct mve_sched *s, const struct mve_sched_ops *ops);
+void mve_sched_register(struct mve_sched *s, u32 mmu_ctrl);
+void mve_sched_unregister(struct mve_sched *s);
+bool mve_sched_execute(struct mve_sched *s);
+void mve_hw_signal(struct mve_sched *s);
+void mve_hw_flush_tlb(struct mve_sched *s);
+u32 mve_hw_version(void);
+u32 mve_hw_fuse(void);
+int mve_hw_ncores(void);
+int mve_hw_init(void);
+void mve_hw_exit(void);
 
-struct mve_dma;
-extern struct mve_dma *mve_rsrc_dma_mem_alloc(u32 size, int type);
-extern void mve_rsrc_dma_mem_free(struct mve_dma *mem);
-extern void *mve_rsrc_dma_mem_map(struct mve_dma *mem);
-extern u32 *mve_rsrc_dma_mem_get_pages(struct mve_dma *mem);
+/*
+ * Memory the engine sees (mve_mem.c). Pages are named by their physical
+ * address, which is their DMA address on this SoC, and come zeroed and clean.
+ */
+void mve_mem_init(struct device *dev);
+u32 mve_page_alloc(void);
+void mve_page_free(u32 page);
+u32 *mve_pages_alloc(u32 n);
+void mve_pages_free(u32 *pages, u32 n);
+u32 mve_read32(u32 addr);
+void mve_write32(u32 addr, u32 val); /* cleans the cache */
 
-extern int mver_scheduler_register_session(
-	void *session, u32 mmu_ctrl, int ncores, bool secure,
-	void (*irq)(void *), int (*has_work)(void *),
-	void (*switchout)(void *, int), void (*switchin)(void *),
-	void (*switchout_completed)(void *), int (*buffers)(void *));
-extern void mver_scheduler_unregister_session(void *session);
-/* runs the irq callback of the session itself: no session lock held */
-extern int mver_scheduler_execute(void *session);
-extern void mver_scheduler_stop(void *session);
-extern void mver_scheduler_flush_tlb(void *session);
-extern int mver_scheduler_get_ncores(void);
-extern void mver_irq_signal_mve(void *session);
-extern int mver_pm_request_resume(void);
-extern int mver_pm_request_suspend(void);
-extern void mver_dvfs_request_max_frequency(void);
-extern u32 mver_reg_get_fuse(void);
-extern u32 mver_reg_get_version(void);
-
-#define alloc_mve_page() mve_rsrc_mem_alloc_page_track(__func__, __LINE__)
-#define free_mve_page(p) mve_rsrc_mem_free_page_track(p, __func__, __LINE__)
-#define alloc_mve_pages(n) mve_rsrc_mem_alloc_pages_track(n, __func__, __LINE__)
-#define free_mve_pages(p, n) \
-	mve_rsrc_mem_free_pages_track(p, n, __func__, __LINE__)
+/* A page the CPU maps uncached */
+struct mve_dma {
+	void *virt;
+	u32 page;
+};
+struct mve_dma *mve_dma_alloc(void);
+void mve_dma_free(struct mve_dma *mem);
 
 /* The results of a command, the first word of its reply */
 enum mve_status {
