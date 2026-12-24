@@ -152,7 +152,10 @@ static void apply(XM_U32 lines, float gain, const struct limits *l,
                              .u32ShutDb = lines};
   /* The IMX307's library wants the lines before the gain: its shortest
    * exposures, under 4 lines, aren't linear, and it looks up the lines to
-   * write and the gain step together, by the exposure */
+   * write and the gain step together, by the exposure. The pair's exposure
+   * is the one asked for (within 6%), and that product is what the AE goes
+   * on from; its state keeps the lines and gain asked for, as with the
+   * vendor AE */
   if (sns.pfn_cmos_shut_calc_table)
     sns.pfn_cmos_shut_calc_table((XM_S32)lines, &sh);
   again_now = set_gain(sns.pfn_cmos_again_calc_table, again_1x, gain * 1024,
