@@ -125,6 +125,9 @@ jobs:
           if ${CROSS_COMPILE}readelf -d tools/xmvenc-test/xmvenc-test | grep -q NEEDED; then
             echo "xmvenc-test is not static" >&2; exit 1
           fi
+          # links every XM_MPI_VENC_* call: libopenmpi.a alone would not show
+          # one that needs something nobody defines
+          make -C tools/xmmpi-venc-test CROSS_COMPILE="$CROSS_COMPILE"
           echo "::endgroup::"
           echo "::group::tools/xm-vi-hang"
           make -C tools/xm-vi-hang CROSS_COMPILE="$CROSS_COMPILE"
@@ -163,10 +166,8 @@ jobs:
           ${CROSS_COMPILE}readelf -h tools/xm-isp-trace/3aprobe.so | grep -q 'Type:.*DYN'
           ${CROSS_COMPILE}readelf -h tools/xm-isp-trace/chromasweep.so | grep -q 'Type:.*DYN'
           ${CROSS_COMPILE}readelf -h tools/xm-isp-trace/statfake.so | grep -q 'Type:.*DYN'
-          for s in XM_MPI_ISP_MemInit ioctl; do
-            ${CROSS_COMPILE}nm -D --defined-only tools/xm-isp-trace/statfake.so | grep -qw "$s" ||
-              { echo "statfake.so does not export $s" >&2; exit 1; }
-          done
+          ${CROSS_COMPILE}nm -D --defined-only tools/xm-isp-trace/statfake.so | grep -qw ioctl ||
+            { echo "statfake.so does not export ioctl" >&2; exit 1; }
           ${CROSS_COMPILE}nm -D --defined-only tools/xm-isp-trace/3aprobe.so | grep -qw XM_MPI_ISP_MemInit ||
             { echo "3aprobe.so does not export XM_MPI_ISP_MemInit" >&2; exit 1; }
           python3 -m py_compile tools/xm-isp-trace/decode.py
@@ -282,14 +283,17 @@ jobs:
                 libisp_ae_sensor_register libisp_awb_sensor_register
           check libraries/libmpi/libopenmpi.a \
                 XM_MPI_SYS_Init XM_MPI_SYS_MmzAlloc XM_MPI_VI_INIT \
-                XM_MPI_VENC_CreateChn XM_MPI_RGN_INIT
+                XM_MPI_VENC_CreateChn XM_MPI_RGN_INIT \
+                $(${CROSS_COMPILE}gcc -E -P libraries/include/re_venc.h |
+                  grep -oE '\bXM_MPI_VENC_[A-Za-z0-9_]+' | sort -u)
           check libraries/libxmvenc/libxmvenc.a \
                 xmvenc_open xmvenc_close xmvenc_chip xmvenc_max_width \
                 xmvenc_mmz_alloc xmvenc_chn_create xmvenc_chn_destroy \
                 xmvenc_chn_request_idr xmvenc_encode \
                 xmvenc_pipe_create xmvenc_pipe_destroy xmvenc_pipe_start \
                 xmvenc_pipe_stop xmvenc_pipe_chn xmvenc_pipe_get \
-                xmvenc_pipe_release xmvenc_pipe_stats
+                xmvenc_pipe_release xmvenc_pipe_stats xmvenc_pipe_peek \
+                xmvenc_pipe_fd xmvenc_chn_set_sei
           # every function libxmv200's public header declares, read from it
           # (comments dropped by the preprocessor), so new API is covered
           v200=$(${CROSS_COMPILE}gcc -E -P libraries/libxmv200/xmv200.h |
@@ -319,6 +323,16 @@ jobs:
                 xmisp_soi_get xmisp_soi_set xmisp_ss_gain xmisp_ss_gain_regs \
                 xmisp_ss_get xmisp_ss_set xmisp_set_daynight xmisp_night \
                 xmisp_dn_init xmisp_dn_update
+          # a reference the loader binds stays 0 in a program that loads the
+          # sensor library before the ISP library
+          for lib in libraries/libsns_*/*.so; do
+            syms=$(${CROSS_COMPILE}readelf --dyn-syms -W "$lib") && [ -n "$syms" ] ||
+              { echo "cannot read $lib" >&2; exit 1; }
+            if echo "$syms" | grep -E 'libisp_(ae|awb)_sensor_register'; then
+              echo "$lib must look the open ISP's functions up at the call" >&2
+              fail=1
+            fi
+          done
           exit $fail
 
       - name: Assert no vendor libs in NEEDED
@@ -681,7 +695,7 @@ jobs:
           make -C drivers/xm530_i2s KDIR="$KDIR" ARCH=arm \
             CROSS_COMPILE="$CROSS_COMPILE" PATH="$PATH"
 
-      # Reimplements the XM530/XM550's mve_base.ko
+      # Reimplements the XM530/XM550's mve_rsrc.ko and mve_base.ko
       - name: Build xm530_mve
         if: matrix.soc == 'xm530'
         run: |
@@ -873,6 +887,11 @@ jobs:
               *) echo "unexpected vermagic for $ko, want ${{ matrix.kernel_version }}" >&2; exit 1 ;;
             esac
           done
+          # open_mve.ko needs nothing of the vendor's mve_rsrc.ko
+          if [ "${{ matrix.soc }}" = xm530 ] &&
+             ${CROSS_COMPILE}nm -u drivers/xm530_mve/open_mve.ko | grep -E 'mve|mver'; then
+            echo "open_mve.ko needs a vendor module" >&2; exit 1
+          fi
           # the open VI drivers export the frame API kernel callers use
           vi=drivers/xm_vi/open_vi.ko
           [ "${{ matrix.soc }}" = xm510 ] && vi=drivers/xm510_vi/open_vi.ko

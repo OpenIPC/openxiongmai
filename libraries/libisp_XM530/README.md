@@ -116,20 +116,23 @@ environment overrides the key, for tests.
   read every frame through `XM_MPI_ISP_GetExposureAttr`, so it follows.
   Anti-flicker follows them too.
 - **The sensor:** its library hands the open ISP its AE and AWB callbacks
-  (`libisp_ae_sensor_register`, `libisp_awb_sensor_register`, weak calls
-  the X50 and X123 libraries make after registering with majestic; absent
-  with the vendor ISP library, which is unaffected). Lines come first, then
+  (`libisp_ae_sensor_register`, `libisp_awb_sensor_register`, which the X50
+  and X123 libraries look up and call after registering with majestic; absent
+  with the vendor ISP library, which is unaffected). The log says which AE and
+  AWB run: "libisp: open AE: …", "libisp: open AWB: …". Lines come first, then
   the sensor's analog and digital gain at its nearest step, then the ISP's
   gain for the rest.
 - **Majestic:** the result goes where the vendor AE keeps its own, in the AE
   state the library owns: lines, the three gains, the exposure and the
   average luminance. So `/metrics`, automatic day/night and the
   compensation majestic sets see the open AE's exposure.
-- **Sensors:** it runs where the sensor's gains are in 1024-for-1x units,
-  in its limits and its gain tables, which it checks at start: by their
-  defaults the IMX335, IMX307, SC2239, SC2335 and F37. A sensor in other
-  units (Auge's digital gain takes 128 for 1x, MIS2003's analog 64) keeps
-  majestic's AE, and the log says why.
+- **Sensors:** every one the X50 and X123 libraries start. Each library has
+  its own units for the analog and the digital gain: the least gain is 1x
+  (1024, 128, 64, 32 or 16), and the gain tables take and return the same.
+  The attributes and the AE's state are 1024 for 1x on every sensor. The
+  tables are checked at start, at 1x and 2x; a sensor whose tables answer
+  something else keeps majestic's AE, and the log says why. The IMX307's
+  library also has to be told the lines before the gain.
 - **Majestic's settings:** the exposure-time range, the gain ranges and
   anti-flicker are read every frame, a new frame rate takes the sensor's
   line limit with it, and an exposure a narrowed limit no longer allows is
@@ -142,7 +145,11 @@ environment overrides the key, for tests.
   with majestic's fixed frame rate there is no slow shutter. The longer
   frame (4000 lines) seen from a cold start is not one either: it comes
   with any light, on either AE, and a restart ends it.
-- **Not yet:** only the IMX335 has run on a camera.
+- **Tested:** only the IMX335 has run on a camera. The others (all 28) ran
+  in qemu-bench beside majestic's AE, with a picture that brightens with the
+  gain (`tools/xm-isp-trace/statfake.c`), at one to three light levels: both
+  settle at much the same gain, 19 of the 28 within 8% of each other's ISO
+  at every level and the furthest 21% apart (SC3335).
 
 Against majestic's AE on the lab XM550 (IMX335, 2560x1440 H.264), each
 settled in turn under the same light:

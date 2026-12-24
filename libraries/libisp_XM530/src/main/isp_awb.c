@@ -24,11 +24,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 
 #include "isp_main.h"
 #include "mpi_awb.h"
 
 #define DBG(fmt, ...) fprintf(stderr, "libisp: " fmt "\n", ##__VA_ARGS__)
+/* What the streamer's log has to show too: firmware's init script discards
+ * stderr, and a camera quietly on majestic's 3A looks the same */
+#define NOTE(fmt, ...)                                                         \
+  do {                                                                         \
+    DBG(fmt, ##__VA_ARGS__);                                                   \
+    syslog(LOG_INFO, "libisp: " fmt, ##__VA_ARGS__);                           \
+  } while (0)
 
 /* A sensor's neutrals, against a chart: log(B/G) = slope log(R/G) + at0,
  * from slope and at0's points, R/G falling as the light gets bluer */
@@ -164,23 +172,23 @@ int open_awb_init(void) {
     if (sensors[i].id == id)
       sensor = &sensors[i];
   if (!sensor) {
-    DBG("open AWB: sensor %d's neutrals are not measured yet; majestic's AWB",
-        (int)id);
+    NOTE("open AWB: sensor %d's neutrals are not measured yet; majestic's AWB",
+         (int)id);
     return 0;
   }
   if (!have_sns || !sns.pfn_cmos_get_awb_default) {
-    DBG("open AWB: the sensor library gave no AWB callbacks; majestic's AWB");
+    NOTE("open AWB: the sensor library gave no AWB callbacks; majestic's AWB");
     return 0;
   }
   memset(&dft, 0, sizeof(dft));
   if (sns.pfn_cmos_get_awb_default(&dft) || !dft.pstRbTable) {
-    DBG("open AWB: the sensor's AWB defaults failed; majestic's AWB");
+    NOTE("open AWB: the sensor's AWB defaults failed; majestic's AWB");
     return 0;
   }
   memcpy(&cal, dft.pstRbTable, sizeof(cal));
   if (!cal.init_gain[0] || !cal.init_gain[2]) {
-    DBG("open AWB: the sensor's calibration has no initial gains; majestic's "
-        "AWB");
+    NOTE("open AWB: the sensor's calibration has no initial gains; majestic's "
+         "AWB");
     return 0;
   }
   /* inside is the initial gains' grey point's side of every line */
@@ -200,8 +208,8 @@ int open_awb_init(void) {
   }
   ct_now = colour_temp(expf(-log_r));
   active = 1;
-  DBG("open AWB: start gains R %.2f B %.2f, %d K, from %s", expf(log_r),
-      expf(log_b), ct_now, from);
+  NOTE("open AWB: start gains R %.2f B %.2f, %d K, from %s", expf(log_r),
+       expf(log_b), ct_now, from);
   return 1;
 }
 

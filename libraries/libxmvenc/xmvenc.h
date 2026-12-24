@@ -96,6 +96,9 @@ struct xmvenc_chn_attr {
    * H.265's firmware mode is variable either way. Last, so initializers
    * written before it keep their meaning. */
   int vbr;
+  /* H.264: say the frame rate, fps, in the SPS (VUI timing information),
+   * as the rate meant, not a fixed one: frames may be skipped. 0: no VUI. */
+  int vui_timing;
 };
 
 /* Creates channel id (0-3; it names the channel's MMZ blocks, so each id
@@ -106,6 +109,12 @@ void xmvenc_chn_destroy(struct xmvenc_chn *chn);
 
 /* The next frame of the channel is an IDR, and the GOP restarts there */
 void xmvenc_chn_request_idr(struct xmvenc_chn *chn);
+
+/* H.264: user data, put in an SEI message (user data unregistered) after the
+ * PPS of every IDR: a UUID that names its format, and up to 256 bytes. Only
+ * before the channel's first frame. Returns 0, or -1. */
+int xmvenc_chn_set_sei(struct xmvenc_chn *chn, const uint8_t uuid[16],
+                       const void *data, uint32_t len);
 
 struct xmvenc_frame {
   char type; /* 'I', 'P' or 'J' */
@@ -196,6 +205,12 @@ struct xmvenc_packet {
  * none is queued and the pipe isn't running (any more). */
 int xmvenc_pipe_get(struct xmvenc_pipe *pipe, struct xmvenc_packet *pkt,
                     int timeout_ms);
+/* The packet the next get will take, without taking it. Never waits: -1 with
+ * errno EAGAIN when none is queued. */
+int xmvenc_pipe_peek(struct xmvenc_pipe *pipe, struct xmvenc_packet *pkt);
+/* A descriptor that polls readable while packets are queued, for poll() and
+ * select(). It is the pipe's: don't read or close it. -1 on failure. */
+int xmvenc_pipe_fd(struct xmvenc_pipe *pipe);
 /* Gives back the oldest packet taken: packets are released in the order
  * they were taken */
 void xmvenc_pipe_release(struct xmvenc_pipe *pipe,
@@ -203,6 +218,8 @@ void xmvenc_pipe_release(struct xmvenc_pipe *pipe,
 
 struct xmvenc_pipe_stats {
   uint32_t encoded, skipped, failed;
+  uint32_t queued; /* packets not taken yet */
+  int running;     /* more may come */
 };
 void xmvenc_pipe_stats(struct xmvenc_pipe *pipe, struct xmvenc_pipe_stats *st);
 

@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +55,7 @@ struct xmvenc_pipe {
   uint64_t gop_us;   /* keyframe interval in time, 0: in frames */
   uint64_t last_idr; /* timestamp of the last IDR, 0: none yet */
   struct xmvenc_pipe_stats stats;
+  int evfd; /* counts the queued packets once asked for, or -1 */
 };
 
 static uint64_t now_us(void) {
@@ -194,6 +196,8 @@ static void *feeder(void *arg) {
       s->pkt.seq = p->seq;
       p->head = (xmvenc__frame_end(p->chn, &fr) + ALIGN - 1) & ~(ALIGN - 1u);
       p->put++;
+      if (p->evfd >= 0)
+        eventfd_write(p->evfd, 1);
       p->stats.encoded++;
       if (p->frames && --p->frames == 0)
         p->run = 0;
@@ -219,6 +223,7 @@ struct xmvenc_pipe *xmvenc_pipe_create(struct xmvenc *enc, int id, int vi_chn,
   if (!p)
     return NULL;
   p->enc = enc;
+  p->evfd = -1;
   p->width = attr->width;
   p->height = attr->height;
   p->period = attr->fps > 0 ? (uint64_t)(1000000 / attr->fps) : 0;
@@ -255,6 +260,8 @@ void xmvenc_pipe_destroy(struct xmvenc_pipe *p) {
   xmvenc_pipe_stop(p);
   xmvenc__vi_close(&p->vi);
   xmvenc_chn_destroy(p->chn);
+  if (p->evfd >= 0)
+    close(p->evfd);
   pthread_cond_destroy(&p->cond);
   pthread_mutex_destroy(&p->lock);
   pthread_mutex_destroy(&p->ctl);
@@ -348,8 +355,39 @@ int xmvenc_pipe_get(struct xmvenc_pipe *p, struct xmvenc_packet *pkt,
   }
   *pkt = p->q[p->got % DEPTH].pkt;
   p->got++;
+  if (p->evfd >= 0) {
+    eventfd_t one;
+
+    eventfd_read(p->evfd, &one);
+  }
   pthread_mutex_unlock(&p->lock);
   return 0;
+}
+
+int xmvenc_pipe_peek(struct xmvenc_pipe *p, struct xmvenc_packet *pkt) {
+  int ret = -1;
+
+  pthread_mutex_lock(&p->lock);
+  if (p->got != p->put) {
+    *pkt = p->q[p->got % DEPTH].pkt;
+    ret = 0;
+  }
+  pthread_mutex_unlock(&p->lock);
+  if (ret)
+    errno = EAGAIN;
+  return ret;
+}
+
+int xmvenc_pipe_fd(struct xmvenc_pipe *p) {
+  int fd;
+
+  pthread_mutex_lock(&p->lock);
+  if (p->evfd < 0)
+    p->evfd = eventfd(p->put - p->got,
+                      EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC);
+  fd = p->evfd;
+  pthread_mutex_unlock(&p->lock);
+  return fd;
 }
 
 void xmvenc_pipe_release(struct xmvenc_pipe *p,
@@ -364,5 +402,7 @@ void xmvenc_pipe_release(struct xmvenc_pipe *p,
 void xmvenc_pipe_stats(struct xmvenc_pipe *p, struct xmvenc_pipe_stats *st) {
   pthread_mutex_lock(&p->lock);
   *st = p->stats;
+  st->queued = p->put - p->got;
+  st->running = p->run;
   pthread_mutex_unlock(&p->lock);
 }

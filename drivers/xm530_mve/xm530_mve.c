@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * xm530_mve: the XM530/XM550's H.265 encoder device (an Arm Mali-V550, host
- * protocol 2), meant as a drop-in for the vendor's mve_base.ko with the same
- * /dev/mv500 ABI. It works on the vendor's mve_rsrc.ko, which schedules
- * sessions on the cores, and loads the same firmware, hevcenc.fwb.
+ * protocol 2), a drop-in for the vendor's mve_rsrc.ko and mve_base.ko with the
+ * same /dev/mv500 ABI. It loads the same firmware, hevcenc.fwb. The engine
+ * and the scheduling of sessions on it, mve_rsrc.ko's part, are in mve_hw.c.
  *
  * One ioctl runs a command: {command, size} and size bytes of payload, all of
  * it overwritten by {status, firmware error, size} and the reply. The other
@@ -32,6 +32,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/platform_device.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -85,8 +86,7 @@ static struct reply run(struct file *file, u32 cmd, const u32 *in, u32 size,
 	u32 *w;
 
 	if (cmd == CMD_MAX_FREQUENCY) {
-		mver_dvfs_request_max_frequency();
-		return r;
+		return r; /* it has only one */
 	}
 	if (cmd == CMD_HW_INFO) {
 		w = kmalloc(12, GFP_KERNEL);
@@ -94,9 +94,9 @@ static struct reply run(struct file *file, u32 cmd, const u32 *in, u32 size,
 			r.status = MVE_NOMEM;
 			return r;
 		}
-		w[0] = mver_reg_get_fuse();
-		w[1] = mver_reg_get_version();
-		w[2] = mver_scheduler_get_ncores();
+		w[0] = mve_hw_fuse();
+		w[1] = mve_hw_version();
+		w[2] = mve_hw_ncores();
 		*data = *owner = w;
 		r.size = 12;
 		return r;
@@ -337,6 +337,7 @@ static struct miscdevice mve_misc = {
 	.fops = &mve_fops,
 };
 
+static struct platform_device *mve_pdev;
 static struct proc_dir_entry *h265_proc;
 
 static int __init xm530_mve_init(void)
@@ -345,17 +346,31 @@ static int __init xm530_mve_init(void)
 
 	BUILD_BUG_ON(sizeof(struct mve_user_buffer) != 120);
 	BUILD_BUG_ON(sizeof(struct mve_user_queue) != 208);
+	ret = mve_hw_init();
+	if (ret)
+		return ret;
+	/* for the DMA mappings and the firmware; before anyone can open */
+	mve_pdev = platform_device_register_simple("open_mve", -1, NULL, 0);
+	if (IS_ERR(mve_pdev)) {
+		ret = PTR_ERR(mve_pdev);
+		goto no_device;
+	}
+	mve_mem_init(&mve_pdev->dev);
+	mve_sessions_init(&mve_pdev->dev);
 	ret = misc_register(&mve_misc);
 	if (ret) {
 		pr_err("mve: register device failed\n");
-		return ret;
+		platform_device_unregister(mve_pdev);
+		goto no_device;
 	}
-	mve_sessions_init(mve_misc.this_device);
 	/* /proc/umap is the MMZ module's */
 	h265_proc = proc_create("umap/h265", 0444, NULL, &h265_fops);
 	if (!h265_proc)
 		pr_warn("mve: no /proc/umap/h265, MMZ not loaded?\n");
 	return 0;
+no_device:
+	mve_hw_exit();
+	return ret;
 }
 
 static void __exit xm530_mve_exit(void)
@@ -364,10 +379,12 @@ static void __exit xm530_mve_exit(void)
 		remove_proc_entry("umap/h265", NULL);
 	misc_deregister(&mve_misc);
 	mve_sessions_exit();
+	platform_device_unregister(mve_pdev);
+	mve_hw_exit();
 }
 
 module_init(xm530_mve_init);
 module_exit(xm530_mve_exit);
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("hevcenc.fwb");
-MODULE_DESCRIPTION("XM530/XM550 H.265 encoder, compatible with mve_base.ko");
+MODULE_DESCRIPTION("XM530/XM550 H.265 encoder, compatible with mve_rsrc.ko and mve_base.ko");
