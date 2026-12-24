@@ -116,9 +116,10 @@ environment overrides the key, for tests.
   read every frame through `XM_MPI_ISP_GetExposureAttr`, so it follows.
   Anti-flicker follows them too.
 - **The sensor:** its library hands the open ISP its AE and AWB callbacks
-  (`libisp_ae_sensor_register`, `libisp_awb_sensor_register`, weak calls
-  the X50 and X123 libraries make after registering with majestic; absent
-  with the vendor ISP library, which is unaffected). Lines come first, then
+  (`libisp_ae_sensor_register`, `libisp_awb_sensor_register`, which the X50
+  and X123 libraries look up and call after registering with majestic; absent
+  with the vendor ISP library, which is unaffected). The log says which AE and
+  AWB run: "libisp: open AE: …", "libisp: open AWB: …". Lines come first, then
   the sensor's analog and digital gain at its nearest step, then the ISP's
   gain for the rest.
 - **Majestic:** the result goes where the vendor AE keeps its own, in the AE
