@@ -147,4 +147,6 @@ A MIPI sensor beside a DVP one takes a tuning captured that way (`sns_dvp_pairs.
     > ../../libraries/libxmv200/sns_sc2336p_dvp_pair_tuning.c
 ```
 
+The IPG-X6-WEQ2's two MIS2009 (OpenIPC/majestic#496; `sns_mis2009_x6weq2_tuning.c`) are captured, not derived: its stock firmware (000807CA, V5.00.R02.20240812) with an MIS2009 at 0x30 and one at 0x31, where its daemon looks for a second MIS part. It gives the first the MIPI table on two lanes and the second the DVP one, and leaves `0x30004000` alone, which the X2-WQ2's pair sets. Its modules load where the default handlers are, but for `isp_ioctl` at +0x584 (`CAP_H`) and `CAP_MMAP=0xbf0253a4`.
+
 None of this is read at run time. The streamer picks the mode in its layout (`hdr`, `sync`, `lanes` in `struct xmv200_layout_sensor`), and `xmv200_sensor_modes()` lists the modes there are tunings for.
