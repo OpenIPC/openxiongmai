@@ -13,7 +13,10 @@
  *
  * The functions are looked up at the call, not bound as weak symbols: in a
  * program that loads the sensor library before the ISP library a weak one is
- * bound to 0 and stays there. The vendor's ISP library has neither function.
+ * bound to 0 and stays there. So the ISP library has to be loaded, with its
+ * symbols global, by the time the sensor registers, not before the sensor
+ * library. The vendor's has neither function, and nothing is said then; the
+ * open one logs it when no callbacks came.
  *
  * Needs _GNU_SOURCE, for RTLD_DEFAULT.
  */
