@@ -125,6 +125,9 @@ jobs:
           if ${CROSS_COMPILE}readelf -d tools/xmvenc-test/xmvenc-test | grep -q NEEDED; then
             echo "xmvenc-test is not static" >&2; exit 1
           fi
+          # links every XM_MPI_VENC_* call: libopenmpi.a alone would not show
+          # one that needs something nobody defines
+          make -C tools/xmmpi-venc-test CROSS_COMPILE="$CROSS_COMPILE"
           echo "::endgroup::"
           echo "::group::tools/xm-vi-hang"
           make -C tools/xm-vi-hang CROSS_COMPILE="$CROSS_COMPILE"
@@ -282,14 +285,17 @@ jobs:
                 libisp_ae_sensor_register libisp_awb_sensor_register
           check libraries/libmpi/libopenmpi.a \
                 XM_MPI_SYS_Init XM_MPI_SYS_MmzAlloc XM_MPI_VI_INIT \
-                XM_MPI_VENC_CreateChn XM_MPI_RGN_INIT
+                XM_MPI_VENC_CreateChn XM_MPI_RGN_INIT \
+                $(${CROSS_COMPILE}gcc -E -P libraries/include/re_venc.h |
+                  grep -oE '\bXM_MPI_VENC_[A-Za-z0-9_]+' | sort -u)
           check libraries/libxmvenc/libxmvenc.a \
                 xmvenc_open xmvenc_close xmvenc_chip xmvenc_max_width \
                 xmvenc_mmz_alloc xmvenc_chn_create xmvenc_chn_destroy \
                 xmvenc_chn_request_idr xmvenc_encode \
                 xmvenc_pipe_create xmvenc_pipe_destroy xmvenc_pipe_start \
                 xmvenc_pipe_stop xmvenc_pipe_chn xmvenc_pipe_get \
-                xmvenc_pipe_release xmvenc_pipe_stats
+                xmvenc_pipe_release xmvenc_pipe_stats xmvenc_pipe_peek \
+                xmvenc_pipe_fd xmvenc_chn_set_sei
           # every function libxmv200's public header declares, read from it
           # (comments dropped by the preprocessor), so new API is covered
           v200=$(${CROSS_COMPILE}gcc -E -P libraries/libxmv200/xmv200.h |
