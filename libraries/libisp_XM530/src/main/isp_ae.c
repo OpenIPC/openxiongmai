@@ -62,6 +62,7 @@ static int active;
 static XM_S32 (*get_attr)(ISP_DEV, ISP_EXPOSURE_ATTR_S *);
 static XM_U32 again_now = 1024, dgain_now = 1024, ispdgain_now = 1024;
 static XM_U32 again_step;
+static XM_U32 again_1x = 1024, dgain_1x = 1024; /* the sensor's units */
 
 __attribute__((visibility("default"))) XM_S32
 libisp_ae_sensor_register(ISP_DEV IspDev, SENSOR_ID SensorId,
@@ -89,16 +90,21 @@ static void st_put(void *state, XM_U32 off, XM_U32 v) {
 
 static XM_U32 umin(XM_U32 a, XM_U32 b) { return a < b ? a : b; }
 
-/* The limits of each gain, Q10: the sensor's, within the attributes' */
+/* The limits of each gain, 1024 for 1x: the sensor's, within the
+ * attributes', which are in that unit whatever the sensor's is */
 struct limits {
   XM_U32 again, dgain, ispdgain, system;
 };
 
+static XM_U32 q10(XM_U32 v, XM_U32 unit) {
+  return (XM_U32)(((XM_U64)v << 10) / unit);
+}
+
 static struct limits limits(const ISP_EXPOSURE_ATTR_S *a) {
   const XM_U32 shift = dft.u32ISPDgainShift ? dft.u32ISPDgainShift : 8;
   struct limits l = {
-      .again = dft.u32MaxAgain ? dft.u32MaxAgain : 1024,
-      .dgain = dft.u32MaxDgain ? dft.u32MaxDgain : 1024,
+      .again = dft.u32MaxAgain ? q10(dft.u32MaxAgain, again_1x) : 1024,
+      .dgain = dft.u32MaxDgain ? q10(dft.u32MaxDgain, dgain_1x) : 1024,
       .ispdgain = dft.u32MaxISPDgain ? dft.u32MaxISPDgain << 10 >> shift : 1024,
   };
   l.system = 0;
@@ -125,67 +131,81 @@ static float gain_max(const struct limits *l) {
   return l->system && sys < g ? sys : g;
 }
 
+/* One of the sensor's gains, 1024 for 1x, at its nearest step; what it took
+ * comes back, and the step for pfn_cmos_gains_update */
+static XM_U32 set_gain(void (*calc)(XM_U32, AE_SENSOR_GAININFO_S *),
+                       XM_U32 unit, float want, XM_U32 max, XM_U32 *step) {
+  AE_SENSOR_GAININFO_S g = {.u32SnsTimes = unit};
+  XM_U32 v = (XM_U32)(want < max ? want : max);
+  if (calc)
+    calc((XM_U32)((XM_U64)(v < 1024 ? 1024 : v) * unit >> 10), &g);
+  *step = g.u32GainDb;
+  return g.u32SnsTimes ? q10(g.u32SnsTimes, unit) : 1024;
+}
+
 /* Lines and a total gain to the sensor and the ISP, each at its nearest
  * step; *applied is the gain all of them took */
 static void apply(XM_U32 lines, float gain, const struct limits *l,
                   float *applied) {
-  AE_SENSOR_GAININFO_S ag = {.u32SnsTimes = 1024}, dg = {.u32SnsTimes = 1024};
-  float want = gain * 1024;
-  XM_U32 a = (XM_U32)(want < l->again ? want : l->again);
-  if (sns.pfn_cmos_again_calc_table)
-    sns.pfn_cmos_again_calc_table(a < 1024 ? 1024 : a, &ag);
-  if (!ag.u32SnsTimes)
-    ag.u32SnsTimes = 1024;
-  want = gain * 1024 * 1024 / ag.u32SnsTimes;
-  XM_U32 d = (XM_U32)(want < l->dgain ? want : l->dgain);
-  if (sns.pfn_cmos_dgain_calc_table)
-    sns.pfn_cmos_dgain_calc_table(d < 1024 ? 1024 : d, &dg);
-  if (!dg.u32SnsTimes)
-    dg.u32SnsTimes = 1024;
-  want = gain * 1024 * 1024 * 1024 / ((float)ag.u32SnsTimes * dg.u32SnsTimes);
+  XM_U32 dgain_step;
+  AE_SENSOR_SHUTINFO_S sh = {.u64Exp = (XM_U64)(lines * gain * 1024),
+                             .u32ShutDb = lines};
+  /* The IMX307's library wants the lines before the gain: its shortest
+   * exposures, under 4 lines, aren't linear, and it looks up the lines to
+   * write and the gain step together, by the exposure. The pair's exposure
+   * is the one asked for (within 6%), and that product is what the AE goes
+   * on from; its state keeps the lines and gain asked for, as with the
+   * vendor AE */
+  if (sns.pfn_cmos_shut_calc_table)
+    sns.pfn_cmos_shut_calc_table((XM_S32)lines, &sh);
+  again_now = set_gain(sns.pfn_cmos_again_calc_table, again_1x, gain * 1024,
+                       l->again, &again_step);
+  dgain_now = set_gain(sns.pfn_cmos_dgain_calc_table, dgain_1x,
+                       gain * 1024 * 1024 / again_now, l->dgain, &dgain_step);
+  const float want = gain * 1024 * 1024 * 1024 / ((float)again_now * dgain_now);
   XM_U32 isp = (XM_U32)(want + 0.5f);
   if (isp < 1024)
     isp = 1024;
   if (isp > l->ispdgain)
     isp = l->ispdgain;
   if (sns.pfn_cmos_inttime_update)
-    sns.pfn_cmos_inttime_update(lines);
+    sns.pfn_cmos_inttime_update(sh.u32ShutDb);
   if (sns.pfn_cmos_gains_update)
-    sns.pfn_cmos_gains_update(ag.u32GainDb, dg.u32GainDb);
-  again_now = ag.u32SnsTimes;
-  again_step = ag.u32GainDb;
-  dgain_now = dg.u32SnsTimes;
+    sns.pfn_cmos_gains_update(again_step, dgain_step);
   ispdgain_now = isp;
   *applied = (float)again_now / 1024 * ((float)dgain_now / 1024) *
              ((float)ispdgain_now / 1024);
 }
 
-/* Whether the sensor's gains are in the units the open AE drives: 1024 is
- * 1x, in its limits and in what its tables return. Not every sensor
- * library's are (Auge's digital gain takes 128 for 1x, and its analog
- * table returns 32 times its input): those keep majestic's AE until their
- * units are known. */
-static int gains_in_q10(void) {
+/* The gain (1.0 is 1x) a table gives for one; 0 if it has none */
+static float table_says(void (*calc)(XM_U32, AE_SENSOR_GAININFO_S *),
+                        XM_U32 unit, float gain) {
   AE_SENSOR_GAININFO_S g;
-  if (dft.u32MinAgain != 1024 || (dft.u32MinDgain && dft.u32MinDgain != 1024))
-    return 0;
-  if (sns.pfn_cmos_again_calc_table) {
-    memset(&g, 0, sizeof(g));
-    sns.pfn_cmos_again_calc_table(1024, &g);
-    if (g.u32SnsTimes != 1024)
-      return 0;
-    if (dft.u32MaxAgain >= 2048) {
-      memset(&g, 0, sizeof(g));
-      sns.pfn_cmos_again_calc_table(2048, &g);
-      if (g.u32SnsTimes < 1800 || g.u32SnsTimes > 2048)
+  memset(&g, 0, sizeof(g));
+  calc((XM_U32)(gain * unit), &g);
+  return (float)g.u32SnsTimes / unit;
+}
+
+/* The units of the sensor's gains: its least gain is 1x (1024, 128, 64, 32
+ * or 16), and its tables take and return the same unit. Checked on the
+ * tables at 1x and 2x: they round down, and SC3335's analog table gives half
+ * of what it is asked for, which the digital gain then makes up for, as it
+ * does with the vendor AE. 0 if they do something else. */
+static int gain_units(void) {
+  float g;
+  again_1x = dft.u32MinAgain ? dft.u32MinAgain : 1024;
+  dgain_1x = dft.u32MinDgain ? dft.u32MinDgain : 1024;
+  for (int x = 1; x <= 2; x++) {
+    if (sns.pfn_cmos_again_calc_table && dft.u32MaxAgain >= x * again_1x) {
+      g = table_says(sns.pfn_cmos_again_calc_table, again_1x, x);
+      if (g < 0.45f * x || g > x)
         return 0;
     }
-  }
-  if (sns.pfn_cmos_dgain_calc_table && dft.u32MaxDgain > 1024) {
-    memset(&g, 0, sizeof(g));
-    sns.pfn_cmos_dgain_calc_table(1024, &g);
-    if (g.u32SnsTimes != 1024)
-      return 0;
+    if (sns.pfn_cmos_dgain_calc_table && dft.u32MaxDgain >= x * dgain_1x) {
+      g = table_says(sns.pfn_cmos_dgain_calc_table, dgain_1x, x);
+      if (g < 0.87f * x || g > x)
+        return 0;
+    }
   }
   return 1;
 }
@@ -251,8 +271,20 @@ int open_ae_init(XM_U8 fps, void *state) {
   if (sns.pfn_cmos_fps_set && fps)
     sns.pfn_cmos_fps_set(fps, &dft);
   fps_now = fps;
-  if (!gains_in_q10()) {
-    NOTE("open AE: the sensor's gains are not in 1024-for-1x units (analog "
+  if (getenv("LIBISP_DEBUG")) {
+    ISP_EXPOSURE_ATTR_S d;
+    if (get_attr && get_attr(0, &d) == XM_SUCCESS)
+      DBG("attributes: analog %u-%u, digital %u-%u, ISP %u-%u, all %u-%u; "
+          "sensor: analog %u-%u, digital %u-%u, ISP %u-%u >> %u",
+          d.stAuto.stAGainRange.u32Min, d.stAuto.stAGainRange.u32Max,
+          d.stAuto.stDGainRange.u32Min, d.stAuto.stDGainRange.u32Max,
+          d.stAuto.stISPDGainRange.u32Min, d.stAuto.stISPDGainRange.u32Max,
+          d.stAuto.stSysGainRange.u32Min, d.stAuto.stSysGainRange.u32Max,
+          dft.u32MinAgain, dft.u32MaxAgain, dft.u32MinDgain, dft.u32MaxDgain,
+          dft.u32MinISPDgain, dft.u32MaxISPDgain, dft.u32ISPDgainShift);
+  }
+  if (!gain_units()) {
+    NOTE("open AE: the sensor's gain tables are in no unit it knows (analog "
          "%u-%u, digital %u-%u); majestic's AE",
          dft.u32MinAgain, dft.u32MaxAgain, dft.u32MinDgain, dft.u32MaxDgain);
     return 0;
