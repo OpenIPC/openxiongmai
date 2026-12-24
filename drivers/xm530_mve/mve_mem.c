@@ -40,7 +40,6 @@ static struct device *dma_dev;
 
 void mve_mem_init(struct device *dev)
 {
-	/* a misc device comes without them */
 	dev->coherent_dma_mask = DMA_BIT_MASK(32);
 	dev->dma_mask = &dev->coherent_dma_mask;
 	dma_dev = dev;

@@ -13,8 +13,10 @@
  *    one clock), so there are none here;
  *  - a wait for the scheduler's lock is not cut short by a signal, after which
  *    mve_rsrc.ko goes on without it;
- *  - a session whose slot does not reset gives the slot back;
- *  - every wait for the engine ends, at reset too.
+ *  - every wait for the engine ends, at reset too. A slot that does not stop
+ *    is not used again, and its session's memory, which the engine may still
+ *    write to, is not freed; the job queue is changed only once the engine
+ *    has confirmed that it does not serve it.
  */
 
 #include <linux/delay.h>
@@ -72,6 +74,7 @@ static DEFINE_MUTEX(sched_lock);
 static struct mve_sched *slots[MAX_SLOTS];
 static LIST_HEAD(queued); /* sessions that wait for the engine */
 static bool slot_wanted;
+static u32 slots_lost; /* a bit for each that did not stop */
 
 static unsigned long irq_slots;
 static struct workqueue_struct *irq_wq;
@@ -138,10 +141,13 @@ static int jobs_of(int slot)
 }
 
 /* The job queue changes only while it is not served; under reg_lock */
-static void jobs_stop(void)
+static bool jobs_stop(void)
 {
 	wr(REG_ENABLE, 0);
-	WARN_ON(!reads_zero(REG_ENABLE));
+	if (!WARN_ON(!reads_zero(REG_ENABLE)))
+		return true;
+	wr(REG_ENABLE, 1);
+	return false;
 }
 
 static void jobs_start(void)
@@ -154,7 +160,8 @@ static bool job_add(int slot, int cores)
 	u32 jobs;
 	int i;
 
-	jobs_stop();
+	if (!jobs_stop())
+		return false;
 	jobs = rd(REG_JOBS);
 	for (i = 0; i < 8 * JOBS; i += 8)
 		if ((jobs >> i & 0xff) == NO_JOB) {
@@ -168,19 +175,21 @@ static bool job_add(int slot, int cores)
 }
 
 /* The slot's jobs out, the others moved up, and it is not scheduled again */
-static void jobs_drop(int slot)
+static bool jobs_drop(int slot)
 {
 	u32 jobs, left = NO_JOBS;
 	int i;
 
-	jobs_stop();
+	wr(SLOT(slot, SLOT_SCHED), 0);
+	if (!jobs_stop())
+		return false;
 	jobs = rd(REG_JOBS);
 	for (i = 24; i >= 0; i -= 8)
 		if ((jobs >> i & 0xf) != slot)
 			left = left << 8 | (jobs >> i & 0xff);
 	wr(REG_JOBS, left);
 	jobs_start();
-	wr(SLOT(slot, SLOT_SCHED), 0);
+	return true;
 }
 
 /*
@@ -197,11 +206,16 @@ static bool executing(int slot)
 	return ret;
 }
 
-static void slot_give_back(struct mve_sched *s)
+static void slot_give_back(struct mve_sched *s, bool stopped)
 {
-	wr(SLOT(s->slot, SLOT_ALLOC), 0);
+	if (stopped)
+		wr(SLOT(s->slot, SLOT_ALLOC), 0);
+	else
+		slots_lost |= 1u << s->slot;
 	slots[s->slot] = NULL;
 	s->slot = -1;
+	s->entered = false;
+	s->told = false;
 	slot_wanted = false;
 }
 
@@ -229,12 +243,10 @@ static bool slot_take(struct mve_sched *s, int slot)
 		wr(SLOT(slot, SLOT_SIGNAL), 0);
 		wr(SLOT(slot, SLOT_SCHED), 1);
 	} else {
-		slot_give_back(s);
+		slot_give_back(s, false);
 	}
 	spin_unlock_irqrestore(&reg_lock, flags);
-	if (ok)
-		wake_up_all(&s->in_slot);
-	else
+	if (!ok)
 		pr_err("mve: slot %d does not reset\n", slot);
 	return ok;
 }
@@ -259,27 +271,35 @@ static void switch_in_queued(void)
 		if (rd(REG_JOBS) >> 24 != NO_JOB)
 			break;
 		if (s->slot < 0) {
-			for (i = 0; i < nslots && slots[i]; i++)
-				;
+			for (i = 0; i < nslots; i++)
+				if (!slots[i] && !(slots_lost & 1u << i))
+					break;
 			if (i == nslots) {
 				slot_wanted = true;
 				break;
 			}
 			if (!slot_take(s, i))
-				break;
+				continue; /* another one */
 		}
 		spin_lock_irqsave(&reg_lock, flags);
 		i = jobs_of(s->slot);
 		spin_unlock_irqrestore(&reg_lock, flags);
 		if (i > 1)
 			break;
-		s->ops->switchin(s);
+		if (!s->told)
+			s->ops->switchin(s);
+		s->told = true;
 		spin_lock_irqsave(&reg_lock, flags);
 		added = job_add(s->slot, ncores);
 		spin_unlock_irqrestore(&reg_lock, flags);
-		WARN_ON(!added);
+		if (!added)
+			break; /* it stays queued */
+		s->told = false;
 		list_del_init(&s->node);
 		mve_hw_signal(s);
+		/* only now can its messages be answered */
+		s->entered = true;
+		wake_up_all(&s->in_engine);
 	}
 	if (list_empty(&queued))
 		return;
@@ -305,13 +325,19 @@ static void switch_out(struct mve_sched *s)
 {
 	unsigned long flags;
 	int i, slot = s->slot;
+	bool out;
 
 	spin_lock_irqsave(&reg_lock, flags);
-	jobs_drop(slot);
+	out = jobs_drop(slot);
 	for (i = 0; i < 100 && on_a_core(slot); i++)
 		udelay(1);
-	WARN_ON(i == 100);
-	slot_give_back(s);
+	if (!out || i == 100) {
+		/* it stays, until the next time */
+		wr(SLOT(slot, SLOT_SCHED), 1);
+		spin_unlock_irqrestore(&reg_lock, flags);
+		return;
+	}
+	slot_give_back(s, true);
 	spin_unlock_irqrestore(&reg_lock, flags);
 	s->ops->switchout_completed(s);
 	if (s->ops->has_work(s) != MVE_WORK_GONE)
@@ -400,8 +426,10 @@ void mve_sched_init(struct mve_sched *s, const struct mve_sched_ops *ops)
 	s->ops = ops;
 	s->slot = -1;
 	s->registered = false;
+	s->entered = false;
+	s->told = false;
 	INIT_LIST_HEAD(&s->node);
-	init_waitqueue_head(&s->in_slot);
+	init_waitqueue_head(&s->in_engine);
 }
 
 void mve_sched_register(struct mve_sched *s, u32 mmu_ctrl)
@@ -413,26 +441,29 @@ void mve_sched_register(struct mve_sched *s, u32 mmu_ctrl)
 }
 
 /* The session leaves the engine at once, whatever it does there, and does not
- * come back */
-void mve_sched_unregister(struct mve_sched *s)
+ * come back. False if the engine did not let go of it: what it was given must
+ * then stay where it is. */
+bool mve_sched_unregister(struct mve_sched *s)
 {
 	unsigned long flags;
-	bool stopped;
+	bool stopped = true;
 
 	mutex_lock(&sched_lock);
 	s->registered = false;
 	list_del_init(&s->node);
 	if (s->slot >= 0) {
 		spin_lock_irqsave(&reg_lock, flags);
-		jobs_drop(s->slot);
+		stopped = jobs_drop(s->slot);
 		wr(SLOT(s->slot, SLOT_TERMINATE), 1);
-		stopped = reads_zero(SLOT(s->slot, SLOT_TERMINATE));
-		slot_give_back(s);
+		stopped &= reads_zero(SLOT(s->slot, SLOT_TERMINATE));
+		slot_give_back(s, stopped);
 		spin_unlock_irqrestore(&reg_lock, flags);
-		WARN_ON(!stopped);
+		if (!stopped)
+			pr_err("mve: a session does not stop, its slot is lost\n");
 		switch_in_queued();
 	}
 	mutex_unlock(&sched_lock);
+	return stopped;
 }
 
 /* Puts the session in the engine, waiting a moment for a slot. False if it did
@@ -451,10 +482,10 @@ bool mve_sched_execute(struct mve_sched *s)
 		switch_out_done();
 	else
 		switch_in_queued();
-	if (s->slot < 0)
+	if (!s->entered)
 		switch_out_done();
 	mutex_unlock(&sched_lock);
-	if (!wait_event_timeout(s->in_slot, ACCESS_ONCE(s->slot) >= 0,
+	if (!wait_event_timeout(s->in_engine, ACCESS_ONCE(s->entered),
 				msecs_to_jiffies(15)))
 		return false;
 	mve_hw_signal(s);

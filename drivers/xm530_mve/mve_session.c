@@ -166,6 +166,7 @@ struct mve_session {
 	struct mve_fw *fw;
 	bool activated;
 	bool registered; /* with the scheduler; under lock */
+	bool stuck; /* the engine did not let go of it: its memory stays */
 	struct mutex config_lock; /* one option and its answer at a time */
 	int state;
 	u32 fw_state, fw_want;
@@ -1163,7 +1164,7 @@ static void watch_session(struct mve_session *s)
 	mutex_unlock(&s->lock);
 	if (hung) {
 		pr_err("mve: the firmware hangs\n");
-		mve_sched_unregister(&s->sched);
+		s->stuck = !mve_sched_unregister(&s->sched);
 	}
 }
 
@@ -1223,14 +1224,17 @@ static void release_session(struct mve_session *s)
 	struct buffer *b, *tmp;
 	struct pending *p, *ptmp;
 
-	list_for_each_entry_safe(b, tmp, &s->buffers, node)
-		drop_buffer(s, b);
+	if (!s->stuck)
+		list_for_each_entry_safe(b, tmp, &s->buffers, node)
+			drop_buffer(s, b);
 	list_for_each_entry_safe(p, ptmp, &s->pending_in, node)
 		kfree(p);
 	list_for_each_entry_safe(p, ptmp, &s->pending_out, node)
 		kfree(p);
 	mve_queue_clear(&s->events);
 	mve_queue_clear(&s->responses);
+	if (s->stuck)
+		return;
 	mve_fw_unload(s->mmu, s->fw);
 	mve_mmu_destroy(s->mmu);
 	queue_destroy(&s->msg);
@@ -1322,9 +1326,8 @@ void mve_session_destroy(struct file *file)
 			registered = s->registered;
 			s->registered = false;
 			mutex_unlock(&s->lock);
-			if (registered) {
-				mve_sched_unregister(&s->sched);
-			}
+			if (registered)
+				s->stuck = !mve_sched_unregister(&s->sched);
 			mve_session_put(s);
 			return;
 		}

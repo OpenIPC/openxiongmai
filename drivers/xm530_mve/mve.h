@@ -40,11 +40,13 @@ struct mve_sched {
 	u32 mmu_ctrl;
 	int slot; /* in the engine, or -1 */
 	bool registered;
-	wait_queue_head_t in_slot;
+	bool entered; /* has a slot, and was switched in */
+	bool told; /* of a switch-in whose job is not queued yet */
+	wait_queue_head_t in_engine;
 };
 void mve_sched_init(struct mve_sched *s, const struct mve_sched_ops *ops);
 void mve_sched_register(struct mve_sched *s, u32 mmu_ctrl);
-void mve_sched_unregister(struct mve_sched *s);
+bool mve_sched_unregister(struct mve_sched *s);
 bool mve_sched_execute(struct mve_sched *s);
 void mve_hw_signal(struct mve_sched *s);
 void mve_hw_flush_tlb(struct mve_sched *s);

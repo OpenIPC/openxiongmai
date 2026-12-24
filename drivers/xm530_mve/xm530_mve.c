@@ -32,6 +32,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/platform_device.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -336,6 +337,7 @@ static struct miscdevice mve_misc = {
 	.fops = &mve_fops,
 };
 
+static struct platform_device *mve_pdev;
 static struct proc_dir_entry *h265_proc;
 
 static int __init xm530_mve_init(void)
@@ -347,19 +349,28 @@ static int __init xm530_mve_init(void)
 	ret = mve_hw_init();
 	if (ret)
 		return ret;
+	/* for the DMA mappings and the firmware; before anyone can open */
+	mve_pdev = platform_device_register_simple("open_mve", -1, NULL, 0);
+	if (IS_ERR(mve_pdev)) {
+		ret = PTR_ERR(mve_pdev);
+		goto no_device;
+	}
+	mve_mem_init(&mve_pdev->dev);
+	mve_sessions_init(&mve_pdev->dev);
 	ret = misc_register(&mve_misc);
 	if (ret) {
 		pr_err("mve: register device failed\n");
-		mve_hw_exit();
-		return ret;
+		platform_device_unregister(mve_pdev);
+		goto no_device;
 	}
-	mve_mem_init(mve_misc.this_device);
-	mve_sessions_init(mve_misc.this_device);
 	/* /proc/umap is the MMZ module's */
 	h265_proc = proc_create("umap/h265", 0444, NULL, &h265_fops);
 	if (!h265_proc)
 		pr_warn("mve: no /proc/umap/h265, MMZ not loaded?\n");
 	return 0;
+no_device:
+	mve_hw_exit();
+	return ret;
 }
 
 static void __exit xm530_mve_exit(void)
@@ -368,6 +379,7 @@ static void __exit xm530_mve_exit(void)
 		remove_proc_entry("umap/h265", NULL);
 	misc_deregister(&mve_misc);
 	mve_sessions_exit();
+	platform_device_unregister(mve_pdev);
 	mve_hw_exit();
 }
 
