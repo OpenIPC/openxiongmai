@@ -222,7 +222,7 @@ To add a sensor:
 | `xm_v200_rgn` | V200-series regions: overlays the OSD engine blends into VENC pictures (`osd_process`), covers and (XM535) lines through VI/VPSS, the XM535's encoder OSD (`/dev/rgn`) | Builds `open_rgn.ko`. Same ioctls as the vendor `rgn.ko`; overlays checked pixel by pixel in qemu-bench on the XM530V200, XM533 and XM535D1 |
 | `xm_v200_venc` | V200-series VENC frame queue: the pictures bound to VENC, with their OSD, for the encoder (`/dev/venc_info`) | Builds `open_venc.ko`. Same ioctls and records as the vendor `venc.ko` (not yet the XM535's `/dev/venc_mem`); ran libxmv200 on all five V200-series chips in qemu-bench in place of it |
 | `xm530_i2s` | XM530/XM550 and XM510 audio input and output (`/dev/ai`, `/dev/ao`, `/proc/umap/audio`) | Builds `open_i2s.ko`. Same devices as either chip's vendor `xm_i2s.ko`, without its leak on `/proc/umap/audio` |
-| `xm530_mve` | XM530/XM550 H.265 encoder device, an Arm Mali-V550 (`/dev/mv500`, `/proc/umap/h265`), on the vendor `mve_rsrc.ko` | Builds `open_mve.ko`. Same ABI as the vendor `mve_base.ko` for H.265 from NV12 in MMZ, the rest refused; ran majestic on an XM550 in place of it, its streams byte for byte the vendor module's |
+| `xm530_mve` | XM530/XM550 H.265 encoder device, an Arm Mali-V550 (`/dev/mv500`, `/proc/umap/h265`) | Builds `open_mve.ko`, in place of the vendor `mve_rsrc.ko` and `mve_base.ko`. Same ABI as `mve_base.ko` for H.265 from NV12 in MMZ, the rest refused; ran majestic on an XM550 in place of them, its streams byte for byte the vendor modules' |
 | `xm530_rgn` | XM530/XM550 regions (OSD): bitmap overlays and coloured covers that VI draws over each channel (`/dev/rgn`) | Builds `open_rgn.ko`. Same ABI as the vendor `xm530_rgn.ko`, with its inputs checked; drew overlays and covers into an XM550's streams under majestic |
 | `xm510_isp` | XM510 ISP device: register access, a shared page and the frame-start signal for the vendor `isp` daemon (`/dev/isp`) | Builds `open_isp.ko`. Same ABI as the vendor `xm510_isp.ko`, without its `Bad page state` on unload or its hang after a bad address; ran majestic on an XM510 in place of it |
 | `xm510_rgn` | XM510 regions (OSD): 1-bit bitmap overlays and covers that VI draws over the picture (`/dev/rgn`) | Builds `open_rgn.ko`. Same ABI as the vendor `xm510_rgn.ko`, with its inputs checked and no unbounded spin; drew overlays and covers into an XM510's stream under majestic |
@@ -318,9 +318,9 @@ Restarting majestic resets MMZ cleanly.
 
 ### H.265
 
-The XM530/XM550 encodes H.265 on a separate engine, an Arm Mali-V550 with its own firmware (`hevcenc.fwb`), behind the vendor kernel module `mve_base.ko` and its device `/dev/mv500` ([#27](https://github.com/OpenIPC/openxiongmai/issues/27)). `libxmvenc` drives that module without vendor libraries.
+The XM530/XM550 encodes H.265 on a separate engine, an Arm Mali-V550 with its own firmware (`hevcenc.fwb`), behind a kernel module, the vendor `mve_rsrc.ko` and `mve_base.ko` or the open `drivers/xm530_mve`, and its device `/dev/mv500` ([#27](https://github.com/OpenIPC/openxiongmai/issues/27)). `libxmvenc` drives that module without vendor libraries.
 
-**The interface:** `libraries/libxmvenc/mvb.h` holds what the library uses of the module's interface: the command numbers, the buffer descriptor, the events, and the firmware messages that carry the encoder settings. It was recovered from the module and from a trace of the vendor library, and is written from scratch under MIT.
+**The interface:** `libraries/libxmvenc/mvb.h` holds what the library uses of the module's interface: the command numbers, the buffer descriptor, the events, and the firmware messages that carry the encoder settings. It was recovered from the vendor module and from a trace of the vendor library, and is written from scratch under MIT.
 
 **Using it:** a channel created with `XMVENC_H265` takes the same calls as H.264, `xmvenc_encode` or a pipe.
 - **Settings:** IDR interval, fixed QP, or variable bitrate within a QP range; the firmware keeps the GOP and the rate control.

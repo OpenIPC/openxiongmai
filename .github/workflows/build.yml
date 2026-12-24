@@ -691,7 +691,7 @@ jobs:
           make -C drivers/xm530_i2s KDIR="$KDIR" ARCH=arm \
             CROSS_COMPILE="$CROSS_COMPILE" PATH="$PATH"
 
-      # Reimplements the XM530/XM550's mve_base.ko
+      # Reimplements the XM530/XM550's mve_rsrc.ko and mve_base.ko
       - name: Build xm530_mve
         if: matrix.soc == 'xm530'
         run: |
@@ -883,6 +883,11 @@ jobs:
               *) echo "unexpected vermagic for $ko, want ${{ matrix.kernel_version }}" >&2; exit 1 ;;
             esac
           done
+          # open_mve.ko needs nothing of the vendor's mve_rsrc.ko
+          if [ "${{ matrix.soc }}" = xm530 ] &&
+             ${CROSS_COMPILE}nm -u drivers/xm530_mve/open_mve.ko | grep -E 'mve|mver'; then
+            echo "open_mve.ko needs a vendor module" >&2; exit 1
+          fi
           # the open VI drivers export the frame API kernel callers use
           vi=drivers/xm_vi/open_vi.ko
           [ "${{ matrix.soc }}" = xm510 ] && vi=drivers/xm510_vi/open_vi.ko
