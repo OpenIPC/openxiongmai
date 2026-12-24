@@ -22,3 +22,4 @@ libraries/libxmisp/test/sensor_test
 libraries/libxmisp/test/daynight_test
 tools/xm-isp-trace/3aprobe.so
 libraries/libisp_XM530/test/geometry_test
+tools/xmmpi-venc-test/xmmpi-venc-test

@@ -31,7 +31,7 @@ Xiongmai's SDK is a set of closed-source userspace libraries plus kernel modules
 
 ### Reverse-engineered MPI
 
-`libmpi` (`libopenmpi.a`) reimplements part of the vendor MPI. It covers SYS/MMZ, VI, VENC and region (OSD). Its headers are in `libraries/include/re_*.h`. The ioctl numbers in this library come from the vendor binaries, so they must match the vendor kernel modules exactly.
+`libmpi` (`libopenmpi.a`) reimplements part of the vendor MPI. It covers SYS/MMZ, VI, VENC and region (OSD). Its headers are in `libraries/include/re_*.h`. The ioctl numbers in this library come from the vendor binaries, so they must match the vendor kernel modules exactly. `XM_MPI_VENC_*` works on [`libxmvenc`](#open-encoder), so an application links `libopenmpi.a`, `libxmvenc.a`, `-lm` and `-lpthread`.
 
 ## Repository structure
 
@@ -105,6 +105,7 @@ tools/
 ├── xmv200-capture/              Makes libxmv200's sensor tunings from a capture of the vendor stack (MIT)
 ├── xmv200-test/                 Brings a V200 board's pipeline up and encodes its streams (MIT)
 ├── xmhevc-test/                 Raw /dev/mv500 H.265 session, the interface reference (MIT)
+├── xmmpi-venc-test/             Encodes from VI with libmpi's XM_MPI_VENC_* calls
 ├── xmispd/                      Open ISP daemon for the XM510, on libxmisp (MIT)
 └── xmvenc-test/                 Encodes H.264, H.265 or JPEG with libxmvenc (MIT)
 ```
@@ -283,6 +284,7 @@ one of the sensors not yet run, in an issue here:
 - `xmvenc_chn_create` sets up a stream: H.264 (CAVLC or CABAC, fixed QP or frame-level rate control, constant or variable bitrate, IDR interval), H.265 (see below) or JPEG (quality).
 - `xmvenc_encode` encodes one NV12 picture, given by physical address, and returns the software-written headers (SPS and PPS before an IDR, the JPEG header) and the hardware-written slice or scan.
 - `xmvenc_chn_request_idr` makes the next frame an IDR.
+- `vui_timing` in the attributes puts the frame rate in the H.264 SPS, and `xmvenc_chn_set_sei` puts user data in an SEI message at every IDR.
 
 Encodes on different channels can come from different threads; they take turns on the hardware.
 
@@ -290,8 +292,10 @@ A **pipe** runs a channel from a VI channel, on a thread of its own:
 - `xmvenc_pipe_create` sets one up. With `fps` set, VI frames in between are skipped.
 - `xmvenc_pipe_start` / `xmvenc_pipe_stop` start and stop it: continuously, or for a set number of pictures, such as one JPEG snapshot.
 - `xmvenc_pipe_get` / `xmvenc_pipe_release` take the encoded frames in order: type, QP, headers, data, and a microsecond timestamp on the `CLOCK_MONOTONIC` scale.
+- `xmvenc_pipe_fd` gives a descriptor for `poll()` that is readable while frames are queued, and `xmvenc_pipe_peek` shows the next frame without taking it.
 - Frames queue up in the channel's stream buffer, which serves as a ring. When the reader falls behind and there is no room, a frame is skipped rather than encoded, so the stream stays decodable.
 - The application enables the VI channel; the pipe only takes its frames.
+- **Throughput at 5M:** an XM550 with an IMX335 delivers 15 fps at 2592x1944, and the encoders keep up with it in H.264 and in H.265, with a 640x360 H.264 sub-stream at 15 fps beside. With the vendor's encoder in the same set-up, H.264 kept up too and H.265 came at 10 fps.
 
 `tools/xmvenc-test` exercises the library, and its output is checked with ffmpeg.
 - **Input:** a synthetic NV12 picture, colour bars that move 8 pixels per frame, so P frames carry motion, or a VI channel.
@@ -308,13 +312,42 @@ make -C tools/xmvenc-test CROSS_COMPILE=arm-openipc-linux-musleabi-
 
 `-v 0` (main) or `-v 1` (sub) takes the pictures from a VI channel instead, encoding straight from the capture buffers. With majestic stopped the capture hardware keeps running, but majestic has turned frame delivery off, so the tool turns it on for the run and back off at the end. `-d file.nv12` saves the first input picture, which you can compare against the decoded stream. `-j <quality>` encodes JPEG pictures (baseline, 4:2:0) instead of H.264; with more than one frame, the output is concatenated JPEGs.
 
-The tool encodes IDR and P frames, at a fixed QP by default, with SPS and PPS before every IDR. `-b <kbps>` turns on frame-level rate control at `-f <fps>`, keeping the QP within `-Q min:max`. It is constant bitrate: what a frame spends under its budget is spent by the next frames. `-V` makes it variable: unspent bits are not banked, so an easy scene stays at the QP floor and the bitrate is a ceiling. `-g` sets the IDR interval (`-g 1` gives all IDR), and `-c` selects CABAC instead of CAVLC. It needs `/dev/mmz` and an encoder driver: the vendor `xm530_h264.ko`, `drivers/hx280enc`, or, on XM510, the vendor `xm510_h264.ko`. It runs on XM530/XM550 and XM510. On XM510 the vendor driver has no blocking wait, so the tool polls the status register, and the MMZ zone is too small for the tool's own buffers, so it reuses majestic's idle encoder buffers. VI on XM510 needs the vendor `isp` daemon, which majestic starts and stops with itself. The library's `cabac_tbl.c` holds the H.264 CABAC init tables in the layout from Rockchip MPP, under the Apache License 2.0.
+The tool encodes IDR and P frames, at a fixed QP by default, with SPS and PPS before every IDR. `-b <kbps>` turns on frame-level rate control at `-f <fps>`, keeping the QP within `-Q min:max`. It is constant bitrate: what a frame spends under its budget is spent by the next frames. `-V` makes it variable: unspent bits are not banked, so an easy scene stays at the QP floor and the bitrate is a ceiling. `-g` sets the IDR interval (`-g 1` gives all IDR), and `-c` selects CABAC instead of CAVLC. `-t` puts the frame rate in the SPS, and `-u <text>` a text in an SEI message. It needs `/dev/mmz` and an encoder driver: the vendor `xm530_h264.ko`, `drivers/hx280enc`, or, on XM510, the vendor `xm510_h264.ko`. It runs on XM530/XM550 and XM510. On XM510 the vendor driver has no blocking wait, so the tool polls the status register, and the MMZ zone is too small for the tool's own buffers, so it reuses majestic's idle encoder buffers. VI on XM510 needs the vendor `isp` daemon, which majestic starts and stops with itself. The library's `cabac_tbl.c` holds the H.264 CABAC init tables in the layout from Rockchip MPP, under the Apache License 2.0.
 
 Two cautions about MMZ:
 - **Blocks persist after the tool exits.** MMZ has no free, so a later run reuses the named blocks.
 - **Never reset MMZ while the capture pipeline is configured.** That includes when majestic is stopped: VI keeps writing into its old buffers.
 
 Restarting majestic resets MMZ cleanly.
+
+### `XM_MPI_VENC_*`
+
+`libmpi` offers the vendor's encoder calls on top of `libxmvenc`, for applications written for the vendor SDK. `tools/xmmpi-venc-test` shows the usual order.
+- **Channels:** four, numbered 0-3, each H.264, H.265, JPEG or MJPEG. A channel encodes the VI channel of the group it is registered with, or without a group the VI channel of its own number. The application sets VI up, at the picture's size.
+- **Rate control:** constant and variable bitrate, and a fixed QP (`u32IQp`, for P frames too). MJPEG takes a fixed quality only. Average bitrate is refused.
+- **Start:** the encoder is set up at the first `XM_MPI_VENC_StartRecvPic` or `StartRecvPicEx`, so a size it doesn't take is refused there.
+- **Waiting for a frame:** a blocking `XM_MPI_VENC_GetStream`, `XM_MPI_VENC_SelectData`, or `poll()` on `XM_MPI_VENC_GetFd`.
+- **Getting it:** `pstPack` must have room for `u32PackCount` packs; `XM_MPI_VENC_Query` says how many the next frame needs, at most 4. Each parameter set is a pack of its own. `u32PhyAddr` is 0. Frames are released in the order they were got.
+- **Changes:** `XM_MPI_VENC_SetChnAttr` and `SetH264Param` stop the channel, drop its queued frames, and take effect at the next start.
+- **Not there:** quarter-pixel motion (the setting is ignored), virtual I frames, B frames.
+
+### Smoke test
+
+Run this on a camera after a change to the encoder libraries, `drivers/hx280enc` or `drivers/xm530_mve`. It takes about a minute, needs an XM530/XM550 running majestic, and ffmpeg on the host:
+
+```bash
+make -C tools/xmvenc-test CROSS_COMPILE=arm-openipc-linux-musleabi-
+make -C tools/xmmpi-venc-test CROSS_COMPILE=arm-openipc-linux-musleabi-
+tools/xmvenc-test/smoke.sh ssh root@camera   # -s WxH first if the main stream isn't 1920x1080
+```
+
+The script copies the two tools to `/tmp`, restarts majestic to reset MMZ, stops it, and starts it again at the end. It encodes with each codec from the synthetic picture and from VI, through `libxmvenc` and through `XM_MPI_VENC_*`, and decodes the results on the host. Each line must say `ok`: the codec, size and number of frames are as asked, and the decoder has nothing to say.
+
+Then look at what a script can't judge:
+1. `dmesg` on the camera has no `oops`, `WARNING` or `mve:` errors.
+2. With `system.openEncoder: true`, both RTSP streams play for a minute, in H.264 and then in H.265, and `/metrics` shows `venc0_buferr_total` and `venc1_buferr_total` at 0.
+3. Restart majestic five times: each time the streams come back.
+4. For a change to `drivers/xm530_mve`, encode the synthetic picture with `xmhevc-test` on the module before and after: the files must be identical.
 
 ### H.265
 

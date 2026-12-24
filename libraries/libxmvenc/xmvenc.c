@@ -217,8 +217,9 @@ struct xmvenc_chn {
   struct xmvenc_buf strm, recon_y[2], recon_c[2], cabac_tbl;
   int id, n, gop_pos, force_idr, frame_num, idr_pic_id;
   struct rc rc;
-  uint8_t hdr[1024]; /* SPS and PPS, or the JPEG header */
+  uint8_t hdr[1024]; /* SPS, PPS and SEI, or the JPEG header */
   int hdr_len;
+  int has_sei;
   uint8_t jq_y[64], jq_c[64];
   struct xmvenc_hevc *hevc;
 };
@@ -410,8 +411,10 @@ const char *xmvenc_chip(const struct xmvenc *enc) { return enc->chip->name; }
 int xmvenc_max_width(const struct xmvenc *enc) { return enc->max_width; }
 
 /* Bit writer for SPS/PPS, with emulation prevention */
+#define SEI_MAX 256 /* bytes of user data */
+
 struct bw {
-  uint8_t buf[64];
+  uint8_t buf[SEI_MAX + 32];
   int bytes, bits; /* bits pending in cur */
   uint32_t cur;
 };
@@ -482,8 +485,8 @@ static int level_for(int mbs) {
 /* SPS/PPS matching what the hardware slice header assumes: frame_num is
  * 16 bits (log2_max_frame_num_minus4 = 12) and pic_order_cnt_type is 2,
  * as in the vendor stream. */
-static int write_sps_pps(uint8_t *out, int width, int height, int qp,
-                         int cabac) {
+static int write_sps_pps(uint8_t *out, const struct xmvenc_chn_attr *a) {
+  int width = a->width, height = a->height, qp = a->qp, cabac = a->cabac;
   struct bw w;
   int mbw = (width + 15) / 16, mbh = (height + 15) / 16, n;
 
@@ -512,7 +515,28 @@ static int write_sps_pps(uint8_t *out, int width, int height, int qp,
   } else {
     put_bits(&w, 0, 1);
   }
-  put_bits(&w, 0, 1); /* vui_parameters_present_flag */
+  if (a->vui_timing && a->fps > 0) {
+    /* two ticks a frame: a tick is a field's time */
+    uint32_t scale = (uint32_t)lround(a->fps * 2000);
+
+    put_bits(&w, 1, 1);    /* vui_parameters_present_flag */
+    put_bits(&w, 0, 1);    /* aspect_ratio_info_present_flag */
+    put_bits(&w, 0, 1);    /* overscan_info_present_flag */
+    put_bits(&w, 0, 1);    /* video_signal_type_present_flag */
+    put_bits(&w, 0, 1);    /* chroma_loc_info_present_flag */
+    put_bits(&w, 1, 1);    /* timing_info_present_flag */
+    put_bits(&w, 0, 16);   /* num_units_in_tick, 32 bits */
+    put_bits(&w, 1000, 16);
+    put_bits(&w, scale >> 16, 16); /* time_scale, 32 bits */
+    put_bits(&w, scale & 0xffff, 16);
+    put_bits(&w, 0, 1);    /* fixed_frame_rate_flag */
+    put_bits(&w, 0, 1);    /* nal_hrd_parameters_present_flag */
+    put_bits(&w, 0, 1);    /* vcl_hrd_parameters_present_flag */
+    put_bits(&w, 0, 1);    /* pic_struct_present_flag */
+    put_bits(&w, 0, 1);    /* bitstream_restriction_flag */
+  } else {
+    put_bits(&w, 0, 1); /* vui_parameters_present_flag */
+  }
   put_trailing(&w);
   n = put_nal(out, 0x67, &w);
 
@@ -791,6 +815,9 @@ struct xmvenc_chn *xmvenc_chn_create(struct xmvenc *enc, int id,
         !isfinite(a->kbps) ||
         (a->kbps > 0 && (!(a->fps > 0) || !isfinite(a->fps) || a->qmin < 0 ||
                          a->qmax > 51 || a->qmin > a->qmax)))) ||
+      /* it goes into the SPS */
+      (a->vui_timing && a->codec == XMVENC_H264 && a->fps != 0 &&
+       !(a->fps > 0 && a->fps < 1000)) ||
       /* the firmware takes the rate in Q16 and the bitrate in 32 bits */
       (hevc && ((a->fps != 0 && !(a->fps > 0 && a->fps < 1000)) ||
                 (a->kbps > 0 && (a->kbps < 1 || a->kbps > 1000000))))) {
@@ -859,8 +886,7 @@ struct xmvenc_chn *xmvenc_chn_create(struct xmvenc *enc, int id,
       (chn_alloc(chn, &chn->cabac_tbl, "cabac", CABAC_TBL_SIZE, 5) ||
        write_cabac_table(chn->cabac_tbl.virt, 0)))
     goto fail;
-  chn->hdr_len =
-      write_sps_pps(chn->hdr, a->width, a->height, a->qp, a->cabac);
+  chn->hdr_len = write_sps_pps(chn->hdr, a);
   if (a->kbps > 0) {
     chn->rc.on = 1;
     chn->rc.qmin = a->qmin;
@@ -902,6 +928,29 @@ void xmvenc_chn_destroy(struct xmvenc_chn *chn) {
 
 void xmvenc_chn_request_idr(struct xmvenc_chn *chn) {
   __atomic_store_n(&chn->force_idr, 1, __ATOMIC_RELAXED);
+}
+
+int xmvenc_chn_set_sei(struct xmvenc_chn *chn, const uint8_t uuid[16],
+                       const void *data, uint32_t len) {
+  uint32_t size = 16 + len;
+  struct bw w;
+
+  if (chn->attr.codec != XMVENC_H264 || chn->n || chn->has_sei ||
+      len > SEI_MAX)
+    return -1;
+  memset(&w, 0, sizeof(w));
+  put_bits(&w, 5, 8); /* user_data_unregistered */
+  for (; size >= 255; size -= 255)
+    put_bits(&w, 255, 8);
+  put_bits(&w, size, 8);
+  for (int i = 0; i < 16; i++)
+    put_bits(&w, uuid[i], 8);
+  for (uint32_t i = 0; i < len; i++)
+    put_bits(&w, ((const uint8_t *)data)[i], 8);
+  put_trailing(&w);
+  chn->hdr_len += put_nal(chn->hdr + chn->hdr_len, 0x06, &w);
+  chn->has_sei = 1;
+  return 0;
 }
 
 /*

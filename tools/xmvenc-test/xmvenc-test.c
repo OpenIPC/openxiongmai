@@ -300,14 +300,14 @@ int main(int argc, char **argv) {
   int width = 704, height = 576, qp = 26, frames = 1, gop = 30, cabac = 0,
       vi_chn = -1, jpeg_q = 0, qmin = 20, qmax = 45, pipe = 0, snap_q = 0,
       idr_at = 0, sub_w = 0, sub_h = 0, strm_kib = 0, gop_ms = 0, h265 = 0,
-      vbr = 0, opt;
+      vbr = 0, timing = 0, opt;
   double kbps = 0, fps = 25;
-  const char *out = "xmvenc-test.h264", *dump = NULL;
+  const char *out = "xmvenc-test.h264", *dump = NULL, *user = NULL;
   struct xmvenc *enc;
   struct xmvenc_chn *chn;
   struct xmvenc_buf in;
 
-  while ((opt = getopt(argc, argv, "w:h:q:n:g:cHv:d:j:b:f:Q:Vo:pJ:r:B:S:G:")) != -1) {
+  while ((opt = getopt(argc, argv, "w:h:q:n:g:cHv:d:j:b:f:Q:Vo:pJ:r:B:S:G:tu:")) != -1) {
     switch (opt) {
     case 'w': width = atoi(optarg); break;
     case 'h': height = atoi(optarg); break;
@@ -330,6 +330,8 @@ int main(int argc, char **argv) {
         qmin = -1;
       break;
     case 'V': vbr = 1; break;
+    case 't': timing = 1; break;
+    case 'u': user = optarg; break;
     case 'o': out = optarg; break;
     case 'p': pipe = 1; break;
     case 'J': snap_q = atoi(optarg); break;
@@ -347,7 +349,8 @@ int main(int argc, char **argv) {
       fprintf(stderr,
               "usage: %s [-w width] [-h height] [-q qp] [-n frames] "
               "[-g gop] [-c | -H] [-v chn] [-d dump.nv12] [-j quality] "
-              "[-b kbps] [-f fps] [-Q qmin:qmax] [-V] [-o file] "
+              "[-b kbps] [-f fps] [-Q qmin:qmax] [-V] [-t] [-u text] "
+              "[-o file] "
               "[-p [-J quality] [-r frames] [-S ms] [-G ms]] [-B kib]\n",
               argv[0]);
       return 2;
@@ -358,6 +361,7 @@ int main(int argc, char **argv) {
       ((pipe || snap_q || idr_at) && (vi_chn < 0 || jpeg_q)) ||
       ((snap_q || idr_at || read_delay_ms || gop_ms) && !pipe) ||
       (h265 && (jpeg_q || cabac)) ||
+      ((timing || user) && (h265 || jpeg_q)) || (user && pipe) ||
       strm_kib < 0 || read_delay_ms < 0 || gop_ms < 0) {
     fprintf(stderr, "bad arguments\n");
     return 2;
@@ -436,6 +440,7 @@ int main(int argc, char **argv) {
       .min_luma = luma_max,
       .strm_size = (uint32_t)strm_kib * 1024,
       .gop_us = (uint64_t)gop_ms * 1000,
+      .vui_timing = timing,
   };
   if (pipe)
     return run_pipes(enc, &attr, vi_chn, frames, snap_q, sub_w, sub_h, idr_at,
@@ -445,6 +450,12 @@ int main(int argc, char **argv) {
     return 1;
   if (!(chn = xmvenc_chn_create(enc, 0, &attr)))
     return 1;
+  /* the UUID is this tool's own */
+  static const uint8_t uuid[16] = "xmvenc-test text";
+  if (user && xmvenc_chn_set_sei(chn, uuid, user, strlen(user))) {
+    fprintf(stderr, "-u takes up to 256 bytes\n");
+    return 1;
+  }
   FILE *f = fopen(out, "wb");
   if (!f) {
     perror(out);
