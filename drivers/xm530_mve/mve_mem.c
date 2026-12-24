@@ -4,11 +4,15 @@
  * queues.
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/gfp.h>
 #include <linux/jiffies.h>
+#include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
 
 #include "mve.h"
 
@@ -30,6 +34,112 @@ const struct mve_range mve_regions[MVE_REGIONS] = {
 };
 
 /*
+ * Memory
+ */
+static struct device *dma_dev;
+
+void mve_mem_init(struct device *dev)
+{
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dma_dev = dev;
+}
+
+static void clean_cache(u32 addr, u32 size)
+{
+	dma_sync_single_for_device(dma_dev, addr, size, DMA_TO_DEVICE);
+}
+
+u32 mve_read32(u32 addr)
+{
+	return *(u32 *)phys_to_virt(addr);
+}
+
+void mve_write32(u32 addr, u32 val)
+{
+	*(u32 *)phys_to_virt(addr) = val;
+	clean_cache(addr, 4);
+}
+
+/* Fails rather than has the kernel kill something for it */
+u32 mve_page_alloc(void)
+{
+	struct page *p = alloc_page(GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY);
+	dma_addr_t addr;
+
+	if (!p)
+		return 0;
+	addr = dma_map_page(dma_dev, p, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dma_dev, addr)) {
+		__free_page(p);
+		return 0;
+	}
+	return addr;
+}
+
+void mve_page_free(u32 page)
+{
+	if (!page)
+		return;
+	dma_unmap_page(dma_dev, page, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	__free_page(pfn_to_page(page >> PAGE_SHIFT));
+}
+
+/* All of them, or NULL */
+u32 *mve_pages_alloc(u32 n)
+{
+	u32 *pages, i;
+
+	if (!n)
+		return NULL;
+	pages = vmalloc(n * sizeof(*pages));
+	if (!pages)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		pages[i] = mve_page_alloc();
+		if (!pages[i]) {
+			mve_pages_free(pages, i);
+			return NULL;
+		}
+	}
+	return pages;
+}
+
+void mve_pages_free(u32 *pages, u32 n)
+{
+	if (!pages)
+		return;
+	while (n)
+		mve_page_free(pages[--n]);
+	vfree(pages);
+}
+
+struct mve_dma *mve_dma_alloc(void)
+{
+	struct mve_dma *mem = kmalloc(sizeof(*mem), GFP_KERNEL);
+	dma_addr_t addr;
+
+	if (!mem)
+		return NULL;
+	mem->virt = dma_alloc_coherent(dma_dev, PAGE_SIZE, &addr, GFP_KERNEL);
+	if (!mem->virt) {
+		kfree(mem);
+		return NULL;
+	}
+	memset(mem->virt, 0, PAGE_SIZE);
+	mem->page = addr;
+	return mem;
+}
+
+void mve_dma_free(struct mve_dma *mem)
+{
+	if (!mem)
+		return;
+	dma_free_coherent(dma_dev, PAGE_SIZE, mem->virt, mem->page);
+	kfree(mem);
+}
+
+/*
  * MMU: a page of 1024 L1 entries, each a page of 1024 L2 entries, allocated
  * when first used.
  */
@@ -48,23 +158,21 @@ struct mve_mmu {
 /* the address of va's L2 entry, 0 without one (and no memory for it) */
 static u32 l2_addr(struct mve_mmu *mmu, u32 va)
 {
-	u32 l1 = mmu->l1 + 4 * (va >> 22), e = mve_rsrc_mem_read32(l1), page;
+	u32 l1 = mmu->l1 + 4 * (va >> 22), e = mve_read32(l1), page;
 
 	if (!e) {
-		page = alloc_mve_page(); /* zeroed, and cleaned */
+		page = mve_page_alloc(); /* zeroed, and cleaned */
 		if (!page)
 			return 0;
 		e = PTE(page, PTE_RO);
-		mve_rsrc_mem_write32(l1, e);
-		mve_rsrc_mem_clean_cache_range(l1, 4);
+		mve_write32(l1, e);
 	}
 	return (((e >> 2) & 0xfffff) << 12) + 4 * ((va >> 12) & 0x3ff);
 }
 
 static void set_entry(u32 addr, u32 val)
 {
-	mve_rsrc_mem_write32(addr, val);
-	mve_rsrc_mem_clean_cache_range(addr, 4);
+	mve_write32(addr, val);
 }
 
 /* whether n pages at va are free; allocates their L2 pages */
@@ -76,7 +184,7 @@ static int range_free(struct mve_mmu *mmu, u32 va, u32 n, u32 *used)
 		e = l2_addr(mmu, va + (i << 12));
 		if (!e)
 			return -ENOMEM;
-		if (mve_rsrc_mem_read32(e)) {
+		if (mve_read32(e)) {
 			*used = va + (i << 12);
 			return -EBUSY;
 		}
@@ -103,7 +211,7 @@ static void del_map(struct mve_map *m)
 {
 	list_del(&m->node);
 	if (m->pages)
-		free_mve_pages(m->pages, m->n);
+		mve_pages_free(m->pages, m->n);
 	kfree(m);
 }
 
@@ -124,14 +232,14 @@ struct mve_mmu *mve_mmu_create(void)
 	if (!mmu)
 		return NULL;
 	INIT_LIST_HEAD(&mmu->maps);
-	mmu->l1 = alloc_mve_page();
-	mmu->dummy = alloc_mve_page();
+	mmu->l1 = mve_page_alloc();
+	mmu->dummy = mve_page_alloc();
 	if (mmu->l1 && mmu->dummy)
 		return mmu;
 	if (mmu->l1)
-		free_mve_page(mmu->l1);
+		mve_page_free(mmu->l1);
 	if (mmu->dummy)
-		free_mve_page(mmu->dummy);
+		mve_page_free(mmu->dummy);
 	kfree(mmu);
 	return NULL;
 }
@@ -146,12 +254,12 @@ void mve_mmu_destroy(struct mve_mmu *mmu)
 	list_for_each_entry_safe(m, tmp, &mmu->maps, node)
 		del_map(m);
 	for (i = 0; i < 1024; i++) {
-		e = mve_rsrc_mem_read32(mmu->l1 + 4 * i);
+		e = mve_read32(mmu->l1 + 4 * i);
 		if (e)
-			free_mve_page(((e >> 2) & 0xfffff) << 12);
+			mve_page_free(((e >> 2) & 0xfffff) << 12);
 	}
-	free_mve_page(mmu->dummy);
-	free_mve_page(mmu->l1);
+	mve_page_free(mmu->dummy);
+	mve_page_free(mmu->l1);
 	kfree(mmu);
 }
 
@@ -234,7 +342,7 @@ int mve_mmu_resize(struct mve_mmu *mmu, u32 va, u32 n)
 	if (n == old)
 		return 0;
 	/* a new list: its allocator and its free know no resize */
-	pages = alloc_mve_pages(n);
+	pages = mve_pages_alloc(n);
 	if (!pages)
 		return -ENOMEM;
 	more = m->pages;
@@ -244,7 +352,7 @@ int mve_mmu_resize(struct mve_mmu *mmu, u32 va, u32 n)
 		set_entry(l2_addr(mmu, va + (i << 12)),
 			  PTE(i < n ? pages[i] : mmu->dummy, flags));
 	/* the old list now holds new, unused pages and those cut off */
-	free_mve_pages(more, old);
+	mve_pages_free(more, old);
 	m->pages = pages;
 	m->n = n;
 	return 0;
@@ -307,11 +415,11 @@ void mve_fw_unload(struct mve_mmu *mmu, struct mve_fw *fw)
 	for (i = 0; i < fw->mapped; i++)
 		mve_mmu_unmap(mmu, mve_regions[fw_region[i]].start);
 	if (fw->text)
-		free_mve_pages(fw->text, fw->ntext);
+		mve_pages_free(fw->text, fw->ntext);
 	if (fw->shared)
-		free_mve_pages(fw->shared, fw->nshared);
+		mve_pages_free(fw->shared, fw->nshared);
 	if (fw->bss)
-		free_mve_pages(fw->bss, fw->nbss);
+		mve_pages_free(fw->bss, fw->nbss);
 	kfree(fw);
 }
 
@@ -367,25 +475,25 @@ struct mve_fw *mve_fw_load(struct mve_mmu *mmu, struct device *dev, int ncores,
 	}
 	nbss = per_core * ncores;
 	fw->ntext = text; /* what is mapped; the rest of the file is not */
-	fw->text = alloc_mve_pages(fw->ntext);
+	fw->text = mve_pages_alloc(fw->ntext);
 	if (!fw->text)
 		goto fail;
 	if (fw->nshared) {
-		fw->shared = alloc_mve_pages(fw->nshared);
+		fw->shared = mve_pages_alloc(fw->nshared);
 		if (!fw->shared)
 			goto fail;
 	}
 	if (nbss) {
-		fw->bss = alloc_mve_pages(nbss);
+		fw->bss = mve_pages_alloc(nbss);
 		if (!fw->bss)
 			goto fail;
 		fw->nbss = nbss;
 	}
 	for (i = 0; i < fw->ntext; i++) {
-		memcpy(mve_rsrc_mem_cpu_map_page(fw->text[i]),
+		memcpy(phys_to_virt(fw->text[i]),
 		       blob->data + (i << 12),
 		       min_t(size_t, PAGE_SIZE, blob->size - (i << 12)));
-		mve_rsrc_mem_clean_cache_range(fw->text[i], PAGE_SIZE);
+		clean_cache(fw->text[i], PAGE_SIZE);
 	}
 
 	for (i = 0; i < text; i++)
