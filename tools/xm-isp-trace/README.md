@@ -215,9 +215,13 @@ two frames a step: the Run loop's tuning by gain is never settled.
 `statfake.so` (MIT) makes the picture brighten with the gain and nothing
 else, so AE settles where one chooses: each AWB zone sum the library reads
 through `/dev/isp` becomes `STATFAKE_L x ISO / 100` (the ISO of the AE
-library's last result, by wrapping its run function in `gAlgAeFun`), and
+library's last result, by wrapping its run function in `gAlgAeFun`, or with
+the open library, which has no such table, from the AE's state), and
 the 64-bin luma histogram (`0x30073000`) one bin (`STATFAKE_BIN`, 24).
 Zone sums are millions: on the IMX335 AE settles at about ISO 1.8e8 / L.
+`STATFAKE_LOG=/tmp/ae.log` logs the AE's state once a second or so (lines,
+the three gains, the analog step, ISO), which is how the open AE was compared
+with majestic's on sensors the lab doesn't have.
 It stacks with `isptrace.so` and `3aprobe.so`:
 
 ```sh
