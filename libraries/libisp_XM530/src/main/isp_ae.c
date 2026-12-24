@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 
 #pragma GCC visibility push(hidden)
 #include "ae.h" /* libxmisp's, built in (xmisp_ae.c) */
@@ -45,6 +46,13 @@
 #define AE_INTERVAL 2
 
 #define DBG(fmt, ...) fprintf(stderr, "libisp: " fmt "\n", ##__VA_ARGS__)
+/* What the streamer's log has to show too: firmware's init script discards
+ * stderr, and a camera quietly on majestic's 3A looks the same */
+#define NOTE(fmt, ...)                                                         \
+  do {                                                                         \
+    DBG(fmt, ##__VA_ARGS__);                                                   \
+    syslog(LOG_INFO, "libisp: " fmt, ##__VA_ARGS__);                           \
+  } while (0)
 
 static AE_SENSOR_EXP_FUNC_S sns;
 static int have_sns;
@@ -230,23 +238,23 @@ int open_ae_init(XM_U8 fps, void *state) {
     return 0;
   if (!have_sns || !sns.pfn_cmos_get_ae_default ||
       !sns.pfn_cmos_inttime_update || !sns.pfn_cmos_gains_update) {
-    DBG("open AE: the sensor library gave no AE callbacks; majestic's AE");
+    NOTE("open AE: the sensor library gave no AE callbacks; majestic's AE");
     return 0;
   }
-  get_attr = (XM_S32 (*)(ISP_DEV, ISP_EXPOSURE_ATTR_S *))dlsym(
+  get_attr = (XM_S32(*)(ISP_DEV, ISP_EXPOSURE_ATTR_S *))dlsym(
       RTLD_DEFAULT, "XM_MPI_ISP_GetExposureAttr");
   memset(&dft, 0, sizeof(dft));
   if (sns.pfn_cmos_get_ae_default(&dft)) {
-    DBG("open AE: the sensor's AE defaults failed; majestic's AE");
+    NOTE("open AE: the sensor's AE defaults failed; majestic's AE");
     return 0;
   }
   if (sns.pfn_cmos_fps_set && fps)
     sns.pfn_cmos_fps_set(fps, &dft);
   fps_now = fps;
   if (!gains_in_q10()) {
-    DBG("open AE: the sensor's gains are not in 1024-for-1x units (analog "
-        "%u-%u, digital %u-%u); majestic's AE",
-        dft.u32MinAgain, dft.u32MaxAgain, dft.u32MinDgain, dft.u32MaxDgain);
+    NOTE("open AE: the sensor's gains are not in 1024-for-1x units (analog "
+         "%u-%u, digital %u-%u); majestic's AE",
+         dft.u32MinAgain, dft.u32MaxAgain, dft.u32MinDgain, dft.u32MaxDgain);
     return 0;
   }
   ISP_EXPOSURE_ATTR_S attr, *a = NULL;
@@ -261,15 +269,15 @@ int open_ae_init(XM_U8 fps, void *state) {
   };
   line_range(a, &cfg.lines_min, &cfg.lines_max);
   if (!cfg.lines_max || cfg.lines_max < cfg.lines_min) {
-    DBG("open AE: the sensor's lines %u-%u are no range; majestic's AE",
-        cfg.lines_min, cfg.lines_max);
+    NOTE("open AE: the sensor's lines %u-%u are no range; majestic's AE",
+         cfg.lines_min, cfg.lines_max);
     return 0;
   }
   ae.cfg = cfg;
   take_over(state, &l);
   active = 1;
-  DBG("open AE: lines %u-%u, gain to %.1fx, target %.0f", cfg.lines_min,
-      cfg.lines_max, cfg.gain_max, cfg.target);
+  NOTE("open AE: lines %u-%u, gain to %.1fx, target %.0f", cfg.lines_min,
+       cfg.lines_max, cfg.gain_max, cfg.target);
   return 1;
 }
 
@@ -285,8 +293,8 @@ int open_ae_frame(const ISP_AE_INFO_S *info, void *state,
     a = &attr;
   if (a && (a->bByPass || a->enOpType == OP_TYPE_MANUAL)) {
     if (!handed++)
-      DBG("open AE: %s exposure: majestic's AE has it",
-          a->bByPass ? "bypassed" : "manual");
+      NOTE("open AE: %s exposure: majestic's AE has it",
+           a->bByPass ? "bypassed" : "manual");
     return 0;
   }
   const struct limits l = limits(a);
@@ -311,7 +319,7 @@ int open_ae_frame(const ISP_AE_INFO_S *info, void *state,
   }
   if (handed) {
     handed = 0;
-    DBG("open AE: automatic exposure again");
+    NOTE("open AE: automatic exposure again");
     take_over(state, &l);
   }
   /* An exposure the limits no longer allow is planned again, even within
@@ -358,8 +366,7 @@ int open_ae_frame(const ISP_AE_INFO_S *info, void *state,
                   ispdgain_now / 1024));
   st_put(state, ST_AGAIN_STEP, again_step);
   ((XM_U8 *)state)[ST_AVELUM] = (XM_U8)(mean > 255 ? 255 : mean + 0.5f);
-  ((XM_U8 *)state)[ST_AT_MAX] =
-      ae.lines >= xmisp_ae_lines_most(&ae) &&
-      ae.gain >= ae.cfg.gain_max * 0.99f;
+  ((XM_U8 *)state)[ST_AT_MAX] = ae.lines >= xmisp_ae_lines_most(&ae) &&
+                                ae.gain >= ae.cfg.gain_max * 0.99f;
   return 1;
 }

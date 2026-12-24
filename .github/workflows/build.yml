@@ -325,6 +325,16 @@ jobs:
                 xmisp_soi_get xmisp_soi_set xmisp_ss_gain xmisp_ss_gain_regs \
                 xmisp_ss_get xmisp_ss_set xmisp_set_daynight xmisp_night \
                 xmisp_dn_init xmisp_dn_update
+          # a reference the loader binds stays 0 in a program that loads the
+          # sensor library before the ISP library
+          for lib in libraries/libsns_*/*.so; do
+            syms=$(${CROSS_COMPILE}readelf --dyn-syms -W "$lib") && [ -n "$syms" ] ||
+              { echo "cannot read $lib" >&2; exit 1; }
+            if echo "$syms" | grep -E 'libisp_(ae|awb)_sensor_register'; then
+              echo "$lib must look the open ISP's functions up at the call" >&2
+              fail=1
+            fi
+          done
           exit $fail
 
       - name: Assert no vendor libs in NEEDED
