@@ -207,5 +207,9 @@ int main(int argc, char **argv) {
   if (jpeg)
     printf(", %ld bytes of JPEG", jbytes);
   printf("\n");
+  if (jpeg && !jbytes) {
+    fprintf(stderr, "no JPEG came\n");
+    return 1;
+  }
   return 0;
 }

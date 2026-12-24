@@ -94,7 +94,7 @@ static void vbr(struct xmvenc_chn_attr *a, const VENC_ATTR_H264_VBR_S *rc) {
   a->gop = rc->u32Gop;
   a->fps = rate(rc->fr32DstFrmRate);
   a->kbps = rc->u32MaxBitRate;
-  a->qmin = rc->u32MinQp;
+  a->qmin = rc->u32MinQp ? (int)rc->u32MinQp : DEF_QMIN;
   a->qmax = rc->u32MaxQp ? rc->u32MaxQp : DEF_QMAX;
   a->vbr = 1;
 }
@@ -176,7 +176,10 @@ static XM_S32 to_xmvenc(const struct venc_chn *c, struct xmvenc_chn_attr *a) {
     return XM_ERR_VENC_NOT_SUPPORT;
   }
   /* without a bitrate the encoder would run at a fixed QP */
-  return a->kbps > 0 && a->fps > 0 ? XM_SUCCESS : XM_ERR_VENC_ILLEGAL_PARAM;
+  return a->kbps > 0 && a->fps > 0 && a->qmin >= 0 && a->qmin <= a->qmax &&
+                 a->qmax <= 51
+             ? XM_SUCCESS
+             : XM_ERR_VENC_ILLEGAL_PARAM;
 }
 
 /* The channel's encoder, set up when it is first needed */

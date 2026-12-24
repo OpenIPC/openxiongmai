@@ -295,6 +295,7 @@ A **pipe** runs a channel from a VI channel, on a thread of its own:
 - `xmvenc_pipe_fd` gives a descriptor for `poll()` that is readable while frames are queued, and `xmvenc_pipe_peek` shows the next frame without taking it.
 - Frames queue up in the channel's stream buffer, which serves as a ring. When the reader falls behind and there is no room, a frame is skipped rather than encoded, so the stream stays decodable.
 - The application enables the VI channel; the pipe only takes its frames.
+- **Throughput at 5M:** an XM550 with an IMX335 delivers 15 fps at 2592x1944, and the encoders keep up with it in H.264 and in H.265, with a 640x360 H.264 sub-stream at 15 fps beside. With the vendor's encoder in the same set-up, H.264 kept up too and H.265 came at 10 fps.
 
 `tools/xmvenc-test` exercises the library, and its output is checked with ffmpeg.
 - **Input:** a synthetic NV12 picture, colour bars that move 8 pixels per frame, so P frames carry motion, or a VI channel.

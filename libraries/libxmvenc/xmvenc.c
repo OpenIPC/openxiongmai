@@ -815,6 +815,9 @@ struct xmvenc_chn *xmvenc_chn_create(struct xmvenc *enc, int id,
         !isfinite(a->kbps) ||
         (a->kbps > 0 && (!(a->fps > 0) || !isfinite(a->fps) || a->qmin < 0 ||
                          a->qmax > 51 || a->qmin > a->qmax)))) ||
+      /* it goes into the SPS */
+      (a->vui_timing && a->codec == XMVENC_H264 && a->fps != 0 &&
+       !(a->fps > 0 && a->fps < 1000)) ||
       /* the firmware takes the rate in Q16 and the bitrate in 32 bits */
       (hevc && ((a->fps != 0 && !(a->fps > 0 && a->fps < 1000)) ||
                 (a->kbps > 0 && (a->kbps < 1 || a->kbps > 1000000))))) {
