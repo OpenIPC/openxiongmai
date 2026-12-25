@@ -73,6 +73,8 @@ struct xmv200_sns_ctx {
   struct xmv200_sns_attr attr; /* with the frame rate */
   uint32_t exp_lines;          /* the exposure the tuning starts from */
   struct xmv200_sns_ae *ae;    /* what the frame rate sets */
+  uint32_t flip; /* how the lens is mounted, the layout's: 0x06 mirrored,
+                  * 0x60 flipped */
 };
 
 struct xmv200_sns_drv {
@@ -123,10 +125,14 @@ struct xmv200_sns_drv {
    * what each is (NULL: init, frame rate, the AE's start) */
   int n_runs; /* 0: 3 */
   /* or the runs as steps, one string a run: 'i' init, 'f' frame rate, 'a'
-   * the AE's start, 'p' flip (mirror and flip off); NULL: "i", "f", "a" */
+   * the AE's start, 'p' flip (the layout's); NULL: "i", "f", "a" */
   const char *const *steps;
   void (*run)(const struct xmv200_sns_dev *d, int n,
               const struct xmv200_sns_ctx *c);
+  /* for "auto"'s look at the DVP pads: on, what the DVP mode needs after its
+   * table; off, the stream and its outputs off. 0 if the sensor took it all.
+   * NULL: SmartSens', nothing and 0x0100 = 0 */
+  int (*dvp_out)(const struct xmv200_sns_dev *d, int on);
 };
 
 /* the driver for a sensor the registry names ("SC2336") on a chip family,

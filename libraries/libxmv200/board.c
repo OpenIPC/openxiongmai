@@ -154,6 +154,22 @@ static const struct {
          .fps = 12},
     },
     {
+        /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): an MIS2009 on two
+         * MIPI lanes and one on DVP, at 0x31, as its vendor ISP sets them
+         * up (firmware V5.00.R02.20240812). Two cameras, as x2-wq2-pair.
+         * What "auto" gives for that pair. */
+        "x6-weq2",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"MIS2009", 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {"MIS2009", 0, 0x31, 0x00, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 4,
+         .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
+                    {640, 360, 2}},
+         .fps = 12},
+    },
+    {
         /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720 */
         "x6e-weq",
@@ -716,6 +732,7 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
                      const char *family, int bus, uint8_t addr) {
   const struct xmv200_sns_drv *drv = xmv200_sns_driver(sn->name, family);
   const struct xmv200_sns_mode *m = NULL;
+  const struct xmv200_sns_dev d = {bus, addr, 1};
   uint32_t pads[16], last[16];
   int n = 0, busiest[2] = {0, 0};
 
@@ -736,10 +753,16 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   for (int on = 0; on < 2 && !failed; on++) {
     int changes[16] = {0};
 
+    if (!on && drv->dvp_out)
+      failed = drv->dvp_out(&d, 0) != 0;
     if (on) {
       for (int i = 0; i < m->n && !failed; i++)
         failed = xmv200_i2c_write(bus, addr, m->regs[i].reg, 2,
                                   m->regs[i].val, 1) != 0;
+      /* the MIS2009's DVP outputs are off until its 0x3008: were that write
+       * lost, a DVP lens would pass for MIPI and hang the board */
+      if (drv->dvp_out && !failed)
+        failed = drv->dvp_out(&d, 1) != 0;
       usleep(100000);
     }
     for (int k = 0; k < n && !failed; k++)
@@ -758,7 +781,10 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   }
   /* standby whatever happened; the pads are the caller's to put back
    * (sensor_clocks_off), on every path */
-  xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
+  if (drv->dvp_out)
+    failed |= drv->dvp_out(&d, 0) != 0;
+  else
+    xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
   if (failed) {
     fprintf(stderr, "libxmv200: DVP input at %d-%02x: the probe failed\n",
             bus, addr);
@@ -770,19 +796,24 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   return busiest[1] >= DVP_READS / 4 && busiest[0] <= DVP_READS / 20;
 }
 
-/* "auto": the sensors on bus 0 at 0x30 and 0x32. Two of a kind are spliced
+/* "auto": the sensors on bus 0: SmartSens at 0x30 and 0x32, the others at
+ * their drivers' addresses (an MIS pair: 0x30, 0x31). Two of a kind are spliced
  * top to bottom (as the X6C-WEQ's and X6E-WEQ's), one gives its own
  * picture; each stream has a 640-wide one beside it. Without VPSS, the
  * first sensor alone. */
 static int auto_layout(struct xmv200_layout *l) {
-  uint8_t addrs[8] = {0x30, 0x32};
+  uint8_t addrs[2 + 16] = {0x30, 0x32}, more[16];
   const char *chip = xmv200_chip_name(), *family = family_of(chip);
   const struct xmv200_sns *s[2] = {NULL, NULL};
   const struct xmv200_chip *cp;
   int n = 0, na;
 
-  /* SmartSens' addresses, then the other sensors' */
-  na = 2 + xmv200_sns_probe_addrs(family, addrs + 2, 6);
+  /* SmartSens' addresses, then the other sensors', each once: probe() asks
+   * for every sensor at an address, and one asked twice is not two */
+  na = 2;
+  for (int i = 0, k = xmv200_sns_probe_addrs(family, more, 16); i < k; i++)
+    if (more[i] != addrs[0] && more[i] != addrs[1])
+      addrs[na++] = more[i];
   sensor_clocks_on(family);
   for (int i = 0; i < na && n < 2; i++)
     if ((s[n] = probe(0, addrs[i], family)) != NULL) {
@@ -810,13 +841,14 @@ static int auto_layout(struct xmv200_layout *l) {
   }
   if (dvp == 1) {
     const char *model = s[0]->name;
+    /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; the
+     * IPG-X6-WEQ2's MIS2009s; else the X2-WQ2's */
+    const char *board = !strcasecmp(model, "SC2336P")   ? "x6c-weq-dvp"
+                        : !strcasecmp(model, "MIS2009") ? "x6-weq2"
+                                                        : "x2-wq2-pair";
 
     sensor_clocks_off();
-    /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; else the
-     * X2-WQ2's */
-    if (xmv200_board_layout(strcasecmp(model, "SC2336P") ? "x2-wq2-pair"
-                                                         : "x6c-weq-dvp",
-                            l))
+    if (xmv200_board_layout(board, l))
       return -1;
     l->sensor[0].model = l->sensor[1].model = model;
     fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",

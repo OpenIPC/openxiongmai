@@ -12,9 +12,10 @@
  * Modes: 1080p DVP and MIPI, 25 fps. Exposure 0x3100/0x3101, frame length
  * 0x3200/0x3201 (changed in a 0x3006 = 2 hold), line length 0x3202/0x3203,
  * analog gain 0x3102 (a doubling 0..3 and 32 fine steps), digital gain
- * 0x3702..0x3705 (1/32). Mirror 0x3007 bit 0 clear, flip bit 1 clear;
- * channel 1's sensor the other way round. The vendor's analog gain is in
- * 1/1024; sns.h's in 1/32.
+ * 0x3702..0x3705 (1/32). Mirror 0x3007 bit 0 clear, flip bit 1 clear, the
+ * same on every channel: how a lens is mounted is the layout's flip (the
+ * X6C-WEQ's daemon turns channel 1's here, the X6-WEQ2's does not). The
+ * vendor's analog gain is in 1/1024; sns.h's in 1/32.
  */
 
 #include <string.h>
@@ -179,13 +180,18 @@ static void set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
 static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   uint32_t v = r(d, 0x3007);
 
-  if (d->chn) {
-    mirror = !mirror;
-    flip = !flip;
-  }
   v = mirror ? v & ~1u : v | 1;
   v = flip ? v & ~2u : v | 2;
   w(d, 0x3007, v);
+}
+
+/* on: the DVP outputs, as init() after the table; off: 0x3006 bit 1, as the
+ * table opens, and the outputs, tried even if the first write failed */
+static int dvp_out(const struct xmv200_sns_dev *d, int on) {
+  int r = on ? 0 : xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 2, 1);
+
+  r |= xmv200_i2c_write(d->bus, d->addr, 0x3008, 2, on ? 0xff : 0, 1);
+  return r ? -1 : 0;
 }
 
 static const struct xmv200_sns_mode modes[] = {
@@ -215,6 +221,7 @@ const struct xmv200_sns_drv xmv200_sns_mis2009 = {
     .dgain_calc = dgain_calc,
     .set_gain = set_gain,
     .set_flip = set_flip,
+    .dvp_out = dvp_out,
 };
 
 /* ---- XM533 ---- */

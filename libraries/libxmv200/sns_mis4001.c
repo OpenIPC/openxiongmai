@@ -20,9 +20,10 @@
  * Exposure 0x3100/0x3101, frame length 0x310c/0x310d (in a 0x3006 = 2
  * hold), analog gain 0x3102 (doublings 0..5 and 32 fine steps; the vendor's
  * gain is in 1/1024, sns.h's in 1/32); no sensor digital gain. Mirror 0x3007
- * bit 0 clear, flip bit 1 clear, channel 1's the other way round. The
- * vendor also inverts both on one product (0x2005), and on 3M pauses and
- * resumes the VI channel after a frame length change; neither is here.
+ * bit 0 clear, flip bit 1 clear. The vendor turns channel 1's the other way
+ * round; here that is the layout's flip. It also inverts both on one product
+ * (0x2005), and on 3M pauses and resumes the VI channel after a frame length
+ * change; neither is here.
  */
 
 #include <string.h>
@@ -183,10 +184,6 @@ static void set_gain(const struct xmv200_sns_dev *d, uint32_t idx,
 static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   uint32_t v = r(d, 0x3007);
 
-  if (d->chn) {
-    mirror = !mirror;
-    flip = !flip;
-  }
   v = mirror ? v & ~1u : v | 1;
   v = flip ? v & ~2u : v | 2;
   w(d, 0x3007, v);
@@ -473,8 +470,12 @@ static void xm535_run(const struct xmv200_sns_dev *d, int n,
   case 2:
     xmv200_sns_ae_step(&xmv200_sns_mis4001_xm535, d, c);
     break;
-  case 3: /* mirror and flip off, in a hold */
+  case 3: /* the layout's mirror and flip, in a hold */
     v = r(d, 0x3007) | 3;
+    if (c->flip & 0x06)
+      v &= ~1u;
+    if (c->flip & 0x60)
+      v &= ~2u;
     w(d, 0x3006, 2);
     w(d, 0x3007, v);
     break;

@@ -414,7 +414,7 @@ void xmv200_sns_run_steps(const struct xmv200_sns_drv *drv,
         xmv200_sns_ae_step(drv, d, c);
         break;
       case 'p':
-        drv->set_flip(d, 0, 0);
+        drv->set_flip(d, !!(c->flip & 0x06), !!(c->flip & 0x60));
         break;
       }
     return;

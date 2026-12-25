@@ -309,7 +309,7 @@ static void sns_run(const struct xmv200_isp_cfg *cfg,
                     const struct xmv200_isp_sensor *s, int n) {
   struct xmv200_sns_dev d = {s->bus, s->addr, c->chn};
   struct xmv200_sns_ctx ctx = {cfg->mode, cfg->attr, cfg->tuning->exp_lines,
-                               &sns_ae[c->chn < 3 ? c->chn : 0]};
+                               &sns_ae[c->chn < 3 ? c->chn : 0], s->flip};
 
   /* a channel in a mode of its own (DVP beside MIPI): that mode's
    * registers and interface, the rest of the tuning's attributes */
