@@ -91,20 +91,20 @@ static const uint8_t speed_of[132] = {
  * A sensor calibrated on a ColorChecker, in place of parts of the vendor's
  * calibration.
  *
- * The SC2336's (an X2-WQ2, both lenses, bulbs of 3000 to 5900 K). The
- * vendor's curve of colour temperatures has an entry out of order (2150 K
- * at 1122, before 2800 K at 758), so everything below about 3500 K, bulbs
- * of "5000 K" in a room of warm colours too, read 2100 K and got the matrix
- * for candle light: green 2.1 with -0.64 of red and -0.46 of blue, which
- * turns red to pink and makes 1.6 times the luma noise, under 1.75x of
- * chroma gain. With these matrices and the white below, the chart's 24
- * patches go from a dE2000 of 8-13 to 5-7, at chroma gain 1x.
+ * The SC2336's (an X2-WQ2, both lenses, IR-cut filter closed, bulbs of 3000
+ * to 5900 K and overcast daylight). Measure with the filter closed: open, it
+ * moves the neutrals by more than 20% even under LED bulbs. The vendor's
+ * curve of colour temperatures has an entry out of order (2150 K at 1122,
+ * before 2800 K at 758), so warm light can read 2100 K and get the matrix
+ * for candle light.
  *
- * Neutrals lie on a line (G/R, G/B) to 3%, and so do wood and orange at its
- * warm end: the coolest group of zones on it is the white.
+ * Neutrals lie on a line (G/R, G/B); wood and orange in daylight lie well
+ * off it or at its warm end, so the coolest group of zones on it is the
+ * white. The daylight in the bulbs' recordings was subtracted. The first and
+ * the last node are extrapolated.
  *
- * Measured up to 4000 K on the curve: from there to 5000 K it goes over to
- * the vendor's calibration, daylight's included.
+ * Direct sun and blue sky are not measured: from 7000 K to 8000 K on the
+ * curve it goes over to the vendor's calibration.
  */
 struct chart_cal {
   const char *sensor;
@@ -129,12 +129,12 @@ struct chart_cal {
 
 static const struct chart_cal chart_cals[] = {
     {.sensor = "SC2336",
-     .line = {{700, 780, 865, 955, 1050, 1150, 1255, 1370},
-              {3432, 3185, 2966, 2770, 2595, 2437, 2294, 2159}},
-     .ccm = {{335, -5, -74, -182, 479, -41, -159, -155, 570},
-             {303, 15, -62, -144, 434, -34, -86, -155, 497}},
-     .ct = {2900, 3700},
-     .ct_vendor = {4000, 5000},
+     .line = {{1100, 1219, 1325, 1487, 1637, 1840, 2053, 2200},
+              {3567, 3162, 2868, 2635, 2419, 1994, 1664, 1485}},
+     .ccm = {{400, -125, -19, -151, 459, -52, -30, -173, 459},
+             {419, -147, -16, -85, 421, -80, 11, -176, 421}},
+     .ct = {3500, 6250},
+     .ct_vendor = {7000, 8000},
      .curve1 = 142,
      .sat = {128, 128, 128, 128, 128, 128, 124, 108, 64, 48, 48, 48, 48, 48,
              48, 48},
@@ -357,11 +357,11 @@ static int cmp32(const void *a, const void *b) {
 
 /*
  * The white of a sensor with a chart calibration: of the zones on the
- * neutrals' line (within 8%) the coolest group, a tenth of them within 16%,
- * and its warmer third the gains (the chart's, on average). 0 where there is
- * none, or it is cooler than the line was measured: a zone past its end
- * counts where the vendor's calibration has it as white, so daylight, in
- * which only wood or skin lie on the measured part, stays the vendor's.
+ * neutrals' line (within 8%) the coolest group, a tenth of them within 10%,
+ * and its medians the gains. 0 where there is none, or it is cooler than the
+ * line was measured: a zone past its end counts where the vendor's
+ * calibration has it as white, so sun and blue sky, in which only wood or
+ * skin lie on the measured part, stay the vendor's.
  */
 static int chart_white(const struct awb *a, const uint16_t *st, uint32_t *gr,
                        uint32_t *gb) {
@@ -401,7 +401,7 @@ static int chart_white(const struct awb *a, const uint16_t *st, uint32_t *gr,
   need = n / 10 > 8 ? n / 10 : 8;
   qsort(v, n, sizeof(v[0]), cmp32);
   for (i = n; i-- >= need;) { /* v[i]: the group's coolest */
-    uint32_t lo = (uint32_t)((uint64_t)(v[i] >> 16) * 860 >> 10);
+    uint32_t lo = (uint32_t)((uint64_t)(v[i] >> 16) * 920 >> 10);
 
     if (v[i + 1 - need] >> 16 >= lo) {
       for (k = i; k > 0 && v[k - 1] >> 16 >= lo; k--)
@@ -411,13 +411,13 @@ static int chart_white(const struct awb *a, const uint16_t *st, uint32_t *gr,
   }
   if (i + 1 < need || i >= n)
     return 0;
-  *gr = v[k + (i - k) / 3] >> 16;
+  *gr = v[k + (i - k) / 2] >> 16;
   if (*gr >= lx[7])
     return 0;
   for (uint32_t j = k; j <= i; j++)
     bs[j - k] = v[j] & 0xffff;
   qsort(bs, i - k + 1, sizeof(bs[0]), cmp32);
-  *gb = bs[(i - k) * 2 / 3];
+  *gb = bs[(i - k) / 2];
   return 1;
 }
 
