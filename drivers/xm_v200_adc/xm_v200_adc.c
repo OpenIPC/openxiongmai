@@ -165,7 +165,8 @@ static int __init xm_v200_adc_init(void)
 		void __iomem *sys = ioremap(0x20000000, 0x60);
 
 		if (sys) {
-			/* the converter's clock, then the clocks relocked */
+			/* the converter's clock; the block is written unlocked */
+			writel(1, sys);
 			writel(0x80ff, sys + 0x5c);
 			writel(0, sys);
 			iounmap(sys);

@@ -34,6 +34,27 @@ static const struct xmv200_reg xm530v200_dvp_pads[] = {
     {0x100203ac, 0x88}, {0x100203b4, 0x88}, {0x100203c0, 0x02},
 };
 
+/* XM535: the clock program the vendor's ISP daemon writes, through sys.ko,
+ * just before its first sensor access (the D1's X6E-WEQ V5.07.X02.20250906
+ * and the D2's X9-WE2Q V5.02.X02.20251223 the same, the W1's X2W-WNG
+ * V5.00.R02.20240410 its own) */
+static const struct xmv200_reg xm535_probe_pll[] = {
+    {0x10, 0x01016063}, {0x44, 0x0d2b0d2b}, {0x48, 0x050f050f},
+    {0x50, 0x010f050f}, {0x54, 0x05070505},
+};
+static const struct xmv200_reg xm535w1_probe_pll[] = {
+    {0x10, 0x01016063}, {0x14, 0x53000000}, {0x44, 0x0d2b0d2b},
+    {0x48, 0x050f050f}, {0x50, 0xffffffff}, {0x54, 0x05070503},
+};
+
+/* ... and the pads it muxes there: GPIO37, one MCLK for both sensors of the
+ * X6E-WEQ; the X9-WE2Q's three sensors have GPIO35 and GPIO33 and 36 too */
+static const struct xmv200_reg xm535_mclk_pads[] = {{0x10020094, 0x82}};
+static const struct xmv200_reg xm535d2_mclk_pads[] = {
+    {0x10020094, 0x82}, {0x10020084, 0x02}, {0x10020090, 0x02},
+    {0x1002008c, 0x82},
+};
+
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 static const struct xmv200_chip chips[] = {
@@ -64,6 +85,8 @@ static const struct xmv200_chip chips[] = {
         .name = "xm535",
         .engine = "xm535",
         .sys_clocks = 1,
+        .probe_pll = xm535_probe_pll,
+        .n_probe_pll = N(xm535_probe_pll),
         .frame_answer = 1,
         .vi_mode = 1,
         .chn_attr_idx = 1,
@@ -83,6 +106,8 @@ static const struct xmv200_chip chips[] = {
         .name = "xm535w1",
         .engine = "xm535",
         .sys_clocks = 1,
+        .probe_pll = xm535w1_probe_pll,
+        .n_probe_pll = N(xm535w1_probe_pll),
         .frame_answer = 1,
         .vi_window = 1,
         .vi_sync2 = 1,
@@ -105,6 +130,8 @@ static const struct xmv200_chip chips[] = {
         .name = "xm535",
         .engine = "xm535",
         .sys_clocks = 1,
+        .probe_pll = xm535_probe_pll,
+        .n_probe_pll = N(xm535_probe_pll),
         .frame_answer = 1,
         .vi_mode = 1,
         .chn_attr_idx = 1,
@@ -167,14 +194,15 @@ const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t) {
 }
 
 static const struct xmv200_model models[] = {
-    {"xm530v200", "xm530v200", NULL, 0, 0},
-    {"xm533", "xm533", NULL, 0, 0},
-    {"xm535d1", "xm535", NULL, 0, 0},
+    {"xm530v200", "xm530v200", NULL, 0, 0, NULL, 0},
+    {"xm533", "xm533", NULL, 0, 0, NULL, 0},
+    {"xm535d1", "xm535", NULL, 0, 0, xm535_mclk_pads, N(xm535_mclk_pads)},
     /* its libsns has its own tables for some of the D1's modes, and its
      * product (X9-WE2Q) runs its sensors frame-synced on two lanes */
-    {"xm535d2", "xm535", "xm535d2", 1, 2},
-    {"xm535w1", "xm535w1", NULL, 0, 0},
-    {"xm232", "xm232", NULL, 0, 0},
+    {"xm535d2", "xm535", "xm535d2", 1, 2, xm535d2_mclk_pads,
+     N(xm535d2_mclk_pads)},
+    {"xm535w1", "xm535w1", NULL, 0, 0, xm535_mclk_pads, N(xm535_mclk_pads)},
+    {"xm232", "xm232", NULL, 0, 0, NULL, 0},
 };
 
 const struct xmv200_model *xmv200_model_of(const char *chip) {

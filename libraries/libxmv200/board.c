@@ -9,6 +9,7 @@
  *   sensor clocks, ISP reset, ISP clocks, sensor reset, MIPI receiver
  *   the ISP (isp.c)
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -170,13 +171,15 @@ static const struct {
          .fps = 12},
     },
     {
-        /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
-         * to bottom into 1920x2160, plus 640x720 */
+        /* XM535D1 X6E-WEQ: two sensors on their own receivers, spliced top
+         * to bottom into 1920x2160, plus 640x720. Probed, as the vendor's
+         * ISP does: a board has been seen with SC2331s, whose registers are
+         * not the SC2336's */
         "x6e-weq",
         {.chip = "xm535d1",
          .n_sensors = 2,
-         .sensor = {{"SC2336", 0, 0x30, 0x00, 1, 0, 1920, 1080},
-                    {"SC2336", 0, 0x32, 0x00, 1, 0, 1920, 1080, .phy = 1,
+         .sensor = {{NULL, 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {NULL, 0, 0x32, 0x00, 1, 0, 1920, 1080, .phy = 1,
                      .vi_idx = 1}},
          .n_streams = 2,
          .stream = {{1920, 1080, 3}, {640, 360, 3}},
@@ -673,8 +676,28 @@ static void sensor_clocks_on(const char *family) {
       break;
     }
   /* the module loader set them (XM232: its 0x74 is the encoder's clock) */
-  if (!chip || chip->sys_clocks || chip->vi_mu)
+  if (!chip || chip->vi_mu)
     return;
+  /* XM535: through sys.ko, as isp.ko sets and locks the clock block all the
+   * time, which would cut a sequence through /dev/mem short. The kernel starts
+   * the PLL at boot, so only the pads are put back. */
+  if (chip->sys_clocks) {
+    const struct xmv200_model *mdl = xmv200_model_of(xmv200_chip_name());
+    int fd = open("/dev/sys", O_RDWR);
+
+    if (fd < 0) {
+      fprintf(stderr, "libxmv200: /dev/sys: %s; the sensors have no clock\n",
+              strerror(errno));
+      return;
+    }
+    for (int i = 0; i < mdl->n_mclk_pads; i++)
+      if (!clk_save(mdl->mclk_pads[i].addr))
+        xmv200_reg_write(mdl->mclk_pads[i].addr, mdl->mclk_pads[i].val);
+    isp_pll(chip, fd, chip->probe_pll, chip->n_probe_pll);
+    close(fd);
+    usleep(10000);
+    return;
+  }
   /* the PLL below is the ISP's too. Found on, with the ISP out of reset (a
    * boot leaves both off, and a stop puts the PLL back), a process that
    * died left the ISP running. */
@@ -874,6 +897,12 @@ static int auto_layout(struct xmv200_layout *l) {
 
   l->chip = chip;
   l->n_sensors = n;
+  /* each lens' picture, as the boards' layouts give it: a caller makes
+   * streams of single lenses from it */
+  for (int c = 0; c < n; c++) {
+    l->sensor[c].width = w;
+    l->sensor[c].height = h;
+  }
   l->n_streams = 2;
   l->stream[0] = (struct xmv200_layout_stream){w, h, (1u << n) - 1};
   l->stream[1] = (struct xmv200_layout_stream){640, (640 * h / w) & ~0x7u,
