@@ -12,7 +12,8 @@
  *
  * A sensor's model "auto" probes its chip ID. Its keys: bus, addr, flip,
  * x0, y0, width, height, phy, vi_dev, vi_idx, mipi, ldc, and its mode: hdr,
- * sync (0/1), lanes, sync_master (0/1), efsync (0/1) (struct
+ * sync (0/1), lanes, sync_master (0/1), efsync (0/1), and the other lens on
+ * its DVP input: alt_bus, alt_addr, alt_flip (struct
  * xmv200_layout_sensor). Streams are VENC channels 0, 1, ... in order.
  */
 #include <stddef.h>
@@ -74,6 +75,12 @@ static int sensor_key(struct xmv200_layout_sensor *s, const char *k,
     s->efsync = v ? 1 : -1;
   else if (!strcmp(k, "dvp"))
     s->dvp = !!v;
+  else if (!strcmp(k, "alt_bus"))
+    s->alt_bus = v;
+  else if (!strcmp(k, "alt_addr"))
+    s->alt_addr = v;
+  else if (!strcmp(k, "alt_flip"))
+    s->alt_flip = v;
   else {
     for (unsigned i = 0; i < sizeof(u32) / sizeof(u32[0]); i++)
       if (!strcmp(k, u32[i].k)) {
@@ -204,6 +211,9 @@ int xmv200_layout_format(const struct xmv200_layout *l, char *out, int cap) {
       PUT(" lanes=%d", s->lanes);
     if (s->dvp)
       PUT(" dvp=1");
+    if (s->alt_addr)
+      PUT(" alt_bus=%d alt_addr=0x%02x alt_flip=0x%02x", s->alt_bus,
+          s->alt_addr, s->alt_flip);
     PUT("\n");
   }
   for (int i = 0; i < l->n_streams; i++) {

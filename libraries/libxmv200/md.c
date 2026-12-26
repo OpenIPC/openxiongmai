@@ -207,3 +207,13 @@ void xmv200_bd_sample(int c, const uint32_t *grid8) {
     bd[c].seen = what;
   bd[c].prev = mean;
 }
+
+void xmv200_md_forget(int sensor) {
+  if (sensor < 0 || sensor >= MAX_SNS)
+    return;
+  md[sensor].have_prev = 0;
+  /* nor its motion; the count of events goes on */
+  md[sensor].st.motion = md[sensor].st.percent = 0;
+  memset(md[sensor].st.blocks, 0, sizeof(md[sensor].st.blocks));
+  bd[sensor].skip = BD_SKIP; /* nor is the change a blinding */
+}

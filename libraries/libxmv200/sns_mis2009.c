@@ -52,7 +52,7 @@ static void init(const struct xmv200_sns_dev *d,
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
   if (m->regs == mis2009_dvp)
-    w(d, 0x3008, d->chn == 2 ? 0 : 0xff);
+    w(d, 0x3008, d->chn == 2 || d->quiet ? 0 : 0xff);
   xmv200_sns_delay(20000);
 }
 
@@ -191,6 +191,8 @@ static int dvp_out(const struct xmv200_sns_dev *d, int on) {
   int r = on ? 0 : xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 2, 1);
 
   r |= xmv200_i2c_write(d->bus, d->addr, 0x3008, 2, on ? 0xff : 0, 1);
+  if (on)
+    r |= xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 0, 1);
   return r ? -1 : 0;
 }
 

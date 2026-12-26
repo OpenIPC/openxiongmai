@@ -155,6 +155,26 @@ int xmv200_isp_cmd(uint32_t cmd, void *arg);
 /* the running ISP's configuration, or NULL */
 const struct xmv200_isp_cfg *xmv200_isp_running(void);
 int xmv200_isp_flip_window(uint32_t c);
+/* channel c's sensor from now on, set up as at the start (its driver's
+ * runs) but with its DVP outputs off; its AE held (xmv200_ae_hold) */
+void xmv200_isp_set_sensor(uint32_t c, const struct xmv200_isp_sensor *s);
+/* the gap between two of channel c's frames, waited for; -1: no frames come */
+int xmv200_isp_wait_gap(uint32_t c);
+/* n more frames of channel c begun; -1: they did not come in time */
+int xmv200_isp_wait_frames(uint32_t c, uint32_t n);
+/* AE leaves sensor c alone, once this returns; its sensor is at bus/addr
+ * from now on, and gets the exposure the other had; AE goes on */
+void xmv200_ae_hold(int c);
+void xmv200_ae_move(int c, int bus, uint8_t addr);
+void xmv200_ae_resume(int c);
+/* held through a lens switch and a stop: by what else writes a sensor's
+ * orientation */
+void xmv200_lens_lock(void);
+void xmv200_lens_unlock(void);
+/* the orientation in force, given to channel c's sensor again */
+int xmv200_image_reflip(uint32_t c);
+/* motion's reference picture of a sensor forgotten: it is another lens */
+void xmv200_md_forget(int sensor);
 /* nr.c: noise reduction for the sensor's total gain (100 = 1x), from the
  * ISP context awb.c found in the page (first: channel 0's); and its blocks
  * forgotten */

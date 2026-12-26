@@ -22,6 +22,7 @@ struct xmv200_sns_dev {
   int bus;      /* /dev/i2cN */
   uint8_t addr; /* 7-bit */
   uint32_t chn;
+  int quiet; /* set up with its DVP outputs off: another lens has the input */
 };
 
 /* what the vendor's cmos_set_sns_attr gives a sensor: how it is wired and
@@ -130,7 +131,8 @@ struct xmv200_sns_drv {
   void (*run)(const struct xmv200_sns_dev *d, int n,
               const struct xmv200_sns_ctx *c);
   /* for "auto"'s look at the DVP pads: on, what the DVP mode needs after its
-   * table; off, the stream and its outputs off. 0 if the sensor took it all.
+   * table, the outputs before the stream, so that its first frame is whole;
+   * off, the stream and its outputs off. 0 if the sensor took it all.
    * NULL: SmartSens', nothing and 0x0100 = 0 */
   int (*dvp_out)(const struct xmv200_sns_dev *d, int on);
 };
