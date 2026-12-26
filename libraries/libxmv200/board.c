@@ -45,7 +45,9 @@ static void isp_pll(const struct xmv200_chip *chip, int fd_sys,
     for (int i = 0; i < n; i++) {
       a[0] = p[i].addr;
       a[1] = p[i].val;
-      ioctl(fd_sys, 0x40085301, a);
+      if (ioctl(fd_sys, 0x40085301, a) < 0)
+        fprintf(stderr, "libxmv200: clock register 0x%x not written: %s\n",
+                (unsigned)p[i].addr, strerror(errno));
     }
     a[0] = 0x10;
     a[1] = 0;

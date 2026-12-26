@@ -48,7 +48,9 @@ static const struct xmv200_reg xm535w1_probe_pll[] = {
 };
 
 /* ... and the pads it muxes there: GPIO37, one MCLK for both sensors of the
- * X6E-WEQ; the X9-WE2Q's three sensors have GPIO35 and GPIO33 and 36 too */
+ * X6E-WEQ; the X9-WE2Q's three sensors have GPIO35 and GPIO33 and 36 too.
+ * As those firmwares write them: 0x02, not 0x82, on the D2's GPIO33 and 36,
+ * and neither pad touched on the D1 and W1. */
 static const struct xmv200_reg xm535_mclk_pads[] = {{0x10020094, 0x82}};
 static const struct xmv200_reg xm535d2_mclk_pads[] = {
     {0x10020094, 0x82}, {0x10020084, 0x02}, {0x10020090, 0x02},
