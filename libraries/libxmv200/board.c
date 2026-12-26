@@ -821,8 +821,8 @@ static uint8_t on_bus1(const struct xmv200_sns_drv *drv) {
  * off: two on one DVP input (the IPG-X6-WEQ2's moving head) both send from
  * power-up, and the picture stalls after a frame or two. used[] are the
  * layout's and stay as they are. Only a driver with dvp_out is asked; its
- * addresses on buses 0 and 1. 0, or -1 if one would not be silenced. The
- * sensors must be clocked. */
+ * addresses on buses 0 and 1. 0, or -1 if one would not be silenced in five
+ * tries. The sensors must be clocked. */
 static int dvp_quiet(const struct xmv200_sns_drv *drv,
                      const struct xmv200_layout_sensor *used, int n) {
   int r = 0, buses = 1;
@@ -843,7 +843,14 @@ static int dvp_quiet(const struct xmv200_sns_drv *drv,
         skip |= used[c].bus == bus && used[c].addr == d.addr;
       if (skip || !drv->probe(bus, d.addr))
         continue;
-      if (drv->dvp_out(&d, 0)) {
+
+      int bad = drv->dvp_out(&d, 0);
+
+      for (int k = 0; bad && k < 4; k++) {
+        usleep(20000);
+        bad = drv->dvp_out(&d, 0);
+      }
+      if (bad) {
         fprintf(stderr, "libxmv200: %s at %d-%02x would not be silenced\n",
                 drv->name, bus, d.addr);
         r = -1;
@@ -1184,6 +1191,8 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
               dvp_model[c], family);
       return -1;
     }
+    /* one that will not go quiet (dvp_quiet says which) can stall this
+     * lens, no more: the start goes on, for the MIPI one's picture */
     dvp_quiet(ch->drv, l->sensor, l->n_sensors);
 
     struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
