@@ -462,7 +462,7 @@ static int frames(const char *board, int n) {
 }
 
 /* xmv200_sensor_switch on its own thread, as a streamer calls it while its
- * frames go on: sensor c to its other lens and back, times over, 3 s apart */
+ * frames go on: sensor c to its other lens and back, times over, 2 s apart */
 static struct {
   int c, times, failed;
   volatile int done;
@@ -491,24 +491,78 @@ static void vicu(const char *when) {
     fclose(f);
 }
 
+/* is channel c's capture counting? */
+static int counting(int c) {
+  int n[2] = {-1, -1};
+
+  for (int k = 0; k < 2; k++) {
+    FILE *f = fopen("/proc/umap/isp", "r");
+    char line[160];
+    int in = 0, v[3];
+
+    while (f && fgets(line, sizeof(line), f))
+      if (line[0] == '[')
+        in = !!strstr(line, "VICU_info");
+      else if (in && sscanf(line, "%d %*s %d", &v[0], &v[1]) == 2 && v[0] == c)
+        n[k] = v[1];
+    if (f)
+      fclose(f);
+    if (!k)
+      usleep(500000);
+  }
+  return n[0] >= 0 && n[1] != n[0];
+}
+
+/* a stalled channel 1: what its capture says, twice, and whether its reset
+ * (isp.ko's at a stop: 0x30054020) brings it back */
+static void stalled(void) {
+  static const uint16_t at[] = {0x4c, 0x5c, 0x08, 0x40, 0x50, 0x80, 0x90, 0x94};
+
+  for (int k = 0; k < 2; k++) {
+    printf("  stalled: 0x300570xx");
+    for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+      uint32_t v = 0;
+
+      xmv200_reg_read(0x30057000 + at[i], &v);
+      printf(" %02x=%x", at[i], v);
+    }
+    printf("\n");
+    usleep(130000);
+  }
+  xmv200_reg_write(0x30054020, 1);
+  printf("  stalled: after the capture's reset: %s\n",
+         counting(1) ? "counting" : "still stalled");
+}
+
 static void *switcher(void *p) {
+  uint32_t seed = (uint32_t)now_ms();
+
+  vicu("start");
   for (int i = 0; i < sw.times; i++) {
     uint64_t t0;
-    int r, to;
+    int r, to, ms;
 
-    sleep(3);
+    seed = seed * 1103515245 + 12345; /* at any moment of a frame */
+    usleep(1500000 + (seed >> 16) % 500 * 1000);
     to = !xmv200_sensor_active(sw.c);
-    vicu("before");
     t0 = now_ms();
     r = xmv200_sensor_switch(sw.c, to);
-    printf("switch %d: lens %d: %d, %d ms\n", i + 1, to, r,
-           (int)(now_ms() - t0));
-    sw.failed += r != 0;
-    sleep(1);
-    vicu("1 s after");
+    ms = (int)(now_ms() - t0);
+    const int ok = counting(sw.c);
+
+    printf("switch %d: lens %d: %d, %d ms, %s\n", i + 1, to, r, ms,
+           ok ? "counting" : "STALLED");
+    if (!ok) {
+      sw.failed++;
+      if (sw.c == 1)
+        stalled();
+    } else if (r) {
+      sw.failed++;
+    }
+    fflush(stdout);
   }
-  sleep(3);
   vicu("end");
+  printf("%d of %d switches failed\n", sw.failed, sw.times);
   sw.done = 1;
   return NULL;
 }

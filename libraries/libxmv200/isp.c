@@ -306,8 +306,8 @@ static struct xmv200_sns_ae sns_ae[3];
  */
 static void sns_run(const struct xmv200_isp_cfg *cfg,
                     const struct xmv200_isp_chn *c,
-                    const struct xmv200_isp_sensor *s, int n) {
-  struct xmv200_sns_dev d = {s->bus, s->addr, c->chn};
+                    const struct xmv200_isp_sensor *s, int n, int quiet) {
+  struct xmv200_sns_dev d = {s->bus, s->addr, c->chn, quiet};
   struct xmv200_sns_ctx ctx = {cfg->mode, cfg->attr, cfg->tuning->exp_lines,
                                &sns_ae[c->chn < 3 ? c->chn : 0], s->flip};
 
@@ -375,7 +375,7 @@ static int run_program(const struct xmv200_isp_cfg *cfg,
         return -1;
       if (c->drv || (cfg->drv && t->n_runs == xmv200_sns_n_runs(
                                                  cfg->drv, cfg->mode)))
-        sns_run(cfg, c, s, op & 0xff);
+        sns_run(cfg, c, s, op & 0xff, 0);
       else
         sns_table(s, t->runs[op & 0xff].regs, t->runs[op & 0xff].n);
       continue;
@@ -507,6 +507,16 @@ void xmv200_isp_set_wb(uint32_t chn, const uint32_t g[3]) {
 /* isp.ko's frame wait: the return value has a bit per channel with a new
  * frame. The XM535's offline BPU takes a channel's frame only after the
  * exposure for it (0x4964/0x4965) came, as the vendor AE sends it. */
+/* the frames each channel's capture began, and when the last one did */
+static volatile uint32_t begun[3], begun_ms[3];
+
+static uint32_t now_ms(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint32_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void *isp_frames(void *p) {
   uint32_t arg[3];
 
@@ -517,6 +527,11 @@ static void *isp_frames(void *p) {
       usleep(20000);
       continue;
     }
+    for (uint32_t c = 0; c < 3; c++)
+      if (r & 1 << c) {
+        begun_ms[c] = now_ms();
+        begun[c]++;
+      }
     for (uint32_t c = 0; c < 3; c++)
       if (r & 1 << c)
         xmv200_awb_frame(c);
@@ -730,7 +745,55 @@ void xmv200_isp_set_sensor(uint32_t c, const struct xmv200_isp_sensor *s) {
     return;
   cur_cfg.sensor[c] = *s;
   for (int i = 0; i < xmv200_sns_n_runs(drv, chn_mode(&cur_cfg, ch)); i++)
-    sns_run(&cur_cfg, ch, s, i);
+    sns_run(&cur_cfg, ch, s, i, 1);
+}
+
+static uint32_t frame_ms(void) {
+  const uint32_t fps = cur_cfg.attr.fps ? cur_cfg.attr.fps : 10;
+
+  return 1000 * xmv200_ae_slow() / fps + 1;
+}
+
+/* isp.ko's frame signal comes as the capture takes the picture's second
+ * line, so the gap begins a picture's lines later. */
+int xmv200_isp_wait_gap(uint32_t c) {
+  const uint32_t t0 = now_ms(), fps = cur_cfg.attr.fps ? cur_cfg.attr.fps : 10;
+  uint32_t n, lines;
+
+  if (isp_fd < 0 || c >= 3 || !cur_cfg.tuning)
+    return -1;
+  n = begun[c];
+  lines = sns_ae[c].full_lines;
+  while (begun[c] == n) {
+    if (now_ms() - t0 > 2 * frame_ms() + 20)
+      return -1;
+    usleep(1000);
+  }
+  /* a slow shutter's frame is longer by its gap, its lines as fast */
+  const uint32_t whole = 1000 * xmv200_ae_slow() / fps;
+  const uint32_t picture =
+      lines ? 1000 * cur_cfg.tuning->height * xmv200_ae_slow() / (fps * lines)
+            : whole;
+  const uint32_t at = begun_ms[c] + picture + 3;
+
+  while ((int32_t)(at - now_ms()) > 0)
+    usleep(1000);
+  return 0;
+}
+
+int xmv200_isp_wait_frames(uint32_t c, uint32_t n) {
+  const uint32_t t0 = now_ms();
+
+  if (isp_fd < 0 || c >= 3)
+    return -1;
+  const uint32_t from = begun[c];
+
+  while (begun[c] - from < n) {
+    if (now_ms() - t0 > (n + 2) * frame_ms())
+      return -1;
+    usleep(2000);
+  }
+  return 0;
 }
 
 const struct xmv200_isp_cfg *xmv200_isp_running(void) {

@@ -150,13 +150,14 @@ int xmv200_layout_start(const struct xmv200_layout *l,
 void xmv200_layout_stop(void);
 /* The running layout's sensor c changed for the other lens on its input
  * (alt 1: the layout's alt_*; 0: its bus and addr), the pipeline and the
- * other sensors running on: the one in use silenced, the other set up from
- * its mode's registers, with the exposure and orientation in force. The
- * channel has no picture meanwhile. Not to be called while a layout starts
- * or stops, nor beside xmv200_image_set. 0, also when it is the one in use;
- * -1 with nothing changed where the layout has no such lens or it does not
- * answer; -2 when the sensors did not take it, and the channel may have no
- * picture: call it again. */
+ * other sensors running on: the other set up from its mode's registers, with
+ * the exposure and orientation in force, then the two changed over between
+ * two frames, and the new one's frames waited for. It takes some frames'
+ * time, the picture stopping for about one. Not to be called while a layout
+ * starts or stops, nor beside xmv200_image_set. 0, also when it is the one
+ * in use; -1 with nothing changed where the layout has no such lens or it
+ * does not answer; -2 when the sensors did not take it or no frames come:
+ * the channel may have no picture. Call it again, or start the layout. */
 int xmv200_sensor_switch(int c, int alt);
 /* which lens sensor c is on, as above; -1 where there is no choice */
 int xmv200_sensor_active(int c);

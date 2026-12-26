@@ -166,7 +166,8 @@ static const struct {
          .n_sensors = 2,
          .sensor = {{"MIS2009", 0, 0x30, 0x00, 1, 0, 1920, 1080},
                     {"MIS2009", 1, 0x30, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
-                     .mipi = 1, .dvp = 1}},
+                     .mipi = 1, .dvp = 1, .alt_bus = 0,
+                     .alt_addr = 0x31}},
          .n_streams = 4,
          .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
                     {640, 360, 2}},
@@ -1200,17 +1201,16 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     /* one that will not go quiet (dvp_quiet says which) can stall this
      * lens, no more: the start goes on, for the MIPI one's picture */
     dvp_quiet(ch->drv, l->sensor, l->n_sensors);
-    /* the other lens on this input: silent before this one is set up, as
-     * both send from power-up and the channel stalls on the two */
+    /* the other lens on this input, where the driver does not probe for it:
+     * silent before this one is set up. As above, one that will not be does
+     * not keep the layout from starting. */
     if (l->sensor[c].alt_addr) {
       const struct xmv200_sns_dev alt = {l->sensor[c].alt_bus,
                                          l->sensor[c].alt_addr, c};
 
-      if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0)) {
+      if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0))
         fprintf(stderr, "libxmv200: sensor %d: the other %s at %d-%02x "
                 "cannot be silenced\n", c, ch->drv->name, alt.bus, alt.addr);
-        return -1;
-      }
     }
 
     struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
@@ -1327,10 +1327,28 @@ int xmv200_sensor_active(int c) {
   return run.on_alt[c];
 }
 
+/* a lens's outputs off, asked again where it does not take it: I2C is short
+ * next to the gap between two frames this has to fit in */
+static int lens_off(const struct xmv200_sns_drv *drv,
+                    const struct xmv200_sns_dev *d) {
+  int r = drv->dvp_out(d, 0);
+
+  for (int k = 0; r && k < 4; k++)
+    r = drv->dvp_out(d, 0);
+  return r;
+}
+
+/*
+ * The two lenses drive the same pads. The capture stalls for good on two at
+ * once, and an IPG-X6-WEQ2's stalled once in four changes made at any moment
+ * (OpenIPC/majestic#496). So the new lens is set up whole with its outputs
+ * off, the other's picture going on, and they change places in the gap
+ * between two frames: none is cut, and the new lens begins with a whole one.
+ */
 int xmv200_sensor_switch(int c, int alt) {
   const struct xmv200_isp_sensor *to, *from;
   const struct xmv200_sns_drv *drv;
-  int r = 0;
+  int r, tries = 0;
 
   alt = !!alt;
   if (xmv200_sensor_active(c) < 0)
@@ -1346,24 +1364,38 @@ int xmv200_sensor_switch(int c, int alt) {
   xmv200_ae_hold(c);
   /* silent already, so this only asks whether it answers. On a retry it is
    * the lens in use, half set up, and is set up again below. */
-  if (drv->dvp_out(&on, 0) && !run.half[c]) {
-    xmv200_ae_resume(c, from->bus, from->addr);
+  if (lens_off(drv, &on) && !run.half[c]) {
+    xmv200_ae_resume(c);
     fprintf(stderr, "libxmv200: sensor %d: no %s answers at %d-%02x\n", c,
             drv->name, to->bus, to->addr);
     return -1;
   }
-  /* never the two at once */
-  r = drv->dvp_out(&off, 0);
-  if (!r) {
-    xmv200_isp_set_sensor(c, to);
-    r = drv->dvp_out(&on, 1);
-    r |= xmv200_image_reflip(c);
-  }
+  xmv200_isp_set_sensor(c, to);
+  r = xmv200_image_reflip(c);
+  xmv200_ae_move(c, to->bus, to->addr);
+  r |= lens_off(drv, &on); /* its stream stopped too, to begin a frame anew */
   run.sensor[c] = *to;
   run.on_alt[c] = alt;
+  xmv200_isp_wait_gap(c); /* none if the channel has stalled: go on */
+  if (!r)
+    r = lens_off(drv, &off); /* never the two at once */
+  if (!r) {
+    r = drv->dvp_out(&on, 1);
+    while (xmv200_isp_wait_frames(c, 2)) {
+      if (++tries > 3) {
+        r = -1;
+        break;
+      }
+      fprintf(stderr, "libxmv200: sensor %d: no frames from %d-%02x, its "
+              "stream started again\n", c, to->bus, to->addr);
+      r = lens_off(drv, &on);
+      usleep(100000); /* as the vendor waits for its standby */
+      r |= drv->dvp_out(&on, 1);
+    }
+  }
   run.half[c] = !!r;
   xmv200_md_forget(c);
-  xmv200_ae_resume(c, to->bus, to->addr);
+  xmv200_ae_resume(c);
   if (r)
     fprintf(stderr, "libxmv200: sensor %d: the change to %d-%02x failed\n",
             c, to->bus, to->addr);

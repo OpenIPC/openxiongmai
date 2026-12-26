@@ -55,6 +55,7 @@ int xmv200_md_get(int sensor, struct xmv200_md_state *s) {
 }
 
 void xmv200_md_reset(void) { memset(md, 0, sizeof(md)); }
+
 static void compare(int c, const uint16_t *cur) {
   const uint16_t *old = md[c].prev;
   uint32_t sc = 0, so = 0, ratio, thr_min;

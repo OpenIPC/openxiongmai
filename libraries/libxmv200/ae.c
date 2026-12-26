@@ -591,7 +591,7 @@ void xmv200_ae_hold(int c) {
   pthread_mutex_unlock(&lock);
 }
 
-void xmv200_ae_resume(int c, int bus, uint8_t addr) {
+void xmv200_ae_move(int c, int bus, uint8_t addr) {
   pthread_mutex_lock(&lock);
   if (c < n_sns) {
     struct ae_state *a = &st[c];
@@ -606,6 +606,11 @@ void xmv200_ae_resume(int c, int bus, uint8_t addr) {
     }
     apply(a);
   }
+  pthread_mutex_unlock(&lock);
+}
+
+void xmv200_ae_resume(int c) {
+  pthread_mutex_lock(&lock);
   on_hold &= ~(1u << c);
   pthread_mutex_unlock(&lock);
 }

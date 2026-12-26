@@ -13,7 +13,8 @@
  * A sensor's model "auto" probes its chip ID. Its keys: bus, addr, flip,
  * x0, y0, width, height, phy, vi_dev, vi_idx, mipi, ldc, and its mode: hdr,
  * sync (0/1), lanes, sync_master (0/1), efsync (0/1), and the other lens on
- * its DVP input: alt_bus, alt_addr, alt_flip (struct xmv200_layout_sensor). Streams are VENC channels 0, 1, ... in order.
+ * its DVP input: alt_bus, alt_addr, alt_flip (struct
+ * xmv200_layout_sensor). Streams are VENC channels 0, 1, ... in order.
  */
 #include <stddef.h>
 #include <stdio.h>
