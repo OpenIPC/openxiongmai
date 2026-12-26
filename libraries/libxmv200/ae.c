@@ -592,20 +592,24 @@ void xmv200_ae_hold(int c) {
 }
 
 void xmv200_ae_move(int c, int bus, uint8_t addr) {
+  struct ae_state *a = &st[c];
+
+  if (c >= n_sns)
+    return;
   pthread_mutex_lock(&lock);
-  if (c < n_sns) {
-    struct ae_state *a = &st[c];
+  a->where.bus = bus;
+  a->where.addr = addr;
+  pthread_mutex_unlock(&lock);
+  /* unlocked, as it can sleep: the sensor is held, and with it the frame
+   * length (slow_step) */
+  if (slow > 1) { /* its start set the layout's */
+    struct xmv200_sns_dev d = {bus, addr, a->where.isp_chn};
+    struct xmv200_sns_ae ae = *xmv200_isp_sns_ae(a->where.isp_chn);
 
-    a->where.bus = bus;
-    a->where.addr = addr;
-    if (slow > 1) { /* its start set the layout's frame length */
-      struct xmv200_sns_dev d = {bus, addr, a->where.isp_chn};
-      struct xmv200_sns_ae ae = *xmv200_isp_sns_ae(a->where.isp_chn);
-
-      drv->set_vts(&d, a->full * slow, &ae);
-    }
-    apply(a);
+    drv->set_vts(&d, a->full * slow, &ae);
   }
+  pthread_mutex_lock(&lock);
+  apply(a);
   pthread_mutex_unlock(&lock);
 }
 

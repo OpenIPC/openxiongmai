@@ -167,6 +167,10 @@ int xmv200_isp_wait_frames(uint32_t c, uint32_t n);
 void xmv200_ae_hold(int c);
 void xmv200_ae_move(int c, int bus, uint8_t addr);
 void xmv200_ae_resume(int c);
+/* held through a lens switch and a stop: by what else writes a sensor's
+ * orientation */
+void xmv200_lens_lock(void);
+void xmv200_lens_unlock(void);
 /* the orientation in force, given to channel c's sensor again */
 int xmv200_image_reflip(uint32_t c);
 /* motion's reference picture of a sensor forgotten: it is another lens */

@@ -593,7 +593,11 @@ static int switches(const char *path, int c, int times) {
   xmv200_layout_free(&l);
   sw.c = c;
   sw.times = times;
-  pthread_create(&t, NULL, switcher, NULL);
+  if (pthread_create(&t, NULL, switcher, NULL)) {
+    fprintf(stderr, "no thread to switch from\n");
+    xmv200_layout_stop();
+    return 1;
+  }
   while (!sw.done) {
     struct xmv200_frame fr;
     uint64_t now;

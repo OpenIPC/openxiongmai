@@ -153,8 +153,9 @@ void xmv200_layout_stop(void);
  * other sensors running on: the other set up from its mode's registers, with
  * the exposure and orientation in force, then the two changed over between
  * two frames, and the new one's frames waited for. It takes some frames'
- * time, the picture stopping for about one. Not to be called while a layout
- * starts or stops, nor beside xmv200_image_set. 0, also when it is the one
+ * time, the picture stopping for about one. From any thread but the one that
+ * takes the frames: one switch runs at a time, and a stop or a new
+ * orientation waits for it. Not while a layout starts. 0, also when it is the one
  * in use; -1 with nothing changed where the layout has no such lens or it
  * does not answer; -2 when the sensors did not take it or no frames come:
  * the channel may have no picture. Call it again, or start the layout. */

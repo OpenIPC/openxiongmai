@@ -10,6 +10,7 @@
  *   the ISP (isp.c)
  */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -159,8 +160,8 @@ static const struct {
          * fixed lens on two MIPI lanes and the moving head's two on the one
          * DVP input, at 0-31 and 1-30. One of those can send at a time:
          * this is the one at 1-30, mounted turned; the start silences the
-         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two cameras, as x2-wq2-pair. What "auto"
-         * gives for it. As a custom layout, with the other lens silenced by
+         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two
+         * cameras, as x2-wq2-pair. What "auto" gives for it. As a custom layout, with the other lens silenced by
          * hand, it ran on the board, both pictures the right way up. */
         "x6-weq2",
         {.chip = "xm530v200",
@@ -1027,12 +1028,19 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     }
     /* a DVP sensor: its driver's DVP mode, after the loop (the tuning is
      * the MIPI sensor's) */
-    if (ls->alt_addr && (!ls->dvp || (ls->alt_bus == ls->bus &&
-                                      ls->alt_addr == ls->addr))) {
+    if (ls->alt_addr && !ls->dvp) {
       fprintf(stderr, "libxmv200: sensor %d: alt_addr is for another lens "
               "on its DVP input\n", c);
       return -1;
     }
+    /* nor one of the layout's own: the start silences it */
+    for (int k = 0; ls->alt_addr && k < l->n_sensors; k++)
+      if (l->sensor[k].bus == ls->alt_bus &&
+          l->sensor[k].addr == ls->alt_addr) {
+        fprintf(stderr, "libxmv200: sensor %d: its other lens, %d-%02x, is "
+                "sensor %d\n", c, ls->alt_bus, ls->alt_addr, k);
+        return -1;
+      }
     if (ls->dvp) {
       dvp_model[c] = sn->name;
       b->isp.sensor[c] =
@@ -1211,12 +1219,18 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
       const struct xmv200_sns_dev alt = {l->sensor[c].alt_bus,
                                          l->sensor[c].alt_addr, c};
 
-      /* a board without it: one lens, nothing to change to */
-      if (ch->drv->probe && !ch->drv->probe(alt.bus, alt.addr))
+      /* a board without it, or a sensor whose outputs its driver cannot
+       * turn off: one lens, nothing to change to */
+      if (!ch->drv->dvp_out) {
+        fprintf(stderr, "libxmv200: sensor %d: a %s cannot give its input to "
+                "another lens\n", c, ch->drv->name);
         b->no_alt |= 1u << c;
-      else if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0))
+      } else if (ch->drv->probe && !ch->drv->probe(alt.bus, alt.addr)) {
+        b->no_alt |= 1u << c;
+      } else if (ch->drv->dvp_out(&alt, 0)) {
         fprintf(stderr, "libxmv200: sensor %d: the other %s at %d-%02x "
                 "cannot be silenced\n", c, ch->drv->name, alt.bus, alt.addr);
+      }
     }
 
     struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
@@ -1280,7 +1294,14 @@ static void close_fd(int *fd) {
   *fd = -1;
 }
 
-void xmv200_layout_stop(void) {
+/* one lens switch at a time, and none beside a stop or an orientation */
+static pthread_mutex_t lens_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void xmv200_lens_lock(void) { pthread_mutex_lock(&lens_lock); }
+
+void xmv200_lens_unlock(void) { pthread_mutex_unlock(&lens_lock); }
+
+static void layout_stop(void) {
   xmv200_isp_stop();
   if (!run.started) {
     sensor_clocks_off();
@@ -1327,6 +1348,12 @@ void xmv200_layout_stop(void) {
   sensor_clocks_off();
 }
 
+void xmv200_layout_stop(void) {
+  xmv200_lens_lock();
+  layout_stop();
+  xmv200_lens_unlock();
+}
+
 int xmv200_sensor_active(int c) {
   if (!run.started || c < 0 || c >= run.n_sensors || !run.lens[c][1].addr)
     return -1;
@@ -1352,7 +1379,7 @@ static int lens_off(const struct xmv200_sns_drv *drv,
  * between two frames: none is cut, and the new lens begins with a whole one.
  * So changed, that board did 20 of 20.
  */
-int xmv200_sensor_switch(int c, int alt) {
+static int sensor_switch(int c, int alt) {
   const struct xmv200_isp_sensor *to, *from;
   const struct xmv200_sns_drv *drv;
   int r, tries = 0;
@@ -1407,6 +1434,13 @@ int xmv200_sensor_switch(int c, int alt) {
     fprintf(stderr, "libxmv200: sensor %d: the change to %d-%02x failed\n",
             c, to->bus, to->addr);
   return r ? -2 : 0;
+}
+
+int xmv200_sensor_switch(int c, int alt) {
+  xmv200_lens_lock();
+  int r = sensor_switch(c, alt);
+  xmv200_lens_unlock();
+  return r;
 }
 
 static struct xmv200_geom geom; /* the running layout's */

@@ -769,11 +769,10 @@ int xmv200_isp_wait_gap(uint32_t c) {
       return -1;
     usleep(1000);
   }
-  /* a slow shutter's frame is longer by its gap, its lines as fast */
-  const uint32_t whole = 1000 * xmv200_ae_slow() / fps;
+  /* the picture's part of a frame at the layout's rate; a slow shutter's
+   * frame is longer by its gap only */
   const uint32_t picture =
-      lines ? 1000 * cur_cfg.tuning->height * xmv200_ae_slow() / (fps * lines)
-            : whole;
+      lines ? 1000 * cur_cfg.tuning->height / (fps * lines) : 1000 / fps;
   const uint32_t at = begun_ms[c] + picture + 3;
 
   while ((int32_t)(at - now_ms()) > 0)
