@@ -469,13 +469,13 @@ Known boards (`xmv200_board_layout()`, or `xmv200-test layout <board>` for the t
 | `x6c-weq` | XM530V200 | two SC2336, spliced | 2304x2592, 640x720 |
 | `x2-wq2` | XM530V200 | one SC2336 | 1920x1080, 640x360 |
 | `x2-wq2-pair` | XM530V200 (XM550V200) | SC2336 on MIPI, SC2336 on DVP, two cameras | 1920x1080 and 640x360 per lens: the wide lens 0 and 1, the zoom lens 2 and 3 |
-| `x6-weq2` | XM530V200 | MIS2009 on MIPI (0x30), MIS2009 on DVP (0x31), two cameras | as `x2-wq2-pair` |
+| `x6-weq2` | XM530V200 | three MIS2009: the fixed lens on MIPI (bus 0, 0x30) and one of the moving head's two on DVP (bus 1, 0x30); the other (bus 0, 0x31) shares that input and is silenced. Two cameras | as `x2-wq2-pair` |
 | `x2-wq2-dual` | XM530V200 (XM550V200) | the same, spliced | 1920x2160, 640x720 |
 | `x6e-weq` | XM535D1 | two SC2336 on their own receivers, spliced | 1920x2160, 640x720 |
 | `x9-we2q` | XM535D2 | three SC2336 (bus 2 at 0x30/0x32 sharing a receiver, bus 0 at 0x30) | per camera n: 1920x1080 and 640x360 as streams 2n and 2n + 1 |
 | `x2w-wng` | XM535W1 | one SC1346 | 1280x720, 800x448 |
 | `x3-wq-b` | XM533 | one SC2337P | 2304x1296, 800x448 |
-| `auto` | any | the sensors found on bus 0: SmartSens at 0x30/0x32, the others at their drivers' addresses | one picture, or two of a kind spliced; plus 640 wide. Two SC2336 on an XM530V200 whose second drives the DVP input are `x2-wq2-pair`, two MIS2009 `x6-weq2` |
+| `auto` | any | the sensors found on bus 0: SmartSens at 0x30/0x32, the others at their drivers' addresses | one picture, or two of a kind spliced; plus 640 wide. Two SC2336 on an XM530V200 whose second drives the DVP input are `x2-wq2-pair`, MIS2009 `x6-weq2` (the DVP one looked for on bus 1 first) |
 
 How `auto` tells the X2-WQ2's DVP lens from a second MIPI one (`dvp_wired()` in `board.c`):
 - Taking it for MIPI hangs the board until it is powered off, so it asks with I2C and the pads alone.
