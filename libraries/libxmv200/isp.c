@@ -718,6 +718,21 @@ int xmv200_isp_flip_window(uint32_t c) {
   return vi_window(&w, cur_cfg.tuning) | chn_size(&w, cur_cfg.tuning);
 }
 
+void xmv200_isp_set_sensor(uint32_t c, const struct xmv200_isp_sensor *s) {
+  const struct xmv200_isp_chn *ch;
+  const struct xmv200_sns_drv *drv;
+
+  if (isp_fd < 0 || c >= (uint32_t)cur_cfg.n_chn)
+    return;
+  ch = &cur_cfg.chn[c];
+  drv = ch->drv ? ch->drv : cur_cfg.drv;
+  if (!drv)
+    return;
+  cur_cfg.sensor[c] = *s;
+  for (int i = 0; i < xmv200_sns_n_runs(drv, chn_mode(&cur_cfg, ch)); i++)
+    sns_run(&cur_cfg, ch, s, i);
+}
+
 const struct xmv200_isp_cfg *xmv200_isp_running(void) {
   return isp_fd < 0 ? NULL : &cur_cfg;
 }

@@ -98,6 +98,11 @@ struct xmv200_layout_sensor {
    * MIPI: its driver's DVP mode, beside a MIPI sensor whose tuning was
    * captured with it (the X2-WQ2's second lens) */
   int dvp;
+  /* another lens of the same model on the same DVP input (alt_addr 0:
+   * none), silent until xmv200_sensor_switch: one of them can send at a
+   * time. Its flip is its own: the lenses may be mounted differently. */
+  int alt_bus;
+  uint8_t alt_addr, alt_flip;
 };
 
 struct xmv200_layout_stream {
@@ -143,6 +148,18 @@ int xmv200_layout_start(const struct xmv200_layout *l,
  * stops a running one itself, so a new resolution or frame rate is another
  * start. */
 void xmv200_layout_stop(void);
+/* The running layout's sensor c changed for the other lens on its input
+ * (alt 1: the layout's alt_*; 0: its bus and addr), the pipeline and the
+ * other sensors running on: the one in use silenced, the other set up from
+ * its mode's registers, with the exposure and orientation in force. The
+ * channel has no picture meanwhile. Not to be called while a layout starts
+ * or stops, nor beside xmv200_image_set. 0, also when it is the one in use;
+ * -1 with nothing changed where the layout has no such lens or it does not
+ * answer; -2 when the sensors did not take it, and the channel may have no
+ * picture: call it again. */
+int xmv200_sensor_switch(int c, int alt);
+/* which lens sensor c is on, as above; -1 where there is no choice */
+int xmv200_sensor_active(int c);
 /* a known board's layout ("x6c-weq", ...), or "auto": the sensors found on
  * I2C, one picture each or two of a kind spliced, and a 640-wide stream */
 int xmv200_board_layout(const char *board, struct xmv200_layout *l);

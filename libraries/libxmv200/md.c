@@ -55,7 +55,6 @@ int xmv200_md_get(int sensor, struct xmv200_md_state *s) {
 }
 
 void xmv200_md_reset(void) { memset(md, 0, sizeof(md)); }
-
 static void compare(int c, const uint16_t *cur) {
   const uint16_t *old = md[c].prev;
   uint32_t sc = 0, so = 0, ratio, thr_min;
@@ -206,4 +205,11 @@ void xmv200_bd_sample(int c, const uint32_t *grid8) {
   if (what && !bd[c].seen)
     bd[c].seen = what;
   bd[c].prev = mean;
+}
+
+void xmv200_md_forget(int sensor) {
+  if (sensor < 0 || sensor >= MAX_SNS)
+    return;
+  md[sensor].have_prev = 0;
+  bd[sensor].skip = BD_SKIP; /* nor is the change a blinding */
 }

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "xmv200.h"
@@ -460,6 +461,114 @@ static int frames(const char *board, int n) {
   return got ? 0 : 1;
 }
 
+/* xmv200_sensor_switch on its own thread, as a streamer calls it while its
+ * frames go on: sensor c to its other lens and back, times over, 3 s apart */
+static struct {
+  int c, times, failed;
+  volatile int done;
+} sw;
+
+static uint64_t now_ms(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* the capture's counts, isp.ko's, on one line per channel */
+static void vicu(const char *when) {
+  FILE *f = fopen("/proc/umap/isp", "r");
+  char line[160];
+  int in = 0, v[2];
+
+  while (f && fgets(line, sizeof(line), f)) {
+    if (line[0] == '[')
+      in = !!strstr(line, "VICU_info");
+    else if (in && sscanf(line, "%d %d", &v[0], &v[1]) == 2)
+      printf("  %s vicu %s", when, line);
+  }
+  if (f)
+    fclose(f);
+}
+
+static void *switcher(void *p) {
+  for (int i = 0; i < sw.times; i++) {
+    uint64_t t0;
+    int r, to;
+
+    sleep(3);
+    to = !xmv200_sensor_active(sw.c);
+    vicu("before");
+    t0 = now_ms();
+    r = xmv200_sensor_switch(sw.c, to);
+    printf("switch %d: lens %d: %d, %d ms\n", i + 1, to, r,
+           (int)(now_ms() - t0));
+    sw.failed += r != 0;
+    sleep(1);
+    vicu("1 s after");
+  }
+  sleep(3);
+  vicu("end");
+  sw.done = 1;
+  return NULL;
+}
+
+/* each stream's frames, and its longest wait for one, over the switches */
+static int switches(const char *path, int c, int times) {
+  static char text[8192];
+  struct xmv200_board_info info;
+  struct xmv200_layout l;
+  uint64_t last[XMV200_MAX_STREAMS] = {0}, gap[XMV200_MAX_STREAMS] = {0};
+  int got[XMV200_MAX_STREAMS] = {0}, r = 0;
+  FILE *f = fopen(path, "r");
+  pthread_t t;
+
+  if (!f || !fread(text, 1, sizeof(text) - 1, f)) {
+    fprintf(stderr, "%s: cannot read\n", path);
+    return 1;
+  }
+  fclose(f);
+  if (xmv200_layout_parse(text, &l))
+    return 1;
+  if (xmv200_layout_start(&l, &info) || xmv200_sensor_active(c) < 0) {
+    fprintf(stderr, "%s: no start, or sensor %d has one lens\n", path, c);
+    xmv200_layout_free(&l);
+    xmv200_layout_stop();
+    return 1;
+  }
+  xmv200_layout_free(&l);
+  sw.c = c;
+  sw.times = times;
+  pthread_create(&t, NULL, switcher, NULL);
+  while (!sw.done) {
+    struct xmv200_frame fr;
+    uint64_t now;
+
+    if (xmv200_frame_get(&fr))
+      continue;
+    now = now_ms();
+    if (fr.chn < XMV200_MAX_STREAMS) {
+      if (last[fr.chn] && now - last[fr.chn] > gap[fr.chn])
+        gap[fr.chn] = now - last[fr.chn];
+      last[fr.chn] = now;
+      got[fr.chn]++;
+    }
+    xmv200_ae_frame(&fr);
+    xmv200_frame_release(&fr);
+  }
+  pthread_join(t, NULL);
+  for (int s = 0; s < info.n_streams; s++) {
+    /* a stream that stopped for good has its gap still open */
+    uint64_t open_ms = last[s] ? now_ms() - last[s] : 0;
+
+    printf("stream %d: %d frames, longest wait %d ms, last one %d ms ago\n",
+           s, got[s], (int)gap[s], (int)open_ms);
+    r |= !got[s] || open_ms > 1000;
+  }
+  xmv200_layout_stop();
+  return r || sw.failed;
+}
+
 int main(int argc, char **argv) {
   /* XMV200_TUNINGS=DIR: the sensor tunings' files (<family>.bin) from DIR
    * rather than /usr/share/xmv200 */
@@ -549,6 +658,8 @@ int main(int argc, char **argv) {
   }
   if (argc > 2 && !strcmp(argv[1], "frames"))
     return frames(argv[2], argc > 3 ? atoi(argv[3]) : 10);
+  if (argc > 3 && !strcmp(argv[1], "switch"))
+    return switches(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 4);
   if (argc > 2 && !strcmp(argv[1], "layout")) {
     /* a board's layout as text, to start a layout file from */
     struct xmv200_layout l;
@@ -562,7 +673,8 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr,
           "usage: %s probe | modes [chip] | run <board|layout file> [frames [osd]] | "
-          "layout <board> | frames <board> [n]"
+          "layout <board> | frames <board> [n] | "
+          "switch <layout file> <sensor> [times]"
           " | replay | encode [n]\n",
           argv[0]);
   return 1;

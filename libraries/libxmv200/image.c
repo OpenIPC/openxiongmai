@@ -202,6 +202,12 @@ static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,
   return r | xmv200_isp_flip_window(c);
 }
 
+int xmv200_image_reflip(uint32_t c) {
+  const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
+
+  return cfg && c < (uint32_t)cfg->n_chn ? set_flip(cfg, c, &cur) : -1;
+}
+
 int xmv200_image_set(const struct xmv200_image *im) {
   const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
   int r = 0, flip_r = 0;

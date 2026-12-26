@@ -1023,6 +1023,12 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     }
     /* a DVP sensor: its driver's DVP mode, after the loop (the tuning is
      * the MIPI sensor's) */
+    if (ls->alt_addr && (!ls->dvp || (ls->alt_bus == ls->bus &&
+                                      ls->alt_addr == ls->addr))) {
+      fprintf(stderr, "libxmv200: sensor %d: alt_addr is for another lens "
+              "on its DVP input\n", c);
+      return -1;
+    }
     if (ls->dvp) {
       dvp_model[c] = sn->name;
       b->isp.sensor[c] =
@@ -1194,6 +1200,18 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     /* one that will not go quiet (dvp_quiet says which) can stall this
      * lens, no more: the start goes on, for the MIPI one's picture */
     dvp_quiet(ch->drv, l->sensor, l->n_sensors);
+    /* the other lens on this input: silent before this one is set up, as
+     * both send from power-up and the channel stalls on the two */
+    if (l->sensor[c].alt_addr) {
+      const struct xmv200_sns_dev alt = {l->sensor[c].alt_bus,
+                                         l->sensor[c].alt_addr, c};
+
+      if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0)) {
+        fprintf(stderr, "libxmv200: sensor %d: the other %s at %d-%02x "
+                "cannot be silenced\n", c, ch->drv->name, alt.bus, alt.addr);
+        return -1;
+      }
+    }
 
     struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
                                 c};
@@ -1243,6 +1261,10 @@ static struct {
   int sensor_standby; /* SmartSens: their stream off */
   /* the others whose driver has dvp_out: their stream and outputs off */
   const struct xmv200_sns_drv *drv[XMV200_MAX_SENSORS];
+  /* a channel's two lenses (xmv200_sensor_switch), the second's address 0
+   * where there is one; which it is on, and that lens not set up whole */
+  struct xmv200_isp_sensor lens[XMV200_MAX_SENSORS][2];
+  int on_alt[XMV200_MAX_SENSORS], half[XMV200_MAX_SENSORS];
 } run = {.fd_vpss = -1, .fd_sys = -1, .fd_venc = -1, .fd_rgn = -1,
          .fd_hevc = -1, .fd_vb = -1, .fd_vi = -1};
 
@@ -1299,6 +1321,55 @@ void xmv200_layout_stop(void) {
   sensor_clocks_off();
 }
 
+int xmv200_sensor_active(int c) {
+  if (!run.started || c < 0 || c >= run.n_sensors || !run.lens[c][1].addr)
+    return -1;
+  return run.on_alt[c];
+}
+
+int xmv200_sensor_switch(int c, int alt) {
+  const struct xmv200_isp_sensor *to, *from;
+  const struct xmv200_sns_drv *drv;
+  int r = 0;
+
+  alt = !!alt;
+  if (xmv200_sensor_active(c) < 0)
+    return -1;
+  if (run.on_alt[c] == alt && !run.half[c])
+    return 0;
+  drv = run.drv[c];
+  to = &run.lens[c][alt];
+  from = &run.lens[c][!alt];
+  const struct xmv200_sns_dev on = {to->bus, to->addr, c};
+  const struct xmv200_sns_dev off = {from->bus, from->addr, c};
+
+  xmv200_ae_hold(c);
+  /* silent already, so this only asks whether it answers. On a retry it is
+   * the lens in use, half set up, and is set up again below. */
+  if (drv->dvp_out(&on, 0) && !run.half[c]) {
+    xmv200_ae_resume(c, from->bus, from->addr);
+    fprintf(stderr, "libxmv200: sensor %d: no %s answers at %d-%02x\n", c,
+            drv->name, to->bus, to->addr);
+    return -1;
+  }
+  /* never the two at once */
+  r = drv->dvp_out(&off, 0);
+  if (!r) {
+    xmv200_isp_set_sensor(c, to);
+    r = drv->dvp_out(&on, 1);
+    r |= xmv200_image_reflip(c);
+  }
+  run.sensor[c] = *to;
+  run.on_alt[c] = alt;
+  run.half[c] = !!r;
+  xmv200_md_forget(c);
+  xmv200_ae_resume(c, to->bus, to->addr);
+  if (r)
+    fprintf(stderr, "libxmv200: sensor %d: the change to %d-%02x failed\n",
+            c, to->bus, to->addr);
+  return r ? -2 : 0;
+}
+
 static struct xmv200_geom geom; /* the running layout's */
 
 int xmv200_layout_geom(struct xmv200_geom *g) {
@@ -1352,8 +1423,12 @@ static int layout_start(const struct xmv200_layout *l,
                           .n_sensors = n,
                           .sensor_standby = !(b->isp.drv && b->isp.drv->probe)};
   memcpy(run.sensor, b->isp.sensor, sizeof(run.sensor));
-  for (int c = 0; c < n; c++)
+  for (int c = 0; c < n; c++) {
     run.drv[c] = b->isp.chn[c].drv ? b->isp.chn[c].drv : b->isp.drv;
+    run.lens[c][0] = b->isp.sensor[c];
+    run.lens[c][1] = (struct xmv200_isp_sensor){
+        l->sensor[c].alt_bus, l->sensor[c].alt_addr, l->sensor[c].alt_flip};
+  }
   if ((no_vpss ? fd_vi : fd_vpss) < 0 || fd_sys < 0 || fd_venc < 0 ||
       fd_hevc < 0)
     return -1;
