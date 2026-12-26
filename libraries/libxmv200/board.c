@@ -75,6 +75,7 @@ struct board {
     uint32_t groups; /* mask */
   } stream[XMV200_MAX_STREAMS];
   uint32_t fps;
+  uint32_t no_alt; /* the channels whose other lens (alt_addr) is not there */
 };
 
 /* the boards there are layouts for */
@@ -157,8 +158,8 @@ static const struct {
         /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): three MIS2009, the
          * fixed lens on two MIPI lanes and the moving head's two on the one
          * DVP input, at 0-31 and 1-30. One of those can send at a time:
-         * this is the one at 1-30, mounted turned, and the start silences
-         * the other (dvp_quiet). Two cameras, as x2-wq2-pair. What "auto"
+         * this is the one at 1-30, mounted turned; the start silences the
+         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two cameras, as x2-wq2-pair. What "auto"
          * gives for it. As a custom layout, with the other lens silenced by
          * hand, it ran on the board, both pictures the right way up. */
         "x6-weq2",
@@ -946,8 +947,10 @@ static int auto_layout(struct xmv200_layout *l) {
      * not turned */
     if (drv && drv->dvp_out) {
       l->sensor[1].addr = found.addr;
-      if (!found.bus)
+      if (!found.bus) { /* and it is the other lens itself */
         l->sensor[1].bus = l->sensor[1].flip = 0;
+        l->sensor[1].alt_addr = 0;
+      }
     }
     fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",
             chip ? chip : "?", model, model);
@@ -1208,7 +1211,10 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
       const struct xmv200_sns_dev alt = {l->sensor[c].alt_bus,
                                          l->sensor[c].alt_addr, c};
 
-      if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0))
+      /* a board without it: one lens, nothing to change to */
+      if (ch->drv->probe && !ch->drv->probe(alt.bus, alt.addr))
+        b->no_alt |= 1u << c;
+      else if (!ch->drv->dvp_out || ch->drv->dvp_out(&alt, 0))
         fprintf(stderr, "libxmv200: sensor %d: the other %s at %d-%02x "
                 "cannot be silenced\n", c, ch->drv->name, alt.bus, alt.addr);
     }
@@ -1344,6 +1350,7 @@ static int lens_off(const struct xmv200_sns_drv *drv,
  * (OpenIPC/majestic#496). So the new lens is set up whole with its outputs
  * off, the other's picture going on, and they change places in the gap
  * between two frames: none is cut, and the new lens begins with a whole one.
+ * So changed, that board did 20 of 20.
  */
 int xmv200_sensor_switch(int c, int alt) {
   const struct xmv200_isp_sensor *to, *from;
@@ -1458,8 +1465,9 @@ static int layout_start(const struct xmv200_layout *l,
   for (int c = 0; c < n; c++) {
     run.drv[c] = b->isp.chn[c].drv ? b->isp.chn[c].drv : b->isp.drv;
     run.lens[c][0] = b->isp.sensor[c];
-    run.lens[c][1] = (struct xmv200_isp_sensor){
-        l->sensor[c].alt_bus, l->sensor[c].alt_addr, l->sensor[c].alt_flip};
+    if (!(b->no_alt >> c & 1))
+      run.lens[c][1] = (struct xmv200_isp_sensor){
+          l->sensor[c].alt_bus, l->sensor[c].alt_addr, l->sensor[c].alt_flip};
   }
   if ((no_vpss ? fd_vi : fd_vpss) < 0 || fd_sys < 0 || fd_venc < 0 ||
       fd_hevc < 0)
