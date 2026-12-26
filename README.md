@@ -471,7 +471,7 @@ Known boards (`xmv200_board_layout()`, or `xmv200-test layout <board>` for the t
 | `x2-wq2-pair` | XM530V200 (XM550V200) | SC2336 on MIPI, SC2336 on DVP, two cameras | 1920x1080 and 640x360 per lens: the wide lens 0 and 1, the zoom lens 2 and 3 |
 | `x6-weq2` | XM530V200 | MIS2009 on MIPI (0x30), MIS2009 on DVP (0x31), two cameras | as `x2-wq2-pair` |
 | `x2-wq2-dual` | XM530V200 (XM550V200) | the same, spliced | 1920x2160, 640x720 |
-| `x6e-weq` | XM535D1 | two SC2336 on their own receivers, spliced | 1920x2160, 640x720 |
+| `x6e-weq` | XM535D1 | two SC2336 or SC2331 (probed) on their own receivers, spliced | 1920x2160, 640x720 |
 | `x9-we2q` | XM535D2 | three SC2336 (bus 2 at 0x30/0x32 sharing a receiver, bus 0 at 0x30) | per camera n: 1920x1080 and 640x360 as streams 2n and 2n + 1 |
 | `x2w-wng` | XM535W1 | one SC1346 | 1280x720, 800x448 |
 | `x3-wq-b` | XM533 | one SC2337P | 2304x1296, 800x448 |
