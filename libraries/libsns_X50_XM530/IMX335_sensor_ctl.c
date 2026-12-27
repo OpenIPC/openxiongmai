@@ -7,8 +7,8 @@ extern void SysDelay_ms(XM_S32 ms);
 static const XM_U16 gau16SnsInit_IMX335[][2] = {
     // ExtClk: 24M   2616*1964 4000*2475
     // MIPI Data Rate£º891Mbps/Lane£»
-    {0x3000, 0x00}, // STANDBY
-    {0x3002, 0x00}, // XMSTA
+    {0x3000, 0x01}, // STANDBY
+    {0x3002, 0x01}, // XMSTA
     {0x3004, 0x00}, // RESTART
     {0x300C, 0x3b}, // BCWAIT_TIME
     {0x300D, 0x2a}, // CPWAIT_TIME
@@ -217,10 +217,9 @@ static const XM_U16 gau16SnsInit_IMX335[][2] = {
 void sensor_init_IMX335(void) {
   XM_U16 u16Num, u16i;
   u16Num = sizeof(gau16SnsInit_IMX335) / sizeof(gau16SnsInit_IMX335[0]);
-  sensor_write_register(
-      (XM_U32)gau16SnsInit_IMX335[0][0],
-      (XM_U32)gau16SnsInit_IMX335[0][1]); // reset all registers
-  for (u16i = 1; u16i < u16Num; u16i++) {
+  /* The datasheet allows the clock, PLL and MIPI registers to change only in
+   * standby, so the table starts by entering it, with the master stopped. */
+  for (u16i = 0; u16i < u16Num; u16i++) {
     sensor_write_register((XM_U32)gau16SnsInit_IMX335[u16i][0],
                           (XM_U32)gau16SnsInit_IMX335[u16i][1]);
   }
