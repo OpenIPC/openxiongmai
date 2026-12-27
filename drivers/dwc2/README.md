@@ -8,6 +8,7 @@ The vendor `dwc2.ko` is mainline Linux's DWC2 driver (`drivers/usb/dwc2`, core a
 - **TT bookkeeping:** 3.10's `struct usb_tt` has no `hcpriv`, so `hcd.c` keeps its `dwc2_tt`s in its own list.
 - **URB giveback:** 3.10 has no `HCD_BH`, and 4.19's `dwc2_host_complete()` gives URBs back with `hsotg->lock` held. As in the vendor module, completed URBs go to a list and a tasklet gives them back without the lock.
 - **The vendor's `dma_desc` parameter:** `dma_desc=1` turns on descriptor DMA in host mode (`dma_desc_enable`). It is off by default, as in `dwc2.ko`.
+- **No HNP or SRP:** 4.19 turns both on when `GHWCFG2` offers them, as it does on the XM530V200 and XM535D1 (0x228EA150). The vendor `dwc2.ko`s of the XM530V200, XM535s and XM232 leave them off whatever it says, and so does this driver (`GUSBCFG` 0x2000140F, not 0x2000170F). See `drivers/xm_v200_usb0` for why it matters.
 
 Build with `make KDIR=...`. `-DCONFIG_USB_DWC2_HOST` is set in the Makefile.
 

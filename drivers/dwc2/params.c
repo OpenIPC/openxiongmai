@@ -290,7 +290,12 @@ static void dwc2_set_default_params(struct dwc2_hsotg *hsotg)
 	struct dwc2_core_params *p = &hsotg->params;
 	bool dma_capable = !(hw->arch == GHWCFG2_SLAVE_ONLY_ARCH);
 
-	dwc2_set_param_otg_cap(hsotg);
+	/*
+	 * As XM's dwc2.ko: no HNP or SRP, though GHWCFG2 offers both. This
+	 * driver is host-only, and these PHYs never report VBUS valid
+	 * (OpenIPC/firmware#3377).
+	 */
+	p->otg_cap = DWC2_CAP_PARAM_NO_HNP_SRP_CAPABLE;
 	dwc2_set_param_phy_type(hsotg);
 	dwc2_set_param_speed(hsotg);
 	dwc2_set_param_phy_utmi_width(hsotg);

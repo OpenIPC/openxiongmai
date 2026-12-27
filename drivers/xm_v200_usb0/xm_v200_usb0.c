@@ -77,6 +77,35 @@ static struct platform_device xm_usb0_dev = {
 	},
 };
 
+#ifndef USB0_XM232
+/*
+ * A controller's VBUS-valid override (GOTGCTL bits 2 and 3). On the
+ * NBD88X09S-KL (XM8536D), the XM8536E (NBD88X16S-KL-V3, this module's
+ * XM8521DV200 build) and the X6E-WEQ (XM535D1, OpenIPC/firmware#3377) the
+ * UTMI PHY never reports VBUS valid, so 100 ms after a port is powered
+ * the core drops the power itself and latches "overcurrent changed", with
+ * or without a device; nothing enumerates (on the XM8536E both ports end
+ * unpowered, HPRT0's power bit clear). dwc2's core reset at probe keeps
+ * these bits. No XM232 board has been checked for it.
+ */
+#define GOTGCTL			0x000
+#define GOTGCTL_VBVALOEN	BIT(2)
+#define GOTGCTL_VBVALOVAL	BIT(3)
+
+static int vbus_valid(u32 ctrl_base)
+{
+	void __iomem *ctrl;
+
+	ctrl = ioremap(ctrl_base, 0x1000);
+	if (!ctrl)
+		return -ENOMEM;
+	writel(readl(ctrl + GOTGCTL) | GOTGCTL_VBVALOEN | GOTGCTL_VBVALOVAL,
+	       ctrl + GOTGCTL);
+	iounmap(ctrl);
+	return 0;
+}
+#endif
+
 #if defined(USB0_XM8521DV200) || defined(USB0_XM8520D)
 #ifdef USB0_XM8520D
 #define DWC2_IRQ1 91
@@ -161,32 +190,6 @@ static int dvr_phy(u32 phy, u32 ctrl_base)
 }
 #endif
 
-/*
- * A controller's VBUS-valid override (GOTGCTL bits 2 and 3). On the
- * NBD88X09S-KL (XM8536D) and on the XM8536E (NBD88X16S-KL-V3, this
- * module's XM8521DV200 build) the UTMI PHY never reports VBUS valid, so
- * 100 ms after a port is powered the core drops the power itself and
- * latches "overcurrent changed", with or without a device; nothing
- * enumerates (on the XM8536E both ports end unpowered, HPRT0's power bit
- * clear). dwc2's core reset at probe keeps these bits.
- */
-#define GOTGCTL			0x000
-#define GOTGCTL_VBVALOEN	BIT(2)
-#define GOTGCTL_VBVALOVAL	BIT(3)
-
-static int dvr_vbus_valid(u32 ctrl_base)
-{
-	void __iomem *ctrl;
-
-	ctrl = ioremap(ctrl_base, 0x1000);
-	if (!ctrl)
-		return -ENOMEM;
-	writel(readl(ctrl + GOTGCTL) | GOTGCTL_VBVALOEN | GOTGCTL_VBVALOVAL,
-	       ctrl + GOTGCTL);
-	iounmap(ctrl);
-	return 0;
-}
-
 static int __init xm_usb0_load(void)
 {
 	int ret;
@@ -196,17 +199,17 @@ static int __init xm_usb0_load(void)
 	if (!ret)
 		ret = dvr_phy(0x140);
 	if (!ret)
-		ret = dvr_vbus_valid(0x50300000);
+		ret = vbus_valid(0x50300000);
 	if (!ret)
-		ret = dvr_vbus_valid(0x50400000);
+		ret = vbus_valid(0x50400000);
 #else
 	ret = dvr_phy(0x108, 0x100e0000);
 	if (!ret)
 		ret = dvr_phy(0x10c, 0x100e1000);
 	if (!ret)
-		ret = dvr_vbus_valid(0x50300000);
+		ret = vbus_valid(0x50300000);
 	if (!ret)
-		ret = dvr_vbus_valid(0x50400000);
+		ret = vbus_valid(0x50400000);
 #endif
 	if (ret)
 		return ret;
@@ -230,6 +233,9 @@ static int __init xm_usb0_load(void)
 	void __iomem *sys;
 #ifndef USB0_XM535
 	void __iomem *ctrl;
+#endif
+#ifndef USB0_XM232
+	int ret;
 #endif
 
 	sys = ioremap(SYS_BASE, 0x1000);
@@ -276,6 +282,11 @@ static int __init xm_usb0_load(void)
 #endif
 #endif
 
+#ifndef USB0_XM232
+	ret = vbus_valid(DWC2_BASE);
+	if (ret)
+		return ret;
+#endif
 	return platform_device_register(&xm_usb0_dev);
 }
 
