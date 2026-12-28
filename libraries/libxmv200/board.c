@@ -993,8 +993,8 @@ static int auto_layout(struct xmv200_layout *l) {
       l->sensor[c].phy = c; /* XM535D1, XM232: a receiver each */
     else
       l->sensor[c].mipi = c;
-    /* the second lens is mounted turned (X6C-WEQ, X6E-WEQ); no XM232 board
-     * with two is known */
+    /* the second lens is mounted turned (X6C-WEQ, X6E-WEQ), but not on the
+     * XM232's X6S-WEQ-H */
     if (!cp->vi_mu)
       l->sensor[c].flip = 0x66;
   }
