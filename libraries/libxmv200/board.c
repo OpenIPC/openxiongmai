@@ -1714,8 +1714,12 @@ static int layout_start(const struct xmv200_layout *l,
     if (first && mdl->mipi_in) {
       uint32_t v = 0;
 
-      xmv200_reg_read(mdl->mipi_in, &v);
-      xmv200_reg_write(mdl->mipi_in, v | (ch->phy ? 0x38 : 0x07));
+      if (xmv200_reg_read(mdl->mipi_in, &v) ||
+          xmv200_reg_write(mdl->mipi_in, v | (ch->phy ? 0x38 : 0x07))) {
+        fprintf(stderr, "libxmv200: MIPI inputs (0x%x) not set\n",
+                mdl->mipi_in);
+        return -1;
+      }
     }
     for (int i = 0; first && i < b->isp.tuning->n_mipi; i++)
       xmv200_reg_write(b->isp.tuning->mipi[i].addr +
