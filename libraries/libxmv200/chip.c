@@ -198,15 +198,17 @@ const struct xmv200_chip *xmv200_chip_of(const struct xmv200_sns_tuning *t) {
 static const struct xmv200_model models[] = {
     {"xm530v200", "xm530v200", NULL, 0, 0, NULL, 0},
     {"xm533", "xm533", NULL, 0, 0, NULL, 0},
-    /* 0 after a boot, and no frames from either receiver until it is set
-     * (X6E-WEQ); the D2 and W1 not checked */
+    /* mipi_in: 0 after a boot, and no frames from either receiver until it
+     * is set (seen on an X6E-WEQ, a D1; the D2's and W1's daemons write it
+     * the same way) */
     {"xm535d1", "xm535", NULL, 0, 0, xm535_mclk_pads, N(xm535_mclk_pads),
      .mipi_in = 0x10020d8c},
     /* its libsns has its own tables for some of the D1's modes, and its
      * product (X9-WE2Q) runs its sensors frame-synced on two lanes */
     {"xm535d2", "xm535", "xm535d2", 1, 2, xm535d2_mclk_pads,
-     N(xm535d2_mclk_pads)},
-    {"xm535w1", "xm535w1", NULL, 0, 0, xm535_mclk_pads, N(xm535_mclk_pads)},
+     N(xm535d2_mclk_pads), .mipi_in = 0x10020d8c},
+    {"xm535w1", "xm535w1", NULL, 0, 0, xm535_mclk_pads, N(xm535_mclk_pads),
+     .mipi_in = 0x10020d8c},
     {"xm232", "xm232", NULL, 0, 0, NULL, 0},
 };
 
