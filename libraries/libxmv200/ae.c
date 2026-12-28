@@ -129,12 +129,28 @@ static void open_devs(void) {
     mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
 }
 
+/* The XM535's daemon with the vendor's app on two SC2331 (X6E-WEQ): it
+ * meters the brighter part of the picture, and wants it darker as the gain
+ * goes up. Read from its AE context while it ran, at gains of 1x to 8.6x and
+ * above 100x (38); not a table of its files. */
+static const uint8_t target35_sc2331[16] = {52, 51, 49, 45, 38, 38, 38, 38,
+                                            38, 38, 38, 38, 38, 38, 38, 38};
+static const uint8_t *target_by_gain; /* or NULL: par.target */
+
 /* the AE context's parameters in the tuning's page, where it is the
  * XM530V200's and they make sense */
 static void params(const struct xmv200_sns_tuning *t) {
   const uint8_t *a = t->page + AE_CTX;
 
   par = ae_default;
+  target_by_gain = NULL;
+  if (t->chip && !strcmp(t->chip, "xm535") && drv &&
+      !strcmp(drv->name, "SC2331")) {
+    target_by_gain = target35_sc2331;
+    par.mode = 1;
+    par.bias = 36;
+    return;
+  }
   if (!t->chip || strcmp(t->chip, "xm530v200") ||
       t->page_size < AE_CTX + 0xa0 + 49)
     return;
@@ -414,6 +430,9 @@ static void ae_stats_step(struct ae_state *a, int luma) {
   uint32_t t = par.target, l = luma ? luma : 1, ratio;
   uint32_t speed = par.speed ? par.speed : 1;
 
+  if (target_by_gain && a->lines)
+    t = xmv200_by_gain(target_by_gain,
+                       (uint32_t)(base * 100 / a->lines >> 8));
   a->luma = luma;
   if ((uint32_t)abs((int)l - (int)t) > par.tolerance) {
     ratio = l < t ? (t << 8) / l : (l << 8) / t;

@@ -54,6 +54,7 @@
 #define TONE_BPU_STAT 0x4973
 #define TONE_VPSS_STAT 0x49d7
 #define TONE_STAT_MAX 3854
+#define ISP_SATURATION 0x49ea
 #define WORDS (XMV200_IMG_MAX / 4)
 
 static struct {
@@ -480,6 +481,8 @@ static const struct field luma35[] = {
 #define LUMA35_UP 0x1249
 #define TONE35_BPU 0xc88
 #define TONE35_VPSS 0xcec
+#define GAMMA35 0xacc
+#define SATURATION35 0xa88 /* 0x49ea: 0..100, 512 = 100 */
 
 /* 0x496b on the XM535, the raw picture's noise reduction in the BPU: not in
  * the context but built into the daemon by sensor. The block it starts
@@ -498,6 +501,7 @@ static const uint8_t bpu35_sc2331[][16] = {
 };
 
 static uint32_t strength35[CHN][2]; /* the tone mapping's, + 1 */
+static uint32_t saturation35[CHN];   /* the last sent, + 1 */
 
 static void put(const uint8_t *c, struct step s, uint32_t *w,
                 const struct field *f, int n) {
@@ -569,6 +573,39 @@ static void bpu35(uint32_t chn, struct step s) {
   send(chn, 5, BPU_6B, w, n);
 }
 
+/* the gamma's two ends at strengths 0 and 100, the XM535's daemon's; the
+ * block's last 24 points stay the program's */
+static const uint16_t gamma35_0[104] = {
+    0, 8, 16, 24, 32, 48, 64, 76, 87, 110, 134, 159, 185, 210, 234, 259,
+    283, 308, 332, 355, 400, 441, 482, 521, 559, 596, 631, 666, 700, 733,
+    766, 799, 831, 863, 895, 957, 1015, 1069, 1117, 1160, 1197, 1232, 1265,
+    1296, 1325, 1353, 1379, 1405, 1429, 1453, 1477, 1501, 1525, 1549, 1574,
+    1600, 1650, 1699, 1747, 1794, 1842, 1892, 1944, 2000, 2060, 2126, 2196,
+    2268, 2341, 2413, 2483, 2550, 2614, 2679, 2743, 2808, 2873, 2936, 2999,
+    3062, 3122, 3182, 3240, 3296, 3351, 3403, 3452, 3500, 3545, 3589, 3633,
+    3676, 3718, 3758, 3798, 3836, 3873, 3909, 3944, 3977, 4009, 4039, 4068,
+    4095};
+static const uint16_t gamma35_100[104] = {
+    0, 8, 16, 25, 34, 52, 70, 83, 95, 120, 148, 179, 210, 240, 268, 296,
+    323, 350, 377, 402, 450, 493, 533, 571, 608, 644, 679, 714, 750, 786,
+    822, 858, 894, 930, 965, 1036, 1105, 1172, 1237, 1300, 1360, 1419, 1477,
+    1535, 1591, 1646, 1701, 1754, 1807, 1858, 1909, 1959, 2008, 2056, 2103,
+    2150, 2240, 2328, 2413, 2496, 2576, 2653, 2728, 2800, 2870, 2939, 3007,
+    3072, 3134, 3194, 3249, 3300, 3348, 3395, 3442, 3488, 3533, 3576, 3619,
+    3659, 3698, 3734, 3769, 3801, 3830, 3856, 3879, 3900, 3918, 3936, 3954,
+    3971, 3988, 4004, 4020, 4034, 4047, 4059, 4069, 4078, 4085, 4090, 4093,
+    4095};
+
+static uint32_t make_gamma35(const uint8_t *c, struct step s, uint32_t *w) {
+  uint32_t v = tb(c, u32at(c, GAMMA35 + 4) == 1, GAMMA35 + 10, GAMMA35 + 11,
+                  s) + u8at(c, GAMMA35 + 8);
+
+  v = v > 50 ? min_u(v - 50, 100) : 0;
+  for (int i = 0; i < 104; i++)
+    w[2 + i] = (gamma35_0[i] * (100 - v) + gamma35_100[i] * v) / 100;
+  return 130;
+}
+
 /* a block by its fields; off if at 1x they do not give the program's own */
 static void by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first,
                       struct step s, int k, uint32_t cmd, uint32_t need,
@@ -595,6 +632,22 @@ static void by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first,
   send(chn, k, cmd, w, n);
 }
 
+/* the colours weaker with the gain; the tunings hold the value for 1x */
+static void saturate35(uint32_t chn, const uint8_t *c, struct step s) {
+  const uint8_t *t = c + SATURATION35;
+  uint32_t w[2] = {chn,
+                   lerp(t[s.i0] * 512 / 100, t[s.i1] * 512 / 100, s.f)};
+
+  if (saturation35[chn] != w[1] + 1 && xmv200_isp_cmd(ISP_SATURATION, w) >= 0)
+    saturation35[chn] = w[1] + 1;
+}
+
+uint32_t xmv200_by_gain(const uint8_t t[16], uint32_t gain) {
+  struct step s = step_of(gain);
+
+  return lerp(t[s.i0], t[s.i1], s.f);
+}
+
 void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
                               const uint8_t *first, const char *sensor,
                               uint32_t gain) {
@@ -607,8 +660,12 @@ void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
   by_gain35(chn, isp, first, s, 2, NR_3D, 94, make_temporal35);
   by_gain35(chn, isp, first, s, 3, SHARPEN, 23, make_sharpen35);
   by_gain35(chn, isp, first, s, 4, LUMA_NR, 40, make_luma35);
+  if (u32at(isp, GAMMA35) && u32at(isp, GAMMA35 + 4) != 2 &&
+      !u8at(isp, GAMMA35 + 9))
+    by_gain35(chn, isp, first, s, 7, GAMMA, 130, make_gamma35);
   if (sensor && !strcmp(sensor, "SC2331"))
     bpu35(chn, s);
+  saturate35(chn, isp, s);
   for (int i = 0; i < 2; i++) {
     uint32_t o = i ? TONE35_VPSS : TONE35_BPU;
 
@@ -643,4 +700,5 @@ void xmv200_nr_levels(uint32_t chn) {
 void xmv200_nr_reset(void) {
   memset(sent, 0, sizeof(sent));
   memset(strength35, 0, sizeof(strength35));
+  memset(saturation35, 0, sizeof(saturation35));
 }
