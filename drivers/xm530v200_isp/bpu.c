@@ -39,6 +39,7 @@
 #define AF_STAT 0x9c /* {chn, 34 registers} */
 
 static u8 held;      /* the parameters waited for (CM_IW_WAIT) and set */
+static bool bpu_ran; /* since the reset */
 static u32 irq_cnt;  /* BPU frames, for the frame rate in 0x488 */
 static u32 af_attr[N_CHN][AF_ATTR / 4];
 static u32 af_stat[N_CHN][AF_STAT / 4];
@@ -72,6 +73,7 @@ void bpu_reset(void)
 	isp_write_reg(0x3202b068, 0);
 	irq_cnt = 0;
 	held = 0;
+	bpu_ran = false;
 }
 
 static const u32 bpu_defaults[][2] = {
@@ -118,6 +120,7 @@ int bpu_init(void)
 {
 	int i;
 
+	bpu_ran = false;
 	C32(CM_VB_OUT) = 0;
 	memset(CP(CM_GRP(0)), 0, CM_IW_WAIT - CM_GRP(0));
 	memset(af_attr, 0, sizeof(af_attr));
@@ -689,6 +692,22 @@ static void bpu_vb_done(u32 chn, void *vb, int list)
 }
 
 /*
+ * The first run after a reset writes past the end of its output: on the
+ * IPG-X6-WEQ2 (1930 columns in, 1920 out) six chroma lines past a 1920x1080
+ * picture, over the next buffer. Later runs don't. So that run stores
+ * nothing, and its buffer goes back to the pool. Returns whether this is it.
+ */
+static bool bpu_first_run(u8 *b)
+{
+	bool first = !bpu_ran;
+
+	bpu_ran = true;
+	if (first)
+		W32(b, 0x878) = 0;
+	return first;
+}
+
+/*
  * The memory saver: chn (0..2) has stored a frame, or 0xff the BPU is
  * done with cur. Starts the BPU on the next pending channel, if idle.
  */
@@ -781,6 +800,9 @@ int bpu_offline_deal(u32 chn, u32 cur)
 		W32(b, 0x878) = 0;
 	}
 	bpu_set_in(k, b, ib);
+	/* the interrupt drops it as one of the first frames */
+	if (bpu_first_run(b) && !C32(CM_VB_HOLD(k != 0)))
+		C32(CM_VB_HOLD(k != 0)) = 1;
 	spin_lock_irqsave(&bpu_irq_lock, f2);
 	old = (void *)C32(CM_VB_OUT);
 	if (old) { /* the BPU never finished the last one */
@@ -994,6 +1016,7 @@ static void bpu_from_ib(void)
 	void *ib = NULL, *vb = NULL;
 	u32 c, g, wh, w, h, s;
 	u64 t0, t1;
+	bool first;
 	u8 *b;
 	long r;
 
@@ -1042,6 +1065,7 @@ static void bpu_from_ib(void)
 		W32(b, 0x878) = 0;
 	}
 	bpu_set_in(c, b, ib);
+	first = bpu_first_run(b);
 	bpu_update_regs(c, 1, 0, b);
 	clk_get_pts(&t0);
 	C32(CM_BPU_RUN) |= 1 << c;
@@ -1059,7 +1083,7 @@ static void bpu_from_ib(void)
 		bpu_post_deal(c, 1, 0);
 		PTS(s + 0x38) = elapsed(t1, t0);
 		if (vb)
-			bpu_vb_done(c, vb, -1);
+			bpu_vb_done(c, vb, first ? 0 : -1);
 	}
 	mutex_unlock(&grp_lock[c]);
 put:
