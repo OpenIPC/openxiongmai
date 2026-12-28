@@ -11,6 +11,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -78,6 +79,7 @@ struct board {
     uint32_t groups; /* mask */
   } stream[XMV200_MAX_STREAMS];
   uint32_t fps;
+  uint32_t no_alt; /* the channels whose other lens (alt_addr) is not there */
 };
 
 /* the boards there are layouts for */
@@ -157,16 +159,20 @@ static const struct {
          .fps = 12},
     },
     {
-        /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): an MIS2009 on two
-         * MIPI lanes and one on DVP, at 0x31, as its vendor ISP sets them
-         * up (firmware V5.00.R02.20240812). Two cameras, as x2-wq2-pair.
-         * What "auto" gives for that pair. */
+        /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): three MIS2009, the
+         * fixed lens on two MIPI lanes and the moving head's two on the one
+         * DVP input, at 0-31 and 1-30. One of those can send at a time:
+         * this is the one at 1-30, mounted turned; the start silences the
+         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two
+         * cameras, as x2-wq2-pair. What "auto" gives for it. As a custom layout, with the other lens silenced by
+         * hand, it ran on the board, both pictures the right way up. */
         "x6-weq2",
         {.chip = "xm530v200",
          .n_sensors = 2,
          .sensor = {{"MIS2009", 0, 0x30, 0x00, 1, 0, 1920, 1080},
-                    {"MIS2009", 0, 0x31, 0x00, 1, 0, 1920, 1080, .vi_idx = 1,
-                     .mipi = 1, .dvp = 1}},
+                    {"MIS2009", 1, 0x30, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1, .alt_bus = 0,
+                     .alt_addr = 0x31}},
          .n_streams = 4,
          .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
                     {640, 360, 2}},
@@ -821,8 +827,72 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   return busiest[1] >= DVP_READS / 4 && busiest[0] <= DVP_READS / 20;
 }
 
+/* The address drv's sensor answers at on I2C bus 1, or 0. The first use of
+ * the bus takes its two pads (i2c.ko); with nothing there they go back, as
+ * another board may have something else on them. XM530V200's pads: the only
+ * chip with a driver that has dvp_out. */
+static uint8_t on_bus1(const struct xmv200_sns_drv *drv) {
+  static const uint32_t pad[2] = {0x10020028, 0x10020030};
+  uint32_t was[2];
+  int saved = !xmv200_reg_read(pad[0], &was[0]) &&
+              !xmv200_reg_read(pad[1], &was[1]);
+
+  for (int j = 0; j < 2; j++)
+    if (drv->probe_addr[j] && drv->probe(1, drv->probe_addr[j]))
+      return drv->probe_addr[j];
+  for (int i = 0; saved && i < 2; i++)
+    xmv200_reg_write(pad[i], was[i]);
+  return 0;
+}
+
+/* Every other sensor of drv's kind silenced, its stream and DVP outputs
+ * off: two on one DVP input (the IPG-X6-WEQ2's moving head) both send from
+ * power-up, and the picture stalls after a frame or two. used[] are the
+ * layout's and stay as they are. Only a driver with dvp_out is asked; its
+ * addresses on buses 0 and 1. 0, or -1 if one would not be silenced in five
+ * tries. The sensors must be clocked. */
+static int dvp_quiet(const struct xmv200_sns_drv *drv,
+                     const struct xmv200_layout_sensor *used, int n) {
+  int r = 0, buses = 1;
+
+  if (!drv || !drv->dvp_out || !drv->probe)
+    return 0;
+  for (int c = 0; c < n; c++)
+    if (used[c].bus == 1)
+      buses = 2;
+  if (buses == 1 && on_bus1(drv))
+    buses = 2;
+  for (int bus = 0; bus < buses; bus++)
+    for (int j = 0; j < 2; j++) {
+      const struct xmv200_sns_dev d = {bus, drv->probe_addr[j], 1};
+      int skip = !d.addr;
+
+      for (int c = 0; c < n; c++)
+        skip |= used[c].bus == bus && used[c].addr == d.addr;
+      if (skip || !drv->probe(bus, d.addr))
+        continue;
+
+      int bad = drv->dvp_out(&d, 0);
+
+      for (int k = 0; bad && k < 4; k++) {
+        usleep(20000);
+        bad = drv->dvp_out(&d, 0);
+      }
+      if (bad) {
+        fprintf(stderr, "libxmv200: %s at %d-%02x would not be silenced\n",
+                drv->name, bus, d.addr);
+        r = -1;
+      } else {
+        fprintf(stderr, "libxmv200: %s at %d-%02x is not used: silenced\n",
+                drv->name, bus, d.addr);
+      }
+    }
+  return r;
+}
+
 /* "auto": the sensors on bus 0: SmartSens at 0x30 and 0x32, the others at
- * their drivers' addresses (an MIS pair: 0x30, 0x31). Two of a kind are spliced
+ * their drivers' addresses (an MIS pair: 0x30, 0x31); after an MIS2009, one
+ * on bus 1 before a second on bus 0. Two of a kind are spliced
  * top to bottom (as the X6C-WEQ's and X6E-WEQ's), one gives its own
  * picture; each stream has a 640-wide one beside it. Without VPSS, the
  * first sensor alone. */
@@ -851,13 +921,35 @@ static int auto_layout(struct xmv200_layout *l) {
     return -1;
   }
   cp = xmv200_chip_of(s[0]->tuning);
+  /* a kind whose DVP outputs are on from power-up: the IPG-X6-WEQ2's lens
+   * on bus 1 if it is there, and the others silenced, or their signal would
+   * pass for the asked one's standby */
+  const struct xmv200_sns_drv *drv = xmv200_sns_driver(s[0]->name, family);
+
+  if (drv && drv->dvp_out && drv->probe && cp->n_dvp_pads &&
+      dvp_pair(s[0]->name, family)) {
+    const uint8_t a = on_bus1(drv);
+
+    if (a) {
+      s[1] = s[0];
+      l->sensor[1] = (struct xmv200_layout_sensor){
+          .model = s[0]->name, .bus = 1, .addr = a, .x0 = 1};
+      n = 2;
+    }
+    if (n == 2 && dvp_quiet(drv, l->sensor, n)) {
+      sensor_clocks_off();
+      return -1;
+    }
+  }
   /* two of a kind on a chip with a DVP input: the second on DVP (the
    * X2-WQ2's zoom lens) is a pair of cameras, each its own streams */
   const int dvp = n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family)
-                      ? dvp_wired(cp, s[1], family, 0, l->sensor[1].addr)
+                      ? dvp_wired(cp, s[1], family, l->sensor[1].bus,
+                                  l->sensor[1].addr)
                       : -1;
-  /* not knowing is not "on MIPI": the wrong guess hangs the board */
-  if (dvp == -2) {
+  /* not knowing is not "on MIPI": the wrong guess hangs the board. Nor is a
+   * lens on bus 1 that is not seen on DVP: no board has one on MIPI. */
+  if (dvp == -2 || (dvp != 1 && n == 2 && l->sensor[1].bus)) {
     sensor_clocks_off();
     fprintf(stderr, "libxmv200: %s: whether the second %s is on DVP or "
             "MIPI could not be told; name the board's layout\n",
@@ -866,6 +958,7 @@ static int auto_layout(struct xmv200_layout *l) {
   }
   if (dvp == 1) {
     const char *model = s[0]->name;
+    const struct xmv200_layout_sensor found = l->sensor[1];
     /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; the
      * IPG-X6-WEQ2's MIS2009s; else the X2-WQ2's */
     const char *board = !strcasecmp(model, "SC2336P")   ? "x6c-weq-dvp"
@@ -876,6 +969,15 @@ static int auto_layout(struct xmv200_layout *l) {
     if (xmv200_board_layout(board, l))
       return -1;
     l->sensor[0].model = l->sensor[1].model = model;
+    /* an MIS2009 pair without the lens on bus 1: the vendor's second place,
+     * not turned */
+    if (drv && drv->dvp_out) {
+      l->sensor[1].addr = found.addr;
+      if (!found.bus) { /* and it is the other lens itself */
+        l->sensor[1].bus = l->sensor[1].flip = 0;
+        l->sensor[1].alt_addr = 0;
+      }
+    }
     fprintf(stderr, "libxmv200: %s: %s on MIPI and %s on DVP, two cameras\n",
             chip ? chip : "?", model, model);
     return 0;
@@ -957,6 +1059,19 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     }
     /* a DVP sensor: its driver's DVP mode, after the loop (the tuning is
      * the MIPI sensor's) */
+    if (ls->alt_addr && !ls->dvp) {
+      fprintf(stderr, "libxmv200: sensor %d: alt_addr is for another lens "
+              "on its DVP input\n", c);
+      return -1;
+    }
+    /* nor one of the layout's own: the start silences it */
+    for (int k = 0; ls->alt_addr && k < l->n_sensors; k++)
+      if (l->sensor[k].bus == ls->alt_bus &&
+          l->sensor[k].addr == ls->alt_addr) {
+        fprintf(stderr, "libxmv200: sensor %d: its other lens, %d-%02x, is "
+                "sensor %d\n", c, ls->alt_bus, ls->alt_addr, k);
+        return -1;
+      }
     if (ls->dvp) {
       dvp_model[c] = sn->name;
       b->isp.sensor[c] =
@@ -1125,6 +1240,30 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
               dvp_model[c], family);
       return -1;
     }
+    /* one that will not go quiet (dvp_quiet says which) can stall this
+     * lens, no more: the start goes on, for the MIPI one's picture */
+    dvp_quiet(ch->drv, l->sensor, l->n_sensors);
+    /* the other lens on this input, where the driver does not probe for it:
+     * silent before this one is set up. As above, one that will not be does
+     * not keep the layout from starting. */
+    if (l->sensor[c].alt_addr) {
+      const struct xmv200_sns_dev alt = {l->sensor[c].alt_bus,
+                                         l->sensor[c].alt_addr, c};
+
+      /* a board without it, or a sensor whose outputs its driver cannot
+       * turn off: one lens, nothing to change to */
+      if (!ch->drv->dvp_out) {
+        fprintf(stderr, "libxmv200: sensor %d: a %s cannot give its input to "
+                "another lens\n", c, ch->drv->name);
+        b->no_alt |= 1u << c;
+      } else if (ch->drv->probe && !ch->drv->probe(alt.bus, alt.addr)) {
+        b->no_alt |= 1u << c;
+      } else if (ch->drv->dvp_out(&alt, 0)) {
+        fprintf(stderr, "libxmv200: sensor %d: the other %s at %d-%02x "
+                "cannot be silenced\n", c, ch->drv->name, alt.bus, alt.addr);
+      }
+    }
+
     struct xmv200_sns_dev dv = {b->isp.sensor[c].bus, b->isp.sensor[c].addr,
                                 c};
 
@@ -1171,6 +1310,12 @@ static struct {
   int n_sensors;
   struct xmv200_isp_sensor sensor[XMV200_MAX_SENSORS];
   int sensor_standby; /* SmartSens: their stream off */
+  /* the others whose driver has dvp_out: their stream and outputs off */
+  const struct xmv200_sns_drv *drv[XMV200_MAX_SENSORS];
+  /* a channel's two lenses (xmv200_sensor_switch), the second's address 0
+   * where there is one; which it is on, and that lens not set up whole */
+  struct xmv200_isp_sensor lens[XMV200_MAX_SENSORS][2];
+  int on_alt[XMV200_MAX_SENSORS], half[XMV200_MAX_SENSORS];
 } run = {.fd_vpss = -1, .fd_sys = -1, .fd_venc = -1, .fd_rgn = -1,
          .fd_hevc = -1, .fd_vb = -1, .fd_vi = -1};
 
@@ -1180,7 +1325,14 @@ static void close_fd(int *fd) {
   *fd = -1;
 }
 
-void xmv200_layout_stop(void) {
+/* one lens switch at a time, and none beside a stop or an orientation */
+static pthread_mutex_t lens_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void xmv200_lens_lock(void) { pthread_mutex_lock(&lens_lock); }
+
+void xmv200_lens_unlock(void) { pthread_mutex_unlock(&lens_lock); }
+
+static void layout_stop(void) {
   xmv200_isp_stop();
   if (!run.started) {
     sensor_clocks_off();
@@ -1188,6 +1340,13 @@ void xmv200_layout_stop(void) {
   }
   for (int c = 0; run.sensor_standby && c < run.n_sensors; c++)
     xmv200_i2c_write(run.sensor[c].bus, run.sensor[c].addr, 0x0100, 2, 0, 1);
+  for (int c = 0; c < run.n_sensors; c++)
+    if (run.drv[c] && run.drv[c]->dvp_out) {
+      const struct xmv200_sns_dev d = {run.sensor[c].bus, run.sensor[c].addr,
+                                       c};
+
+      run.drv[c]->dvp_out(&d, 0);
+    }
   for (int s = 0; run.fd_vi >= 0 && s < run.vi_chns; s++) {
     uint32_t chn = s;
 
@@ -1218,6 +1377,101 @@ void xmv200_layout_stop(void) {
                           .fd_vi = -1};
   /* last: the sensors' standby above went over I2C, which needs them clocked */
   sensor_clocks_off();
+}
+
+void xmv200_layout_stop(void) {
+  xmv200_lens_lock();
+  layout_stop();
+  xmv200_lens_unlock();
+}
+
+int xmv200_sensor_active(int c) {
+  if (!run.started || c < 0 || c >= run.n_sensors || !run.lens[c][1].addr)
+    return -1;
+  return run.on_alt[c];
+}
+
+/* a lens's outputs off, asked again where it does not take it: I2C is short
+ * next to the gap between two frames this has to fit in */
+static int lens_off(const struct xmv200_sns_drv *drv,
+                    const struct xmv200_sns_dev *d) {
+  int r = drv->dvp_out(d, 0);
+
+  for (int k = 0; r && k < 4; k++)
+    r = drv->dvp_out(d, 0);
+  return r;
+}
+
+/*
+ * The two lenses drive the same pads. The capture stalls for good on two at
+ * once, and an IPG-X6-WEQ2's stalled once in four changes made at any moment
+ * (OpenIPC/majestic#496). So the new lens is set up whole with its outputs
+ * off, the other's picture going on, and they change places in the gap
+ * between two frames: none is cut, and the new lens begins with a whole one.
+ * So changed, that board did 20 of 20.
+ */
+static int sensor_switch(int c, int alt) {
+  const struct xmv200_isp_sensor *to, *from;
+  const struct xmv200_sns_drv *drv;
+  int r, tries = 0;
+
+  alt = !!alt;
+  if (xmv200_sensor_active(c) < 0)
+    return -1;
+  if (run.on_alt[c] == alt && !run.half[c])
+    return 0;
+  drv = run.drv[c];
+  to = &run.lens[c][alt];
+  from = &run.lens[c][!alt];
+  const struct xmv200_sns_dev on = {to->bus, to->addr, c};
+  const struct xmv200_sns_dev off = {from->bus, from->addr, c};
+
+  xmv200_ae_hold(c);
+  /* silent already, so this only asks whether it answers. On a retry it is
+   * the lens in use, half set up, and is set up again below. */
+  if (lens_off(drv, &on) && !run.half[c]) {
+    xmv200_ae_resume(c);
+    fprintf(stderr, "libxmv200: sensor %d: no %s answers at %d-%02x\n", c,
+            drv->name, to->bus, to->addr);
+    return -1;
+  }
+  xmv200_isp_set_sensor(c, to);
+  r = xmv200_image_reflip(c);
+  xmv200_ae_move(c, to->bus, to->addr);
+  r |= lens_off(drv, &on); /* its stream stopped too, to begin a frame anew */
+  run.sensor[c] = *to;
+  run.on_alt[c] = alt;
+  xmv200_isp_wait_gap(c); /* none if the channel has stalled: go on */
+  if (!r)
+    r = lens_off(drv, &off); /* never the two at once */
+  if (!r) {
+    r = drv->dvp_out(&on, 1);
+    while (xmv200_isp_wait_frames(c, 2)) {
+      if (++tries > 3) {
+        r = -1;
+        break;
+      }
+      fprintf(stderr, "libxmv200: sensor %d: no frames from %d-%02x, its "
+              "stream started again\n", c, to->bus, to->addr);
+      r = lens_off(drv, &on);
+      usleep(100000); /* as the vendor waits for its standby */
+      r |= drv->dvp_out(&on, 1);
+    }
+  }
+  run.half[c] = !!r;
+  xmv200_md_forget(c);
+  xmv200_ae_resume(c);
+  if (r)
+    fprintf(stderr, "libxmv200: sensor %d: the change to %d-%02x failed\n",
+            c, to->bus, to->addr);
+  return r ? -2 : 0;
+}
+
+int xmv200_sensor_switch(int c, int alt) {
+  xmv200_lens_lock();
+  int r = sensor_switch(c, alt);
+  xmv200_lens_unlock();
+  return r;
 }
 
 static struct xmv200_geom geom; /* the running layout's */
@@ -1273,6 +1527,13 @@ static int layout_start(const struct xmv200_layout *l,
                           .n_sensors = n,
                           .sensor_standby = !(b->isp.drv && b->isp.drv->probe)};
   memcpy(run.sensor, b->isp.sensor, sizeof(run.sensor));
+  for (int c = 0; c < n; c++) {
+    run.drv[c] = b->isp.chn[c].drv ? b->isp.chn[c].drv : b->isp.drv;
+    run.lens[c][0] = b->isp.sensor[c];
+    if (!(b->no_alt >> c & 1))
+      run.lens[c][1] = (struct xmv200_isp_sensor){
+          l->sensor[c].alt_bus, l->sensor[c].alt_addr, l->sensor[c].alt_flip};
+  }
   if ((no_vpss ? fd_vi : fd_vpss) < 0 || fd_sys < 0 || fd_venc < 0 ||
       fd_hevc < 0)
     return -1;

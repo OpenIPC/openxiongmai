@@ -46,6 +46,7 @@
  * sending it.
  */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -101,6 +102,11 @@ struct ae_state {
 };
 
 static struct ae_state st[MAX_SNS];
+/* a sensor being changed for another (xmv200_sensor_switch, on any thread)
+ * is held: no statistics of it, no writes to it. The lock is a frame's
+ * steps long, so the frames go on while a sensor is set up. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t on_hold;
 static int stats_seen; /* the statistics have been non-zero */
 static struct ae_param par;
 static const struct xmv200_sns_drv *drv; /* NULL: SmartSens registers */
@@ -147,6 +153,7 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
                     const struct xmv200_ae_sensor *where, int give) {
   const struct xmv200_sns_tuning *t = c->tuning;
 
+  on_hold = 0;
   n_sns = c->n_chn < MAX_SNS ? c->n_chn : MAX_SNS;
   handoff = give;
   drv = c->drv;
@@ -500,7 +507,7 @@ static uint32_t slow_for(const struct ae_state *a, uint32_t now, uint32_t max) {
 static int slow_step(void) {
   uint32_t want = 1, max = slow_max;
 
-  if (max == 1 && slow == 1)
+  if ((max == 1 && slow == 1) || on_hold) /* they change together */
     return 0;
   for (int i = 0; i < n_sns; i++) {
     uint32_t f = slow_for(&st[i], slow, max);
@@ -578,7 +585,49 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
   return a->stats_ok;
 }
 
+void xmv200_ae_hold(int c) {
+  pthread_mutex_lock(&lock);
+  on_hold |= 1u << c;
+  pthread_mutex_unlock(&lock);
+}
+
+void xmv200_ae_move(int c, int bus, uint8_t addr) {
+  struct ae_state *a = &st[c];
+
+  if (c >= n_sns)
+    return;
+  pthread_mutex_lock(&lock);
+  a->where.bus = bus;
+  a->where.addr = addr;
+  pthread_mutex_unlock(&lock);
+  /* unlocked, as it can sleep: the sensor is held, and with it the frame
+   * length (slow_step) */
+  if (slow > 1) { /* its start set the layout's */
+    struct xmv200_sns_dev d = {bus, addr, a->where.isp_chn};
+    struct xmv200_sns_ae ae = *xmv200_isp_sns_ae(a->where.isp_chn);
+
+    drv->set_vts(&d, a->full * slow, &ae);
+  }
+  pthread_mutex_lock(&lock);
+  apply(a);
+  pthread_mutex_unlock(&lock);
+}
+
+void xmv200_ae_resume(int c) {
+  pthread_mutex_lock(&lock);
+  on_hold &= ~(1u << c);
+  pthread_mutex_unlock(&lock);
+}
+
+static void ae_frame(const struct xmv200_frame *f);
+
 void xmv200_ae_frame(const struct xmv200_frame *f) {
+  pthread_mutex_lock(&lock);
+  ae_frame(f);
+  pthread_mutex_unlock(&lock);
+}
+
+static void ae_frame(const struct xmv200_frame *f) {
   uint32_t ysz, len;
   uint8_t *m = NULL;
   unsigned k;
@@ -592,7 +641,7 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
   for (int c = 0; isp_fd >= 0 && !(k % 2) && c < n_sns; c++) {
     int l;
 
-    if (st[c].where.stream != f->chn)
+    if (st[c].where.stream != f->chn || on_hold & 1u << c)
       continue;
     l = meter(&st[c]);
     st[c].stats_ok = l >= 0;
@@ -610,7 +659,7 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
       uint32_t band = f->height / a->where.n_bands, sy = 0, su = 0, sv = 0,
                n = 0;
 
-      if (a->where.stream != f->chn)
+      if (a->where.stream != f->chn || on_hold & 1u << c)
         continue;
       if (!m) {
         m = mmap(NULL, len, PROT_READ, MAP_SHARED, mem_fd, f->y);

@@ -14,8 +14,10 @@
  * analog gain 0x3102 (a doubling 0..3 and 32 fine steps), digital gain
  * 0x3702..0x3705 (1/32). Mirror 0x3007 bit 0 clear, flip bit 1 clear, the
  * same on every channel: how a lens is mounted is the layout's flip (the
- * X6C-WEQ's daemon turns channel 1's here, the X6-WEQ2's does not). The
- * vendor's analog gain is in 1/1024; sns.h's in 1/32.
+ * X6C-WEQ's daemon turns channel 1's here, the X6-WEQ2's does not). A
+ * mirror moves the crop a column and a flip a row, on MIPI and DVP
+ * (turn_crop), as the vendor's does after writing 0x3007. The vendor's
+ * analog gain is in 1/1024; sns.h's in 1/32.
  */
 
 #include <string.h>
@@ -52,7 +54,7 @@ static void init(const struct xmv200_sns_dev *d,
   for (int i = 0; i < m->n; i++)
     w(d, m->regs[i].reg, m->regs[i].val);
   if (m->regs == mis2009_dvp)
-    w(d, 0x3008, d->chn == 2 ? 0 : 0xff);
+    w(d, 0x3008, d->chn == 2 || d->quiet ? 0 : 0xff);
   xmv200_sns_delay(20000);
 }
 
@@ -185,18 +187,30 @@ static void set_flip(const struct xmv200_sns_dev *d, int mirror, int flip) {
   w(d, 0x3007, v);
 }
 
+static int get_flip(const struct xmv200_sns_dev *d, int *mirror, int *flip) {
+  uint32_t v;
+
+  if (xmv200_i2c_read(d->bus, d->addr, 0x3007, 2, &v, 1))
+    return -1;
+  *mirror = !(v & 1);
+  *flip = !(v & 2);
+  return 0;
+}
+
 /* on: the DVP outputs, as init() after the table; off: 0x3006 bit 1, as the
  * table opens, and the outputs, tried even if the first write failed */
 static int dvp_out(const struct xmv200_sns_dev *d, int on) {
   int r = on ? 0 : xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 2, 1);
 
   r |= xmv200_i2c_write(d->bus, d->addr, 0x3008, 2, on ? 0xff : 0, 1);
+  if (on)
+    r |= xmv200_i2c_write(d->bus, d->addr, 0x3006, 2, 0, 1);
   return r ? -1 : 0;
 }
 
 static const struct xmv200_sns_mode modes[] = {
-    {"1080p mipi", {0, 0, 0, 0}, mis2009_mipi, N(mis2009_mipi)},
-    {"1080p dvp", {1, 0, 0, 0}, mis2009_dvp, N(mis2009_dvp)},
+    {"1080p mipi", {.turn_crop = 1}, mis2009_mipi, N(mis2009_mipi)},
+    {"1080p dvp", {.dvp = 1, .turn_crop = 1}, mis2009_dvp, N(mis2009_dvp)},
 };
 
 /* the probe: the vendor's MIS probe */
@@ -221,6 +235,7 @@ const struct xmv200_sns_drv xmv200_sns_mis2009 = {
     .dgain_calc = dgain_calc,
     .set_gain = set_gain,
     .set_flip = set_flip,
+    .get_flip = get_flip,
     .dvp_out = dvp_out,
 };
 

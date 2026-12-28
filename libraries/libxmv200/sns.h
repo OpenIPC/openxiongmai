@@ -22,6 +22,7 @@ struct xmv200_sns_dev {
   int bus;      /* /dev/i2cN */
   uint8_t addr; /* 7-bit */
   uint32_t chn;
+  int quiet; /* set up with its DVP outputs off: another lens has the input */
 };
 
 /* what the vendor's cmos_set_sns_attr gives a sensor: how it is wired and
@@ -45,6 +46,10 @@ struct xmv200_sns_attr {
   /* DVP: a vertical flip moves the Bayer pattern a row, so the window
    * starts a line lower (measured on XM530V200's SC2336 and SC2336P) */
   int flip_row;
+  /* any interface: a mirror moves the pattern a column and a vertical flip
+   * a row, and the window follows by as much (MIS2009, as its vendor
+   * driver does) */
+  int turn_crop;
 };
 
 struct xmv200_sns_mode {
@@ -113,6 +118,9 @@ struct xmv200_sns_drv {
    * writes what it is given */
   uint32_t (*again_held)(const struct xmv200_sns_dev *d, uint32_t again_idx);
   void (*set_flip)(const struct xmv200_sns_dev *d, int mirror, int flip);
+  /* what set_flip left in the sensor, read back, for a mode whose window
+   * follows it (flip_row, turn_crop); 0 if read. NULL: SmartSens' 0x3221 */
+  int (*get_flip)(const struct xmv200_sns_dev *d, int *mirror, int *flip);
   /* sensors other than SmartSens: whether one answers at addr as this
    * sensor, as the vendor's libsns probes it, and the addresses it probes
    * (7-bit); the registry's chip ID if so, else 0 */
@@ -130,7 +138,8 @@ struct xmv200_sns_drv {
   void (*run)(const struct xmv200_sns_dev *d, int n,
               const struct xmv200_sns_ctx *c);
   /* for "auto"'s look at the DVP pads: on, what the DVP mode needs after its
-   * table; off, the stream and its outputs off. 0 if the sensor took it all.
+   * table, the outputs before the stream, so that its first frame is whole;
+   * off, the stream and its outputs off. 0 if the sensor took it all.
    * NULL: SmartSens', nothing and 0x0100 = 0 */
   int (*dvp_out)(const struct xmv200_sns_dev *d, int on);
 };

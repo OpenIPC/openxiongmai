@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "xmv200.h"
@@ -460,6 +461,172 @@ static int frames(const char *board, int n) {
   return got ? 0 : 1;
 }
 
+/* xmv200_sensor_switch on its own thread, as a streamer calls it while its
+ * frames go on: sensor c to its other lens and back, times over, 2 s apart */
+static struct {
+  int c, times, failed;
+  volatile int done;
+} sw;
+
+static uint64_t now_ms(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* the capture's counts, isp.ko's, on one line per channel */
+static void vicu(const char *when) {
+  FILE *f = fopen("/proc/umap/isp", "r");
+  char line[160];
+  int in = 0, v[2];
+
+  while (f && fgets(line, sizeof(line), f)) {
+    if (line[0] == '[')
+      in = !!strstr(line, "VICU_info");
+    else if (in && sscanf(line, "%d %d", &v[0], &v[1]) == 2)
+      printf("  %s vicu %s", when, line);
+  }
+  if (f)
+    fclose(f);
+}
+
+/* is channel c's capture counting? */
+static int counting(int c) {
+  int n[2] = {-1, -1};
+
+  for (int k = 0; k < 2; k++) {
+    FILE *f = fopen("/proc/umap/isp", "r");
+    char line[160];
+    int in = 0, v[3];
+
+    while (f && fgets(line, sizeof(line), f))
+      if (line[0] == '[')
+        in = !!strstr(line, "VICU_info");
+      else if (in && sscanf(line, "%d %*s %d", &v[0], &v[1]) == 2 && v[0] == c)
+        n[k] = v[1];
+    if (f)
+      fclose(f);
+    if (!k)
+      usleep(500000);
+  }
+  return n[0] >= 0 && n[1] != n[0];
+}
+
+/* a stalled channel 1: what its capture says, twice, and whether its reset
+ * (isp.ko's at a stop: 0x30054020) brings it back */
+static void stalled(void) {
+  static const uint16_t at[] = {0x4c, 0x5c, 0x08, 0x40, 0x50, 0x80, 0x90, 0x94};
+
+  for (int k = 0; k < 2; k++) {
+    printf("  stalled: 0x300570xx");
+    for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+      uint32_t v = 0;
+
+      xmv200_reg_read(0x30057000 + at[i], &v);
+      printf(" %02x=%x", at[i], v);
+    }
+    printf("\n");
+    usleep(130000);
+  }
+  xmv200_reg_write(0x30054020, 1);
+  printf("  stalled: after the capture's reset: %s\n",
+         counting(1) ? "counting" : "still stalled");
+}
+
+static void *switcher(void *p) {
+  uint32_t seed = (uint32_t)now_ms();
+
+  vicu("start");
+  for (int i = 0; i < sw.times; i++) {
+    uint64_t t0;
+    int r, to, ms;
+
+    seed = seed * 1103515245 + 12345; /* at any moment of a frame */
+    usleep(1500000 + (seed >> 16) % 500 * 1000);
+    to = !xmv200_sensor_active(sw.c);
+    t0 = now_ms();
+    r = xmv200_sensor_switch(sw.c, to);
+    ms = (int)(now_ms() - t0);
+    const int ok = counting(sw.c);
+
+    printf("switch %d: lens %d: %d, %d ms, %s\n", i + 1, to, r, ms,
+           ok ? "counting" : "STALLED");
+    if (!ok) {
+      sw.failed++;
+      if (sw.c == 1)
+        stalled();
+    } else if (r) {
+      sw.failed++;
+    }
+    fflush(stdout);
+  }
+  vicu("end");
+  printf("%d of %d switches failed\n", sw.failed, sw.times);
+  sw.done = 1;
+  return NULL;
+}
+
+/* each stream's frames, and its longest wait for one, over the switches */
+static int switches(const char *path, int c, int times) {
+  static char text[8192];
+  struct xmv200_board_info info;
+  struct xmv200_layout l;
+  uint64_t last[XMV200_MAX_STREAMS] = {0}, gap[XMV200_MAX_STREAMS] = {0};
+  int got[XMV200_MAX_STREAMS] = {0}, r = 0;
+  FILE *f = fopen(path, "r");
+  pthread_t t;
+
+  if (!f || !fread(text, 1, sizeof(text) - 1, f)) {
+    fprintf(stderr, "%s: cannot read\n", path);
+    return 1;
+  }
+  fclose(f);
+  if (xmv200_layout_parse(text, &l))
+    return 1;
+  if (xmv200_layout_start(&l, &info) || xmv200_sensor_active(c) < 0) {
+    fprintf(stderr, "%s: no start, or sensor %d has one lens\n", path, c);
+    xmv200_layout_free(&l);
+    xmv200_layout_stop();
+    return 1;
+  }
+  xmv200_layout_free(&l);
+  sw.c = c;
+  sw.times = times;
+  if (pthread_create(&t, NULL, switcher, NULL)) {
+    fprintf(stderr, "no thread to switch from\n");
+    xmv200_layout_stop();
+    return 1;
+  }
+  while (!sw.done) {
+    struct xmv200_frame fr;
+    uint64_t now;
+
+    if (xmv200_frame_get(&fr))
+      continue;
+    now = now_ms();
+    if (fr.chn < XMV200_MAX_STREAMS) {
+      if (last[fr.chn] && now - last[fr.chn] > gap[fr.chn])
+        gap[fr.chn] = now - last[fr.chn];
+      last[fr.chn] = now;
+      got[fr.chn]++;
+    }
+    xmv200_ae_frame(&fr);
+    xmv200_frame_release(&fr);
+  }
+  pthread_join(t, NULL);
+  for (int s = 0; s < info.n_streams; s++) {
+    /* a stream that stopped for good has its gap still open */
+    uint64_t open_ms = last[s] ? now_ms() - last[s] : 0;
+
+    printf("stream %d: %d frames, longest wait %d ms, last one %d ms ago\n",
+           s, got[s], (int)gap[s], (int)open_ms);
+    r |= !got[s] || open_ms > 1000;
+  }
+  xmv200_layout_stop();
+  return r || sw.failed;
+}
+
 int main(int argc, char **argv) {
   /* XMV200_TUNINGS=DIR: the sensor tunings' files (<family>.bin) from DIR
    * rather than /usr/share/xmv200 */
@@ -549,6 +716,8 @@ int main(int argc, char **argv) {
   }
   if (argc > 2 && !strcmp(argv[1], "frames"))
     return frames(argv[2], argc > 3 ? atoi(argv[3]) : 10);
+  if (argc > 3 && !strcmp(argv[1], "switch"))
+    return switches(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 4);
   if (argc > 2 && !strcmp(argv[1], "layout")) {
     /* a board's layout as text, to start a layout file from */
     struct xmv200_layout l;
@@ -562,7 +731,8 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr,
           "usage: %s probe | modes [chip] | run <board|layout file> [frames [osd]] | "
-          "layout <board> | frames <board> [n]"
+          "layout <board> | frames <board> [n] | "
+          "switch <layout file> <sensor> [times]"
           " | replay | encode [n]\n",
           argv[0]);
   return 1;
