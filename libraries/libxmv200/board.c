@@ -1489,6 +1489,8 @@ static int layout_start(const struct xmv200_layout *l,
   const struct board *b = &board;
   int fd_vpss, fd_sys, fd_venc, fd_rgn, fd_hevc, fd_vb, fd_vi, n;
   const struct xmv200_chip *chip;
+  const struct xmv200_model *mdl =
+      xmv200_model_of(l->chip ? l->chip : xmv200_chip_name());
   uint32_t reset;
 
   xmv200_layout_stop(); /* a running one first */
@@ -1707,6 +1709,14 @@ static int layout_start(const struct xmv200_layout *l,
     /* (XM232: one table, both receivers and both inputs, written once) */
     if (chip->vi_mu && c > 0)
       continue;
+    /* the receiver's inputs on, as the vendor's daemon does just before the
+     * rest: bits 0-2 the first receiver's, 3-5 the second's */
+    if (first && mdl->mipi_in) {
+      uint32_t v = 0;
+
+      xmv200_reg_read(mdl->mipi_in, &v);
+      xmv200_reg_write(mdl->mipi_in, v | (ch->phy ? 0x38 : 0x07));
+    }
     for (int i = 0; first && i < b->isp.tuning->n_mipi; i++)
       xmv200_reg_write(b->isp.tuning->mipi[i].addr +
                            (chip->vi_mu ? 0 : ch->phy * 0x1000),

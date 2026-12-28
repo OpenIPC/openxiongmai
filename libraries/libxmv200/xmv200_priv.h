@@ -116,6 +116,7 @@ struct xmv200_model {
    * XM535s'): beside the chip's own mclk_pads */
   const struct xmv200_reg *mclk_pads;
   int n_mclk_pads;
+  uint32_t mipi_in; /* the register with the MIPI inputs' enables, or 0 */
 };
 /* the chip's (NULL or unknown: the XM530V200's) */
 const struct xmv200_model *xmv200_model_of(const char *chip);
