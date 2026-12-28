@@ -73,6 +73,7 @@ void bpu_reset(void)
 	isp_write_reg(0x3202b068, 0);
 	irq_cnt = 0;
 	held = 0;
+	bpu_ran = false;
 }
 
 static const u32 bpu_defaults[][2] = {
