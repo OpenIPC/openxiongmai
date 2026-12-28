@@ -541,6 +541,8 @@ static uint32_t now_ms(void) {
 }
 
 static void *isp_frames(void *p) {
+  const char *chip = cur_cfg.tuning->chip;
+  const int levels = chip && !strncmp(chip, "xm535", 5);
   uint32_t arg[3];
 
   while (isp_running) {
@@ -556,8 +558,11 @@ static void *isp_frames(void *p) {
         begun[c]++;
       }
     for (uint32_t c = 0; c < 3; c++)
-      if (r & 1 << c)
+      if (r & 1 << c) {
         xmv200_awb_frame(c);
+        if (levels)
+          xmv200_nr_levels(c);
+      }
     for (uint32_t c = 0; frames_ae && c < 3; c++)
       if (r & 1 << c) {
         uint32_t e[2] = {c, dgain[c]},

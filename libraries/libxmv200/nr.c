@@ -414,4 +414,24 @@ void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, const uint8_t *first,
   tone(chn, isp, s, 9, 0x9d0, TONE_VPSS, TONE_VPSS_STAT);
 }
 
+/* The XM535's ISP context is not read, so its tone mapping keeps the program's
+ * strength; the level has to follow the picture all the same. The tunings
+ * hold 0 there (captured before the first frame), and at 0 the BPU scales
+ * the whole picture to black. */
+static void level(uint32_t chn, int k, uint32_t cmd, uint32_t stat_cmd) {
+  uint32_t w[WORDS], n, st[10] = {chn};
+
+  if (start(chn, cmd, w, &n, 6) || xmv200_isp_cmd(stat_cmd, st) < 0 || !st[1])
+    return;
+  w[3] = min_u(st[1], TONE_STAT_MAX);
+  send(chn, k, cmd, w, n);
+}
+
+void xmv200_nr_levels(uint32_t chn) {
+  if (chn >= CHN)
+    return;
+  level(chn, 8, TONE_BPU, TONE_BPU_STAT);
+  level(chn, 9, TONE_VPSS, TONE_VPSS_STAT);
+}
+
 void xmv200_nr_reset(void) { memset(sent, 0, sizeof(sent)); }
