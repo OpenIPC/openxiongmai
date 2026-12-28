@@ -162,17 +162,18 @@ static const struct {
         /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): three MIS2009, the
          * fixed lens on two MIPI lanes and the moving head's two on the one
          * DVP input, at 0-31 and 1-30. One of those can send at a time:
-         * this is the one at 1-30, mounted turned; the start silences the
-         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two
-         * cameras, as x2-wq2-pair. What "auto" gives for it. As a custom layout, with the other lens silenced by
-         * hand, it ran on the board, both pictures the right way up. */
+         * this is the one at 1-30; the start silences the other
+         * (dvp_quiet), and xmv200_sensor_switch changes to it. Both of the
+         * head's lenses are mounted turned: the vendor's firmware leaves
+         * their 0x3007 at 0, and sets the fixed one's to 3. Two cameras, as
+         * x2-wq2-pair. What "auto" gives for it. */
         "x6-weq2",
         {.chip = "xm530v200",
          .n_sensors = 2,
          .sensor = {{"MIS2009", 0, 0x30, 0x00, 1, 0, 1920, 1080},
                     {"MIS2009", 1, 0x30, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
                      .mipi = 1, .dvp = 1, .alt_bus = 0,
-                     .alt_addr = 0x31}},
+                     .alt_addr = 0x31, .alt_flip = 0x66}},
          .n_streams = 4,
          .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
                     {640, 360, 2}},
