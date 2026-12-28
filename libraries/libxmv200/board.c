@@ -182,12 +182,13 @@ static const struct {
         /* XM535D1 X6E-WEQ: two sensors on their own receivers, spliced top
          * to bottom into 1920x2160, plus 640x720. Probed, as the vendor's
          * ISP does: a board has been seen with SC2331s, whose registers are
-         * not the SC2336's */
+         * not the SC2336's. The second lens is mounted turned: the vendor's
+         * turns only the first (OpenIPC/firmware#3376) */
         "x6e-weq",
         {.chip = "xm535d1",
          .n_sensors = 2,
          .sensor = {{NULL, 0, 0x30, 0x00, 1, 0, 1920, 1080},
-                    {NULL, 0, 0x32, 0x00, 1, 0, 1920, 1080, .phy = 1,
+                    {NULL, 0, 0x32, 0x66, 1, 0, 1920, 1080, .phy = 1,
                      .vi_idx = 1}},
          .n_streams = 2,
          .stream = {{1920, 1080, 3}, {640, 360, 3}},
@@ -988,12 +989,14 @@ static int auto_layout(struct xmv200_layout *l) {
     n = 1;
   for (int c = 1; c < n; c++) {
     l->sensor[c].vi_idx = c;
-    if (cp->vi_mode || cp->vi_mu) {
+    if (cp->vi_mode || cp->vi_mu)
       l->sensor[c].phy = c; /* XM535D1, XM232: a receiver each */
-    } else {
+    else
       l->sensor[c].mipi = c;
-      l->sensor[c].flip = 0x66; /* the second lens is mounted turned */
-    }
+    /* the second lens is mounted turned (X6C-WEQ, X6E-WEQ); no XM232 board
+     * with two is known */
+    if (!cp->vi_mu)
+      l->sensor[c].flip = 0x66;
   }
 
   const struct xmv200_sns_tuning *t = s[0]->tuning;
