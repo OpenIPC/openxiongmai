@@ -24,4 +24,5 @@ Differences from `isp.ko`:
 
 - Channel and group numbers are checked (`isp.ko` writes past its blocks for some commands).
 - 0x49d2 unmaps the LDC tables it mapped (`isp.ko` clears their pointers first and leaks the mappings).
+- The offline BPU's first run after a reset stores nothing, and its buffer goes back to the pool. That run writes past the end of its output (six chroma lines past a 1920x1080 picture on the IPG-X6-WEQ2, into the next buffer). Its picture is one of the first few, which are dropped anyway.
 - The online BPU thread clears requests for channels other than 0, which `isp.ko` would spin on.

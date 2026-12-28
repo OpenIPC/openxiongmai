@@ -159,9 +159,22 @@ static int chn_size(const struct xmv200_isp_chn *c,
   return isp_cmd(ISP_CHN_SIZE, a) < 0 ? -1 : 0;
 }
 
-/* The flip a channel's sensor has (SmartSens 0x3221, 0x60 the vertical
- * flip), read back: what its window must follow, not what was asked */
-static int sns_flip(const struct xmv200_isp_sensor *s, uint32_t *flip) {
+/* The flip a channel's sensor has (as SmartSens 0x3221: 0x06 mirrored, 0x60
+ * flipped), read back: what its window must follow, not what was asked */
+static int sns_flip(const struct xmv200_isp_cfg *cfg,
+                    const struct xmv200_isp_chn *c,
+                    const struct xmv200_isp_sensor *s, uint32_t *flip) {
+  const struct xmv200_sns_drv *drv = c->drv ? c->drv : cfg->drv;
+
+  if (drv && drv->get_flip) {
+    const struct xmv200_sns_dev d = {s->bus, s->addr, c->chn};
+    int mirror, turned;
+
+    if (drv->get_flip(&d, &mirror, &turned))
+      return -1;
+    *flip = (mirror ? 0x06 : 0) | (turned ? 0x60 : 0);
+    return 0;
+  }
   return xmv200_i2c_read(s->bus, s->addr, 0x3221, 2, flip, 1);
 }
 
@@ -172,29 +185,39 @@ chn_mode(const struct xmv200_isp_cfg *cfg, const struct xmv200_isp_chn *c) {
   return c->mode ? c->mode : cfg->mode;
 }
 
+/* whether a mode's window depends on how its sensor is turned */
+static int follows_flip(const struct xmv200_sns_mode *m) {
+  return m && (m->attr.flip_row || m->attr.turn_crop);
+}
+
 /* The channel's window with its sensor flipped so: a mode whose vertical
  * flip moves the Bayer pattern a row (a DVP SC2336/SC2336P) starts it a
- * line lower, or the picture comes out magenta (OpenIPC/majestic#466) */
+ * line lower, or the picture comes out magenta (OpenIPC/majestic#466); one
+ * whose mirror moves it a column too (MIS2009) also starts it a column
+ * further, or red and blue change places (OpenIPC/majestic#496) */
 static struct xmv200_isp_chn flipped(const struct xmv200_isp_cfg *cfg,
                                      const struct xmv200_isp_chn *c,
                                      uint32_t flip) {
   const struct xmv200_sns_mode *m = chn_mode(cfg, c);
   struct xmv200_isp_chn w = *c;
 
-  if (m && m->attr.flip_row && (flip & 0x60))
+  if (follows_flip(m) && (flip & 0x60))
     w.y0++;
+  if (m && m->attr.turn_crop && (flip & 0x06))
+    w.x0++;
   return w;
 }
 
-/* at start: the flip the sensor took (the tuning's SNS_FLIP comes before
- * the windows), or the layout's where it cannot be read */
+/* at start: the flip the sensor took (the tuning's SNS_FLIP, or its
+ * driver's flip run, comes before the windows), or the layout's where it
+ * cannot be read */
 static uint32_t start_flip(const struct xmv200_isp_cfg *cfg,
                            const struct xmv200_isp_chn *c,
                            const struct xmv200_isp_sensor *s) {
   const struct xmv200_sns_mode *m = chn_mode(cfg, c);
   uint32_t v;
 
-  if (m && m->attr.flip_row && !sns_flip(s, &v))
+  if (follows_flip(m) && !sns_flip(cfg, c, s, &v))
     return v;
   return s->flip;
 }
@@ -518,6 +541,8 @@ static uint32_t now_ms(void) {
 }
 
 static void *isp_frames(void *p) {
+  const char *chip = cur_cfg.tuning->chip;
+  const int levels = chip && !strncmp(chip, "xm535", 5);
   uint32_t arg[3];
 
   while (isp_running) {
@@ -533,8 +558,11 @@ static void *isp_frames(void *p) {
         begun[c]++;
       }
     for (uint32_t c = 0; c < 3; c++)
-      if (r & 1 << c)
+      if (r & 1 << c) {
         xmv200_awb_frame(c);
+        if (levels)
+          xmv200_nr_levels(c);
+      }
     for (uint32_t c = 0; frames_ae && c < 3; c++)
       if (r & 1 << c) {
         uint32_t e[2] = {c, dgain[c]},
@@ -724,9 +752,9 @@ int xmv200_isp_flip_window(uint32_t c) {
     return 0;
   ch = &cur_cfg.chn[c];
   m = chn_mode(&cur_cfg, ch);
-  if (!m || !m->attr.flip_row)
+  if (!follows_flip(m))
     return 0;
-  if (sns_flip(&cur_cfg.sensor[c], &flip))
+  if (sns_flip(&cur_cfg, ch, &cur_cfg.sensor[c], &flip))
     return -1;
   const struct xmv200_isp_chn w = flipped(&cur_cfg, ch, flip);
 

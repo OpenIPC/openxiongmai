@@ -52,8 +52,8 @@ struct xmv200_isp_cfg {
 struct xmv200_chip {
   const char *name;
   const char *engine;   /* the H.265 engine (xmv200_venc_set_engine) */
-  int sys_clocks;       /* the ISP PLL through sys.ko (0x40085301), the
-                         * sensor clocks left to the module loader */
+  int sys_clocks;       /* the PLLs through sys.ko (0x40085301); 0x74 and
+                         * 0x78 left to the module loader */
   int vi_window;        /* VICU windows through /dev/mem before isp.ko */
   int vi_sync2;         /* the receiver's sync timeouts at 0x430c and 0x4310 */
   int frame_answer;     /* every frame wait answered with 0x4964/0x4965 */
@@ -112,6 +112,11 @@ struct xmv200_model {
   const char *family;     /* its tunings' */
   const char *sns_family; /* its libsns's own tables for modes, or NULL */
   int multi_sync, multi_lanes; /* several sensors: frame-synced on lanes */
+  /* the MCLK pads, where the chips of a family differ in them (the
+   * XM535s'): beside the chip's own mclk_pads */
+  const struct xmv200_reg *mclk_pads;
+  int n_mclk_pads;
+  uint32_t mipi_in; /* the register with the MIPI inputs' enables, or 0 */
 };
 /* the chip's (NULL or unknown: the XM530V200's) */
 const struct xmv200_model *xmv200_model_of(const char *chip);
@@ -184,6 +189,14 @@ void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, const uint8_t *first,
  * overshoot and undershoot (255: none left); 0: the tables' */
 void xmv200_nr_set_halo(uint32_t chn, uint8_t least);
 void xmv200_nr_reset(void);
+/* the same on the XM535, from its context; sensor for what is not in it */
+void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
+                              const uint8_t *first, const char *sensor,
+                              uint32_t gain);
+/* a new frame on the XM535: the tone mapping's level from its histograms */
+void xmv200_nr_levels(uint32_t chn);
+/* a 16-step table of the daemon's (1x, 2x, 4x ..) at a gain, 100 = 1x */
+uint32_t xmv200_by_gain(const uint8_t t[16], uint32_t gain);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
 #define XMV200_IMG_BLOCKS 14

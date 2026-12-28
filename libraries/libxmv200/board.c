@@ -9,6 +9,7 @@
  *   sensor clocks, ISP reset, ISP clocks, sensor reset, MIPI receiver
  *   the ISP (isp.c)
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -45,7 +46,9 @@ static void isp_pll(const struct xmv200_chip *chip, int fd_sys,
     for (int i = 0; i < n; i++) {
       a[0] = p[i].addr;
       a[1] = p[i].val;
-      ioctl(fd_sys, 0x40085301, a);
+      if (ioctl(fd_sys, 0x40085301, a) < 0)
+        fprintf(stderr, "libxmv200: clock register 0x%x not written: %s\n",
+                (unsigned)p[i].addr, strerror(errno));
     }
     a[0] = 0x10;
     a[1] = 0;
@@ -159,30 +162,34 @@ static const struct {
         /* XM530V200 IPG-X6-WEQ2 (OpenIPC/majestic#496): three MIS2009, the
          * fixed lens on two MIPI lanes and the moving head's two on the one
          * DVP input, at 0-31 and 1-30. One of those can send at a time:
-         * this is the one at 1-30, mounted turned; the start silences the
-         * other (dvp_quiet), and xmv200_sensor_switch changes to it. Two
-         * cameras, as x2-wq2-pair. What "auto" gives for it. As a custom layout, with the other lens silenced by
-         * hand, it ran on the board, both pictures the right way up. */
+         * this is the one at 1-30; the start silences the other
+         * (dvp_quiet), and xmv200_sensor_switch changes to it. Both of the
+         * head's lenses are mounted turned: the vendor's firmware leaves
+         * their 0x3007 at 0, and sets the fixed one's to 3. Two cameras, as
+         * x2-wq2-pair. What "auto" gives for it. */
         "x6-weq2",
         {.chip = "xm530v200",
          .n_sensors = 2,
          .sensor = {{"MIS2009", 0, 0x30, 0x00, 1, 0, 1920, 1080},
                     {"MIS2009", 1, 0x30, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
                      .mipi = 1, .dvp = 1, .alt_bus = 0,
-                     .alt_addr = 0x31}},
+                     .alt_addr = 0x31, .alt_flip = 0x66}},
          .n_streams = 4,
          .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
                     {640, 360, 2}},
          .fps = 12},
     },
     {
-        /* XM535D1 X6E-WEQ: two SC2336 on their own receivers, spliced top
-         * to bottom into 1920x2160, plus 640x720 */
+        /* XM535D1 X6E-WEQ: two sensors on their own receivers, spliced top
+         * to bottom into 1920x2160, plus 640x720. Probed, as the vendor's
+         * ISP does: a board has been seen with SC2331s, whose registers are
+         * not the SC2336's. The second lens is mounted turned: the vendor's
+         * turns only the first (OpenIPC/firmware#3376) */
         "x6e-weq",
         {.chip = "xm535d1",
          .n_sensors = 2,
-         .sensor = {{"SC2336", 0, 0x30, 0x00, 1, 0, 1920, 1080},
-                    {"SC2336", 0, 0x32, 0x00, 1, 0, 1920, 1080, .phy = 1,
+         .sensor = {{NULL, 0, 0x30, 0x00, 1, 0, 1920, 1080},
+                    {NULL, 0, 0x32, 0x66, 1, 0, 1920, 1080, .phy = 1,
                      .vi_idx = 1}},
          .n_streams = 2,
          .stream = {{1920, 1080, 3}, {640, 360, 3}},
@@ -679,8 +686,28 @@ static void sensor_clocks_on(const char *family) {
       break;
     }
   /* the module loader set them (XM232: its 0x74 is the encoder's clock) */
-  if (!chip || chip->sys_clocks || chip->vi_mu)
+  if (!chip || chip->vi_mu)
     return;
+  /* XM535: through sys.ko, as isp.ko sets and locks the clock block all the
+   * time, which would cut a sequence through /dev/mem short. The kernel starts
+   * the PLL at boot, so only the pads are put back. */
+  if (chip->sys_clocks) {
+    const struct xmv200_model *mdl = xmv200_model_of(xmv200_chip_name());
+    int fd = open("/dev/sys", O_RDWR);
+
+    if (fd < 0) {
+      fprintf(stderr, "libxmv200: /dev/sys: %s; the sensors have no clock\n",
+              strerror(errno));
+      return;
+    }
+    for (int i = 0; i < mdl->n_mclk_pads; i++)
+      if (!clk_save(mdl->mclk_pads[i].addr))
+        xmv200_reg_write(mdl->mclk_pads[i].addr, mdl->mclk_pads[i].val);
+    isp_pll(chip, fd, chip->probe_pll, chip->n_probe_pll);
+    close(fd);
+    usleep(10000);
+    return;
+  }
   /* the PLL below is the ISP's too. Found on, with the ISP out of reset (a
    * boot leaves both off, and a stop puts the PLL back), a process that
    * died left the ISP running. */
@@ -963,12 +990,14 @@ static int auto_layout(struct xmv200_layout *l) {
     n = 1;
   for (int c = 1; c < n; c++) {
     l->sensor[c].vi_idx = c;
-    if (cp->vi_mode || cp->vi_mu) {
+    if (cp->vi_mode || cp->vi_mu)
       l->sensor[c].phy = c; /* XM535D1, XM232: a receiver each */
-    } else {
+    else
       l->sensor[c].mipi = c;
-      l->sensor[c].flip = 0x66; /* the second lens is mounted turned */
-    }
+    /* the second lens is mounted turned (X6C-WEQ, X6E-WEQ), but not on the
+     * XM232's X6S-WEQ-H */
+    if (!cp->vi_mu)
+      l->sensor[c].flip = 0x66;
   }
 
   const struct xmv200_sns_tuning *t = s[0]->tuning;
@@ -976,6 +1005,12 @@ static int auto_layout(struct xmv200_layout *l) {
 
   l->chip = chip;
   l->n_sensors = n;
+  /* each lens' picture, as the boards' layouts give it: a caller makes
+   * streams of single lenses from it */
+  for (int c = 0; c < n; c++) {
+    l->sensor[c].width = w;
+    l->sensor[c].height = h;
+  }
   l->n_streams = 2;
   l->stream[0] = (struct xmv200_layout_stream){w, h, (1u << n) - 1};
   l->stream[1] = (struct xmv200_layout_stream){640, (640 * h / w) & ~0x7u,
@@ -1458,6 +1493,8 @@ static int layout_start(const struct xmv200_layout *l,
   const struct board *b = &board;
   int fd_vpss, fd_sys, fd_venc, fd_rgn, fd_hevc, fd_vb, fd_vi, n;
   const struct xmv200_chip *chip;
+  const struct xmv200_model *mdl =
+      xmv200_model_of(l->chip ? l->chip : xmv200_chip_name());
   uint32_t reset;
 
   xmv200_layout_stop(); /* a running one first */
@@ -1676,6 +1713,18 @@ static int layout_start(const struct xmv200_layout *l,
     /* (XM232: one table, both receivers and both inputs, written once) */
     if (chip->vi_mu && c > 0)
       continue;
+    /* the receiver's inputs on, as the vendor's daemon does just before the
+     * rest: bits 0-2 the first receiver's, 3-5 the second's */
+    if (first && mdl->mipi_in) {
+      uint32_t v = 0;
+
+      if (xmv200_reg_read(mdl->mipi_in, &v) ||
+          xmv200_reg_write(mdl->mipi_in, v | (ch->phy ? 0x38 : 0x07))) {
+        fprintf(stderr, "libxmv200: MIPI inputs (0x%x) not set\n",
+                mdl->mipi_in);
+        return -1;
+      }
+    }
     for (int i = 0; first && i < b->isp.tuning->n_mipi; i++)
       xmv200_reg_write(b->isp.tuning->mipi[i].addr +
                            (chip->vi_mu ? 0 : ch->phy * 0x1000),

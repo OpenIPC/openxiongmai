@@ -894,7 +894,6 @@ static void venc_regs(struct xmv200_venc *v) {
     reg(v, 0x0e4, v->width * e->ctb / 2);
     reg(v, 0x0e8, v->width * e->ctb);
     reg(v, 0x0ec, v->width * e->ctb / 2);
-    reg(v, 0x0fc, v->width > 1280);
   }
 }
 
@@ -1302,7 +1301,10 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     reg(v, 0x0a4, f->c);
     reg(v, 0x0d8, f->stride);
     reg(v, 0x0dc, f->stride);
-    reg(v, 0x100, f->width - 1); /* the engine scales the source */
+    /* the engine scales the source: on only for another size, a job of the
+     * same size fails at most widths over 1280 with it (hevc: err 1) */
+    reg(v, 0x0fc, f->width != v->width || f->height != v->height);
+    reg(v, 0x100, f->width - 1);
     reg(v, 0x104, f->height - 1);
     reg(v, 0x0d0, v->stream.phys + HDR_ROOM);
     reg(v, 0x088, lsz / 4);

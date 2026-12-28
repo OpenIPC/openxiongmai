@@ -259,6 +259,29 @@ def find_patches(cmd, d):
     return out
 
 
+# the noise reduction's buffers (0x49dc), {field: buffer}; each second half
+# comes after its first
+NR_FIELDS = {0x14: 'alpha', 0x18: 'alpha', 0x2c: 'idx', 0x34: 'idx',
+             0x38: 'idx_max', 0x48: 'fetch', 0x54: 'fetch', 0x60: 'fetch',
+             0x6c: 'fetch'}
+NR_FIRST = {0x18: 0x14, 0x34: 0x2c, 0x54: 0x48, 0x6c: 0x60}
+
+
+def nr_patches(d):
+    # Every one of the fields is an address, whatever channel 1's payload
+    # holds. Going by that left the second halves as recorded for some
+    # sensors, and the chroma half then landed in whatever this camera had
+    # at the recorded address: the reference picture of an encoder, on the
+    # IPG-X6-WEQ2 (OpenIPC/majestic#496).
+    out = []
+    for off, name in NR_FIELDS.items():
+        w, w0 = (struct.unpack_from('<I', d, o)[0]
+                 for o in (off, NR_FIRST.get(off, off)))
+        i = next(i for i, n in enumerate(bufs) if chn_buf(n)[0] == 'isp_nr_%s_ch' % name)
+        out.append((off, i, 4, (w - w0) << 4))
+    return out
+
+
 # channel 0's program
 prog, blocks, data, runs = [], [], [], []
 on, run, sensor = False, None, None
@@ -309,7 +332,9 @@ for f in lines:
         cn = 'p%03d_%04x' % (len(blocks), cmd)
         data.append(arr(cn, d))
         patches = ['{0x%x, %d, %d, 0x%x}' % (off, i + 1, sh, rel)
-                   for off, i, sh, rel in find_patches(cmd, d)]
+                   for off, i, sh, rel in
+                   (nr_patches(d) if cmd == 0x49dc and not XM232
+                    else find_patches(cmd, d))]
         assert len(patches) <= 16, (hex(cmd), patches)
         prog.append('XMV200_OP_BLOCK(%d)' % len(blocks))
         blocks.append('    {0x%04x, %s, sizeof(%s),\n     {%s}%s},' %
