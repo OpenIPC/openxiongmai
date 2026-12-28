@@ -254,11 +254,19 @@ static uint32_t sharpen(const uint8_t *c, struct step s, uint32_t *w) {
   return 22;
 }
 
-static uint32_t luma(const uint8_t *c, struct step s, uint32_t *w) {
+static void luma_curves(uint32_t *w, uint32_t down_by, uint32_t up_by) {
   static const uint8_t up[16] = {0,  0,  1,  3,  5,  7,  11,  15,
                                  22, 30, 45, 60, 75, 90, 105, 119};
   static const uint8_t down[16] = {120, 119, 118, 116, 114, 112, 108, 105,
                                    97,  90,  75,  60,  45,  30,  15,  0};
+
+  for (int i = 0; i < 16; i++) {
+    w[8 + i] = (up[i] * (256 - up_by) + up_by * 255) >> 8;
+    w[24 + i] = (down[i] * (256 - down_by) + down_by * 255) >> 8;
+  }
+}
+
+static uint32_t luma(const uint8_t *c, struct step s, uint32_t *w) {
   uint32_t mode = u32at(c, 0xe80), p[5];
 
   /* +0xedc 1: the curves by hand */
@@ -271,10 +279,7 @@ static uint32_t luma(const uint8_t *c, struct step s, uint32_t *w) {
   w[4] = 1;
   w[5] = p[1] + 255;
   w[6] = p[2]; /* 7: the program's buffer */
-  for (int i = 0; i < 16; i++) {
-    w[8 + i] = (up[i] * (256 - p[4]) + p[4] * 255) >> 8;
-    w[24 + i] = (down[i] * (256 - p[3]) + p[3] * 255) >> 8;
-  }
+  luma_curves(w, p[3], p[4]);
   return 40;
 }
 
@@ -414,15 +419,216 @@ void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, const uint8_t *first,
   tone(chn, isp, s, 9, 0x9d0, TONE_VPSS, TONE_VPSS_STAT);
 }
 
-/* The XM535's ISP context is not read, so its tone mapping keeps the program's
- * strength; the level has to follow the picture all the same. The tunings
+/*
+ * The XM535's ISP context (awb.c finds it): the same 16-step tables as the
+ * XM530V200's, at other places and with other fields. Each entry is a field
+ * of a block: its word and shift, the table's offset, and how the value goes
+ * in. Solved from a recording of the vendor's daemon on an XM535D1 with two
+ * SC2331: every block it sent, at gains of 1x to 64x, comes out word for
+ * word.
+ */
+enum how {
+  B,     /* byte table */
+  H,     /* 16-bit table */
+  H88,   /* 16-bit table, interpolated in 1/256ths */
+  NEAR,  /* byte table, the nearer step's value as it is */
+  EDGE,  /* byte table, v + min(v, 24), 1 at least */
+  B255,  /* byte table, v + 255 */
+};
+
+struct field {
+  uint8_t w, sh, how;
+  uint16_t o;
+};
+
+static const struct field bayer35[] = {
+    {1, 8, NEAR, 0x759}, {1, 16, B, 0x769}, {2, 0, H, 0x77a},  {2, 16, H, 0x79a}, {3, 0, H, 0x7ba},
+    {3, 16, H, 0x7da}, {4, 0, H, 0x7fa},  {4, 16, H, 0x81a}, {5, 0, H, 0x83a},
+    {5, 16, H, 0x85a}, {6, 0, H, 0x87a},
+};
+static const struct field yc35[] = {
+    {2, 0, B, 0xd5f},  {3, 0, EDGE, 0xd5f}, {7, 0, B, 0xd6f},
+    {10, 0, B, 0xd8f}, {11, 0, B, 0xd9f},   {12, 0, B, 0xdaf},
+};
+static const struct field temporal35[] = {
+    {34, 0, B, 0xe1d},    {35, 0, EDGE, 0xe1d}, {36, 0, B, 0xe2d},
+    {37, 0, B, 0xe3d},    {38, 0, B, 0xe4d},    {39, 0, B, 0xe5d},
+    {40, 0, B, 0xe6d},    {41, 0, B, 0xe7d},    {42, 0, B, 0xe8d},
+    {43, 0, B, 0xe9d},    {44, 0, B, 0xead},    {45, 0, B, 0xebd},
+    {46, 0, B, 0xecd},    {47, 0, B, 0xedd},    {48, 0, B, 0xeed},
+    {49, 0, B, 0xefd},    {50, 0, H88, 0xf8f},  {51, 0, H88, 0xfaf},
+    {54, 0, H88, 0xfcf},  {55, 0, H88, 0xfef},  {52, 0, B, 0xf0d},    {53, 0, B, 0xf1d},
+    {56, 0, B, 0xf2d},    {57, 0, B, 0xf3d},    {58, 0, H88, 0x100f},
+    {59, 0, H88, 0x102f}, {60, 0, H88, 0x104f}, {79, 16, B, 0xf6d},
+    {79, 24, B, 0xf7d},   {92, 0, B, 0x10be},   {92, 8, B, 0x10ce},
+    {92, 16, B, 0x10de},  {92, 24, B, 0x10ee},  {93, 0, B, 0x106e},
+    {93, 8, B, 0x10fe},   {93, 16, NEAR, 0x110e}, {93, 20, NEAR, 0x111e},
+};
+static const struct field sharpen35[] = {
+    {1, 0, B, 0x576},  {2, 0, B, 0x586},  {3, 0, B, 0x596},  {4, 0, B, 0x5a6},
+    {5, 0, B, 0x5b6},  {6, 0, B, 0x5c6},  {7, 0, B, 0x5d6},  {8, 0, B, 0x5e6},
+    {9, 0, B, 0x5f6},  {10, 0, B, 0x606}, {11, 0, H, 0x616}, {12, 0, B, 0x636},
+    {13, 0, B, 0x646}, {14, 0, H, 0x656}, {15, 0, H, 0x676}, {16, 0, H, 0x696},
+    {17, 0, H, 0x6b6}, {18, 0, B, 0x6d6}, {19, 0, B, 0x6e6}, {21, 0, B, 0x6f6},
+    {22, 0, H, 0x706},
+};
+static const struct field luma35[] = {
+    {2, 0, B, 0x1209}, {3, 0, B, 0x1209}, {5, 0, B255, 0x1219},
+    {6, 0, B, 0x1229},
+};
+#define LUMA35_DOWN 0x1239
+#define LUMA35_UP 0x1249
+#define TONE35_BPU 0xc88
+#define TONE35_VPSS 0xcec
+
+/* 0x496b on the XM535, the raw picture's noise reduction in the BPU: not in
+ * the context but built into the daemon by sensor. The block it starts
+ * with, which the tunings hold, is all 0: off. */
+static const uint8_t bpu35_sc2331[][16] = {
+    {0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    {0x30, 0x30, 0x30, 0x30, 0x3c, 0x50, 0x46, 0x46, 0x46},
+    {0x50, 0x50, 0x50, 0x50, 0x50, 0x50, 0x46, 0x46, 0x46},
+    {0x50, 0x50, 0x50, 0x50, 0x50, 0x50, 0x1e, 0x1e, 0x1e},
+    {0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x1e, 0x1e, 0x1e},
+    {0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x08, 0x08, 0x08},
+    {0x20, 0x20, 0x20, 0x30, 0x50, 0x70, 0x90, 0xc8, 0xc8, 0xc8, 0xc8, 0xc8,
+     0xc8, 0xc8, 0xc8, 0xc8},
+    {0x05, 0x05, 0x05, 0x05, 0x06, 0x07, 0x08, 0x09, 0x09, 0x09, 0x09, 0x09,
+     0x09, 0x09, 0x09, 0x09},
+};
+
+static uint32_t strength35[CHN][2]; /* the tone mapping's, + 1 */
+
+static void put(const uint8_t *c, struct step s, uint32_t *w,
+                const struct field *f, int n) {
+  for (; n--; f++) {
+    const uint8_t *t = c + f->o;
+    uint32_t v, max = 0xff;
+
+    if (f->how == H || f->how == H88) {
+      uint32_t m = f->how == H88 ? 256 : 1;
+
+      v = lerp(u16at(t, 2 * s.i0) * m, u16at(t, 2 * s.i1) * m, s.f);
+      max = 0xffff;
+    } else if (f->how == NEAR) {
+      v = t[s.f < 128 ? s.i0 : s.i1];
+      max = 0xf;
+    } else {
+      v = lerp(t[s.i0], t[s.i1], s.f);
+      if (f->how == EDGE)
+        v = v ? min_u(v + min_u(v, 24), 255) : 1;
+      if (f->how == B255)
+        v += 255, max = 0x1ff;
+    }
+    w[f->w] = (w[f->w] & ~(max << f->sh)) | (v & max) << f->sh;
+  }
+}
+
+#define PUT(c, s, w, f) put(c, s, w, f, (int)(sizeof(f) / sizeof((f)[0])))
+
+static uint32_t make_bayer35(const uint8_t *c, struct step s, uint32_t *w) {
+  PUT(c, s, w, bayer35);
+  return 7;
+}
+
+static uint32_t make_yc35(const uint8_t *c, struct step s, uint32_t *w) {
+  PUT(c, s, w, yc35);
+  w[13] = 15 - min_u(w[11] + w[12], 15);
+  return 14;
+}
+
+static uint32_t make_temporal35(const uint8_t *c, struct step s, uint32_t *w) {
+  PUT(c, s, w, temporal35);
+  return 94;
+}
+
+static uint32_t make_sharpen35(const uint8_t *c, struct step s, uint32_t *w) {
+  PUT(c, s, w, sharpen35);
+  return 23;
+}
+
+static uint32_t make_luma35(const uint8_t *c, struct step s, uint32_t *w) {
+  PUT(c, s, w, luma35);
+  luma_curves(w, lerp(c[LUMA35_DOWN + s.i0], c[LUMA35_DOWN + s.i1], s.f),
+              lerp(c[LUMA35_UP + s.i0], c[LUMA35_UP + s.i1], s.f));
+  return 40;
+}
+
+static void bpu35(uint32_t chn, struct step s) {
+  uint32_t w[WORDS], n, v[8];
+
+  if (start(chn, BPU_6B, w, &n, 5))
+    return;
+  for (int i = 0; i < 8; i++)
+    v[i] = lerp(bpu35_sc2331[i][s.i0], bpu35_sc2331[i][s.i1], s.f);
+  v[0] = bpu35_sc2331[0][s.f < 128 ? s.i0 : s.i1];
+  w[1] = 1 | v[0] << 8 | v[1] << 16 | v[2] << 24;
+  w[2] = v[3] | v[4] << 8 | 0x5a << 16 | v[5] << 24;
+  w[3] = 1 | v[1] << 8 | v[2] << 16 | v[6] << 24;
+  w[4] = v[7] | 0x09 << 8 | 300 << 16;
+  send(chn, 5, BPU_6B, w, n);
+}
+
+/* a block by its fields; off if at 1x they do not give the program's own */
+static void by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first,
+                      struct step s, int k, uint32_t cmd, uint32_t need,
+                      uint32_t (*make)(const uint8_t *, struct step,
+                                       uint32_t *)) {
+  uint32_t w[WORDS], n;
+
+  if (sent[chn][k].off || start(chn, cmd, w, &n, need))
+    return;
+  if (!sent[chn][k].n) {
+    make(first, step_of(100), w);
+    if (!same(chn, cmd, w, need)) {
+      sent[chn][k].off = 1;
+      return;
+    }
+  }
+  make(c, s, w);
+  if (cmd == NR_3D) {
+    w[8] = 0; /* the buffers' reset: the program's first send only */
+    /* the weights the daemon goes over to once it runs */
+    for (int i = 67; i < 77; i++)
+      w[i] = 2;
+  }
+  send(chn, k, cmd, w, n);
+}
+
+void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
+                              const uint8_t *first, const char *sensor,
+                              uint32_t gain) {
+  struct step s = step_of(gain);
+
+  if (chn >= CHN || !isp)
+    return;
+  by_gain35(chn, isp, first, s, 0, NR_BAYER, 7, make_bayer35);
+  by_gain35(chn, isp, first, s, 1, NR_YC, 14, make_yc35);
+  by_gain35(chn, isp, first, s, 2, NR_3D, 94, make_temporal35);
+  by_gain35(chn, isp, first, s, 3, SHARPEN, 23, make_sharpen35);
+  by_gain35(chn, isp, first, s, 4, LUMA_NR, 40, make_luma35);
+  if (sensor && !strcmp(sensor, "SC2331"))
+    bpu35(chn, s);
+  for (int i = 0; i < 2; i++) {
+    uint32_t o = i ? TONE35_VPSS : TONE35_BPU;
+
+    if (u32at(isp, o) && u32at(isp, o + 4) != 2)
+      strength35[chn][i] =
+          1 + tz(isp, u32at(isp, o + 4) == 1, o + 8, o + 9, s);
+  }
+}
+
+/* The XM535's tone mapping: the strength by gain where its context is known,
+ * and the level, which has to follow the picture in any case. The tunings
  * hold 0 there (captured before the first frame), and at 0 the BPU scales
  * the whole picture to black. */
 static void level(uint32_t chn, int k, uint32_t cmd, uint32_t stat_cmd) {
-  uint32_t w[WORDS], n, st[10] = {chn};
+  uint32_t w[WORDS], n, st[10] = {chn}, v = strength35[chn][k - 8];
 
   if (start(chn, cmd, w, &n, 6) || xmv200_isp_cmd(stat_cmd, st) < 0 || !st[1])
     return;
+  if (v)
+    w[2] = v - 1;
   w[3] = min_u(st[1], TONE_STAT_MAX);
   send(chn, k, cmd, w, n);
 }
@@ -434,4 +640,7 @@ void xmv200_nr_levels(uint32_t chn) {
   level(chn, 9, TONE_VPSS, TONE_VPSS_STAT);
 }
 
-void xmv200_nr_reset(void) { memset(sent, 0, sizeof(sent)); }
+void xmv200_nr_reset(void) {
+  memset(sent, 0, sizeof(sent));
+  memset(strength35, 0, sizeof(strength35));
+}

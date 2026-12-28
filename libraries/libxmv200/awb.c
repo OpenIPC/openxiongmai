@@ -163,6 +163,8 @@ struct awb {
   int ccm_valid;
   uint8_t weight[64];
   const uint8_t *isp; /* the ISP context in the page (XM530V200), or NULL */
+  const uint8_t *isp35; /* the same of an XM535's page */
+  const char *sensor;
   uint32_t gain;      /* the sensor's total gain, 100 = 1x */
   uint32_t chroma;    /* the chroma gain for it, 0x100 = 1x */
   uint32_t floor, green; /* the zones' floor, and their green above it */
@@ -849,6 +851,10 @@ int xmv200_awb_init(const struct xmv200_isp_cfg *c) {
      * MIPI sensor beside a DVP one). */
     if (t->chip && !strcmp(t->chip, "xm530v200") && at[0] == 0x1a7c)
       a->isp = t->page + off - 0x1188 - 0x868;
+    /* the XM535's: each channel's context from its AWB one - 0x1d78 */
+    if (t->chip && !strncmp(t->chip, "xm535", 5) && at[0] == 0x1d78)
+      a->isp35 = t->page + off - 0x1d78;
+    a->sensor = c->drv ? c->drv->name : NULL;
     xmv200_nr_set_halo(ch, 0);
     a->gain = 100;
     a->chroma = 0; /* none sent: the first one is, whatever it is */
@@ -943,6 +949,8 @@ void xmv200_awb_set_gain(uint32_t chn, uint32_t gain) {
     awb[chn].gain = gain;
     black_level(chn, &awb[chn]);
     xmv200_nr_set_gain(chn, awb[chn].isp, awb[0].isp, gain);
+    xmv200_nr_set_gain_xm535(chn, awb[chn].isp35, awb[0].isp35,
+                             awb[chn].sensor, gain);
   }
 }
 
