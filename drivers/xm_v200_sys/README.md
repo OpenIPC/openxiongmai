@@ -5,7 +5,7 @@
 | `/dev/sys` ioctl | |
 |------------------|-|
 | `0x400c5300` | the bind table: 64 entries of `{src mod, dev, chn, dst mod, dev, chn}`, the whole 0x600 bytes each call; shown in `/proc/umap/sys` (the modules bind through their own calls; the table is for the record) |
-| `0x40085301` | `{register, value}`: writes a register of the clock block (`0x20000000`, its first 0x80 bytes), then locks the block again (0 to `+0`) |
+| `0x40085301` | `{register, value}`: unlocks the clock block (`0x20000000`, its first 0x80 bytes) with 1 to `+0`, writes a register, then locks it again (0 to `+0`); a write to the locked block is dropped |
 | `0x40085302` | `{register, value}`: reads one |
 
 `sys_set_clk()` and `sys_get_clk()` are the same calls for modules; the XM535's `isp.ko` uses them. The older chips' `sys.ko` has only the bind table; the clock calls do no harm there.

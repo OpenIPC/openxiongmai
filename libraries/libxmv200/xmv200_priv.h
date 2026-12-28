@@ -52,8 +52,8 @@ struct xmv200_isp_cfg {
 struct xmv200_chip {
   const char *name;
   const char *engine;   /* the H.265 engine (xmv200_venc_set_engine) */
-  int sys_clocks;       /* the ISP PLL through sys.ko (0x40085301), the
-                         * sensor clocks left to the module loader */
+  int sys_clocks;       /* the PLLs through sys.ko (0x40085301); 0x74 and
+                         * 0x78 left to the module loader */
   int vi_window;        /* VICU windows through /dev/mem before isp.ko */
   int vi_sync2;         /* the receiver's sync timeouts at 0x430c and 0x4310 */
   int frame_answer;     /* every frame wait answered with 0x4964/0x4965 */
@@ -112,6 +112,10 @@ struct xmv200_model {
   const char *family;     /* its tunings' */
   const char *sns_family; /* its libsns's own tables for modes, or NULL */
   int multi_sync, multi_lanes; /* several sensors: frame-synced on lanes */
+  /* the MCLK pads, where the chips of a family differ in them (the
+   * XM535s'): beside the chip's own mclk_pads */
+  const struct xmv200_reg *mclk_pads;
+  int n_mclk_pads;
 };
 /* the chip's (NULL or unknown: the XM530V200's) */
 const struct xmv200_model *xmv200_model_of(const char *chip);

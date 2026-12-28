@@ -9,8 +9,9 @@
  * through their own calls; the table is for the record.
  *
  * On the XM535 it also reaches the clock block (0x20000000, its first 0x80
- * bytes) for user space and isp.ko: 0x40085301 {register, value} writes one
- * and locks the block again (0 to +0), 0x40085302 reads one;
+ * bytes) for user space and isp.ko: 0x40085301 {register, value} unlocks the
+ * block (1 to +0; a write to a locked one is dropped), writes one and locks
+ * it again (0 to +0), 0x40085302 reads one;
  * sys_set_clk()/sys_get_clk() are the same for modules.
  */
 
@@ -53,6 +54,7 @@ int sys_set_clk(u32 reg, u32 val)
 		return -1;
 	}
 	spin_lock_irqsave(&clk_lock, flags);
+	writel(1, clk); /* unlocked: a write is dropped otherwise */
 	writel(val, clk + reg);
 	writel(0, clk); /* locked again */
 	spin_unlock_irqrestore(&clk_lock, flags);
