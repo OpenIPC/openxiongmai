@@ -188,6 +188,8 @@ void xmv200_nr_set_gain(uint32_t chn, const uint8_t *isp, const uint8_t *first,
  * overshoot and undershoot (255: none left); 0: the tables' */
 void xmv200_nr_set_halo(uint32_t chn, uint8_t least);
 void xmv200_nr_reset(void);
+/* a new frame on the XM535: the tone mapping's level from its histograms */
+void xmv200_nr_levels(uint32_t chn);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
 #define XMV200_IMG_BLOCKS 14
