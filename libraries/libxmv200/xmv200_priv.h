@@ -194,6 +194,8 @@ void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
                               uint32_t gain);
 /* a new frame on the XM535: the tone mapping's level from its histograms */
 void xmv200_nr_levels(uint32_t chn);
+/* a 16-step table of the daemon's (1x, 2x, 4x ..) at a gain, 100 = 1x */
+uint32_t xmv200_by_gain(const uint8_t t[16], uint32_t gain);
 /* the last of the image blocks (0x49de luma/chroma gains, 0x49df tone
  * curve, 0x49e4 hue, 0x49f0 sharpening) a channel's program sent, or NULL */
 #define XMV200_IMG_BLOCKS 14
