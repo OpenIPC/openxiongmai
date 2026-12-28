@@ -14,7 +14,7 @@ The XM232 (`USB0_CHIP=xm232`) has its controller at 0x50200000, IRQ 55, and sets
 
 The sequences and the device are `xm_usb0.ko`'s, from its disassembly. Unloading unregisters the device.
 
-The XM530V200 and XM535 builds also set the core's VBUS-valid override (`GOTGCTL` bits 2 and 3), which `xm_usb0.ko` does not. On an X6E-WEQ (XM535D1, OpenIPC/firmware#3377) `open_dwc2` logged "Overcurrent change detected", the port had no power (`HPRT0` 0x00020400) and the USB Wi-Fi never appeared; with the bits set by hand and `dwc2` bound again, it enumerated at high speed. This is the fault of the DVRs below. The vendor `dwc2.ko` gets by without the override because it leaves HNP and SRP off, as `open_dwc2` now does too. The override was not tried on an XM530V200 board, and the XM232 build does not set it.
+The XM530V200 and XM535 builds also set the core's VBUS-valid override (`GOTGCTL` bits 2 and 3), which `xm_usb0.ko` does not. On an X6E-WEQ (XM535D1, OpenIPC/firmware#3377) `open_dwc2` logged "Overcurrent change detected", the port had no power (`HPRT0` 0x00020400) and the USB Wi-Fi never appeared; with the bits set by hand and `dwc2` bound again, it enumerated at high speed. This is the fault of the DVRs below. The vendor `dwc2.ko` gets by without the override because it leaves HNP and SRP off, as `open_dwc2` now does too: on the X6E-WEQ that alone keeps the port powered (`HPRT0` 0x00001005), and with the override as well the Wi-Fi enumerated, joined a network and passed pings. The override was not tried on an XM530V200 board, and the XM232 build does not set it.
 
 ## XM8521DV200 (`USB0_CHIP=xm8521dv200`)
 
