@@ -256,7 +256,9 @@ struct xmv200_frame {
   uint64_t pts;
   uint32_t priv[12];
 };
-int xmv200_frame_get(struct xmv200_frame *f); /* waits up to 2 s */
+/* waits up to 2 s; the pictures a change of mirror or flip spoils are left
+ * out, three or four of each stream */
+int xmv200_frame_get(struct xmv200_frame *f);
 void xmv200_frame_release(struct xmv200_frame *f);
 
 /* Auto exposure and white balance of the board's sensors: give it every

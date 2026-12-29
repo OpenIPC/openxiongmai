@@ -782,6 +782,45 @@ static uint32_t frame_ms(void) {
   return 1000 * xmv200_ae_slow() / fps + 1;
 }
 
+/*
+ * The pictures taken while a sensor turns. A MIS2009 takes a new mirror with
+ * its next frame and a new flip up to a frame later, so the window cannot be
+ * moved with both and a frame comes out magenta; the fixed lens of an
+ * IPG-X6-WEQ2 also gives one with its upper half black, wherever in the frame
+ * the flip is written (OpenIPC/majestic#496). None that began from a frame
+ * before the change to two after it is handed out. Frame times are the start
+ * of the capture, on CLOCK_MONOTONIC.
+ */
+static uint32_t turn_from, turn_to; /* ms */
+static int turning;
+
+void xmv200_isp_turn_begin(void) {
+  const uint32_t t = now_ms();
+
+  __atomic_store_n(&turn_from, t - frame_ms(), __ATOMIC_RELAXED);
+  __atomic_store_n(&turn_to, t + 1000, __ATOMIC_RELAXED); /* until its end */
+  __atomic_store_n(&turning, 1, __ATOMIC_RELEASE);
+}
+
+void xmv200_isp_turn_end(void) {
+  __atomic_store_n(&turn_to, now_ms() + 2 * frame_ms(), __ATOMIC_RELEASE);
+}
+
+int xmv200_isp_turning(uint64_t pts) {
+  const uint32_t t = (uint32_t)(pts / 1000);
+
+  if (!__atomic_load_n(&turning, __ATOMIC_ACQUIRE))
+    return 0;
+  const uint32_t to = __atomic_load_n(&turn_to, __ATOMIC_ACQUIRE);
+
+  if ((int32_t)(now_ms() - to) > 1000) { /* long over */
+    __atomic_store_n(&turning, 0, __ATOMIC_RELAXED);
+    return 0;
+  }
+  return (int32_t)(t - __atomic_load_n(&turn_from, __ATOMIC_RELAXED)) >= 0 &&
+         (int32_t)(to - t) >= 0;
+}
+
 /* isp.ko's frame signal comes as the capture takes the picture's second
  * line, so the gap begins a picture's lines later. */
 int xmv200_isp_wait_gap(uint32_t c) {

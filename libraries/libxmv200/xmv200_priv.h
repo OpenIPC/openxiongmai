@@ -160,6 +160,11 @@ int xmv200_isp_cmd(uint32_t cmd, void *arg);
 /* the running ISP's configuration, or NULL */
 const struct xmv200_isp_cfg *xmv200_isp_running(void);
 int xmv200_isp_flip_window(uint32_t c);
+/* around a change of the running sensors' mirror and flip: the pictures it
+ * spoils are those xmv200_isp_turning() (by their pts, in us) */
+void xmv200_isp_turn_begin(void);
+void xmv200_isp_turn_end(void);
+int xmv200_isp_turning(uint64_t pts);
 /* channel c's sensor from now on, set up as at the start (its driver's
  * runs) but with its DVP outputs off; its AE held (xmv200_ae_hold) */
 void xmv200_isp_set_sensor(uint32_t c, const struct xmv200_isp_sensor *s);
