@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Runs libxmv200 nn.c's parse() and validate() on a .dpu on the build
- * machine (MMZ stubbed): what the camera's runtime would refuse at load.
+/* Runs libxmv200 nn.c's parse() and validate() on a .dpu (XMV1 or
+ * XMV3) on the build machine (MMZ stubbed): what the camera's runtime would refuse at load.
  *
  *   cc -I../../libraries/libxmv200 -o host_check host_check.c -lm
  *   ./host_check model.dpu
@@ -25,6 +25,8 @@ int xmv200_mmz_flush(const struct xmv200_buf *b, uint32_t o, uint32_t l) {
   (void)l;
   return 0;
 }
+
+const char *xmv200_chip_name(void) { return "xm530v200"; }
 
 int main(int argc, char **argv) {
   static uint8_t buf[32 << 20];

@@ -5,12 +5,13 @@
  *
  *   xmv200-nn MODEL.dpu INPUT [-n RUNS] [-u LAST_SEGMENT] [-d DIR]
  *
- * INPUT is the network's input as planar u8 (C planes of H rows of W), or
- * "zero". Prints the time of each run and a checksum of the outputs (the
- * same input must give the same outputs), and for a two-scale person
- * detector (pd_s: d1/d2 box and cls) the boxes it finds. -d writes each
+ * INPUT is the network's input as planar u8 (C planes of H rows of W; for an
+ * XM535's XMV3 model an NV12 picture of W x H), or "zero". Prints the time of each run and a checksum of the outputs (the
+ * same input must give the same outputs), and for a vendor person
+ * detector (pd_s) the boxes it finds. -d writes each
  * output, and the work area, to DIR.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,28 +72,37 @@ struct box {
   int x1, y1, x2, y2;
 };
 
+static float value(const struct xmv200_nn_tensor *t, size_t at) {
+  const int q = t->u8 ? (int)(uint8_t)t->data[at] : (int)t->data[at];
+
+  return (float)(q - t->zp) * t->scale;
+}
+
 /* a scale: cls above thr with two of the three cells right and below too;
- * the box is the cell's centre less/plus four distances in strides */
+ * the box is the cell's centre less/plus four distances in strides, of
+ * which an XMV3 detector gives the logarithm */
 static int decode(const struct xmv200_nn_tensor *cls,
                   const struct xmv200_nn_tensor *box, float stride, float thr,
                   struct box *out, int n, int cap) {
-  const int t = (int)(thr * (float)(1 << cls->fl));
-  const float k = 1.0f / (float)(1 << box->fl);
-
-#define C(r, c) (cls->data[(r) * cls->pitch + (c)] > t)
+#define C(r, c) (value(cls, (r) * cls->pitch + (c)) > thr)
   for (uint32_t r = 0; r + 1 < cls->h; r++)
     for (uint32_t c = 0; c + 1 < cls->w; c++) {
       float cx = ((float)c + 0.5f) * stride, cy = ((float)r + 0.5f) * stride;
       const size_t plane = box->h * box->pitch, at = r * box->pitch + c;
+      float d[4];
 
       if (!C(r, c) || C(r + 1, c) + C(r, c + 1) + C(r + 1, c + 1) < 2 ||
           n >= cap)
         continue;
-      out[n].score = cls->data[r * cls->pitch + c] / (float)(1 << cls->fl);
-      out[n].x1 = (int)(cx - box->data[at] * k * stride);
-      out[n].y1 = (int)(cy - box->data[plane + at] * k * stride);
-      out[n].x2 = (int)(cx + box->data[2 * plane + at] * k * stride);
-      out[n].y2 = (int)(cy + box->data[3 * plane + at] * k * stride);
+      for (int k = 0; k < 4; k++) {
+        d[k] = value(box, (size_t)k * plane + at);
+        d[k] = (box->u8 ? expf(d[k]) : d[k]) * stride;
+      }
+      out[n].score = value(cls, r * cls->pitch + c);
+      out[n].x1 = (int)(cx - d[0]);
+      out[n].y1 = (int)(cy - d[1]);
+      out[n].x2 = (int)(cx + d[2]);
+      out[n].y2 = (int)(cy + d[3]);
       n++;
     }
 #undef C
@@ -118,7 +128,14 @@ static int by_score(const void *a, const void *b) {
   return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
 
-static void persons(struct xmv200_nn *nn, float thr) {
+static int scale_ok(const struct xmv200_nn_tensor *c,
+                    const struct xmv200_nn_tensor *b) {
+  /* a box map of four channels over each score map's cells, rows alike */
+  return c && b && c->c == 1 && b->c == 4 && b->h == c->h && b->w == c->w &&
+         b->pitch == c->pitch;
+}
+
+static void persons(struct xmv200_nn *nn, uint32_t in_w, float thr) {
   const struct xmv200_nn_tensor *c1 = find(nn, "d1_cls"),
                                 *b1 = find(nn, "d1_box"),
                                 *c2 = find(nn, "d2_cls"),
@@ -126,18 +143,18 @@ static void persons(struct xmv200_nn *nn, float thr) {
   static struct box b[500];
   int n = 0;
 
-  /* a box map of four channels over each score map's cells, rows alike,
-   * and fixed points a shift can take */
-  for (int s = 0; s < 2; s++) {
-    const struct xmv200_nn_tensor *c = s ? c2 : c1, *b = s ? b2 : b1;
-
-    if (!c || !b || c->c != 1 || b->c != 4 || b->h != c->h ||
-        b->w != c->w || b->pitch != c->pitch || c->fl < 0 || c->fl > 15 ||
-        b->fl < 0 || b->fl > 15)
+  if (c1 && c2) {
+    if (!scale_ok(c1, b1) || !scale_ok(c2, b2))
       return;
+    n = decode(c1, b1, 8.0f, thr, b, n, 500);
+    n = decode(c2, b2, 16.0f, thr, b, n, 500);
+  } else { /* the XM535's: one scale */
+    c1 = find(nn, "Sigmoid__");
+    b1 = find(nn, "Conv__d2_box");
+    if (!scale_ok(c1, b1))
+      return;
+    n = decode(c1, b1, (float)(in_w / c1->w), thr, b, n, 500);
   }
-  n = decode(c1, b1, 8.0f, thr, b, n, 500);
-  n = decode(c2, b2, 16.0f, thr, b, n, 500);
   qsort(b, (size_t)n, sizeof(b[0]), by_score);
   for (int i = 0; i < n; i++) {
     if (b[i].score < 0)
@@ -156,7 +173,8 @@ int main(int argc, char **argv) {
   int runs = 1, last = 1000, opt;
   const char *dir = NULL;
   float thr = 0.6f;
-  uint8_t *in;
+  size_t in_size;
+  uint8_t *in, *nv12;
   const uint8_t **planes;
 
   while ((opt = getopt(argc, argv, "n:u:d:t:")) != -1)
@@ -185,19 +203,27 @@ int main(int argc, char **argv) {
   }
   xmv200_nn_input_shape(nn, &c, &h, &w);
   printf("input %ux%ux%u, %d outputs\n", c, h, w, xmv200_nn_outputs(nn));
-  in = calloc(c, h * w);
+  nv12 = xmv200_nn_input_nv12(nn);
+  in_size = nv12 ? h * w * 3 / 2 : c * h * w;
+  in = calloc(1, in_size);
+  if (!in)
+    return 1;
+  if (nv12) /* "zero" is a black picture */
+    memset(in + h * w, 128, h * w / 2);
   if (strcmp(argv[optind + 1], "zero")) {
     FILE *f = fopen(argv[optind + 1], "rb");
 
-    if (!f || fread(in, 1, c * h * w, f) != c * h * w) {
-      fprintf(stderr, "%s: want %u bytes\n", argv[optind + 1], c * h * w);
+    if (!f || fread(in, 1, in_size, f) != in_size) {
+      fprintf(stderr, "%s: want %zu bytes\n", argv[optind + 1], in_size);
       return 1;
     }
     fclose(f);
   }
   planes = calloc(c, sizeof(*planes));
-  if (!in || !planes)
+  if (!planes)
     return 1;
+  if (nv12)
+    memcpy(nv12, in, in_size);
   for (uint32_t i = 0; i < c; i++)
     planes[i] = in + i * h * w;
   for (int r = 0; r < runs; r++) {
@@ -222,15 +248,17 @@ int main(int argc, char **argv) {
   }
   for (int i = 0; i < xmv200_nn_outputs(nn); i++) {
     const struct xmv200_nn_tensor *t = xmv200_nn_output(nn, i);
-    int lo = 127, hi = -128, nz = 0;
+    int lo = 255, hi = -128, nz = 0;
 
     for (uint32_t k = 0; k < t->c * t->h * t->pitch; k++) {
-      lo = t->data[k] < lo ? t->data[k] : lo;
-      hi = t->data[k] > hi ? t->data[k] : hi;
+      const int q = t->u8 ? (int)(uint8_t)t->data[k] : (int)t->data[k];
+
+      lo = q < lo ? q : lo;
+      hi = q > hi ? q : hi;
       nz += t->data[k] != 0;
     }
-    printf("%s %ux%ux%u fl %d: min %d max %d nonzero %d\n", t->name, t->c,
-           t->h, t->w, t->fl, lo, hi, nz);
+    printf("%s %ux%ux%u zero %d scale %g: min %d max %d nonzero %d\n",
+           t->name, t->c, t->h, t->w, t->zp, (double)t->scale, lo, hi, nz);
     if (dir)
       save(dir, t->name, t->data, t->c * t->h * t->pitch);
   }
@@ -240,7 +268,7 @@ int main(int argc, char **argv) {
 
     save(dir, "pool", pool, size);
   }
-  persons(nn, thr);
+  persons(nn, w, thr);
   xmv200_nn_close(nn);
   return 0;
 usage:

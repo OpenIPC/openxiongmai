@@ -17,6 +17,13 @@
  *
  * Tensors are int8, planar (NCHW), each row padded to 16 bytes; a value is
  * q * 2^-fl.
+ *
+ * The XM535's accelerator takes "XMV3" files: the same layout with uint8
+ * tensors of a zero point and a scale, register images of 336 bytes (then
+ * int32 biases, int16 PReLU slopes and a sigmoid's table), and a command of
+ * 9 words. Its first layer reads an NV12 picture itself, so there is no
+ * input conversion. Worked out from the X6E-WEQ's vendor library and the
+ * register images it left in memory for pd_s_d1_xmdpu1_1.dpu.
  */
 #include <errno.h>
 #include <math.h>
@@ -31,6 +38,7 @@
 #include "xmv200.h"
 
 #define NN_SUBMIT 0x80186300 /* 6 words: XM530V200's nn.ko */
+#define NN_SUBMIT9 0x80246300 /* 9 words: the XM535's */
 #define NN_QUERY 0xc0046301  /* {wait, handle, done} */
 #define NN_DROP 0xc0046302
 
@@ -39,7 +47,7 @@
 #define MAX_NODES 256
 #define MAX_IN_C 512 /* the input's channels */
 #define MAX_SEGS 64
-#define MAX_IN 2
+#define MAX_IN 4
 #define ABSENT 0x7fff
 
 /* a register image's address fields (byte offsets) */
@@ -50,12 +58,27 @@
 #define D_ADD_IN1 136
 #define D_ADD_OUT 152 /* and its output */
 #define D_IS_ADD 0x80 /* in the image's first byte */
+#define D_SIZE 176    /* the image, before its biases */
+
+/* XMV3's: the input, weights and output of a plain layer as above */
+#define D3_Y 178       /* the first layer's: the picture's luma */
+#define D3_UV 184      /* and chroma */
+#define D3_ADD_IN0 232 /* an element-wise add: its two inputs */
+#define D3_ADD_IN1 248
+#define D3_ADD_OUT 264
+#define D3_SIZE 336
+#define NO_LAYER 0xffffffffu /* the first layer's input: the picture */
+#define TO_CONV 3 /* nn_node.to: the convolution of a fused layer */
 
 /* the vendor's numbering; 200 and up are ours (tools/xmdpu writes them) */
 enum {
   OP_INPUT = 0,
   OP_DECONV = 17,
+  OP_CONCAT = 19, /* of channels, in place already: see validate() */
+  OP_ADD = 26,
   OP_CROP = 30,
+  OP_CONV_ADD = 41, /* XMV3: a convolution and an add in one layer */
+  OP_CONV_ADD2 = 42,
   OP_UPSAMPLE = 200, /* nearest, by an integer factor: prm factor */
   OP_MAXPOOL = 201,  /* padding never wins: prm k, s, pad */
   OP_SLICE = 202,    /* rows or columns: prm axis (2 H, 3 W), start, step */
@@ -67,6 +90,7 @@ struct nn_node {
   char name[64];
   int dpu; /* an accelerator layer, else the CPU's */
   uint32_t op;
+  uint32_t to; /* XMV3: how the next layer takes the output */
   int n_in;
   struct {
     uint32_t seg, node;
@@ -76,10 +100,12 @@ struct nn_node {
   int internal; /* 0: a model output, in its own buffer */
   uint32_t c, h, w;
   int fl;
+  int zp; /* XMV3: (q - zp) * scale */
+  float scale;
   /* accelerator */
   uint32_t desc_off, desc_len, wt_off, wt_len;
   int has_bias, has_l87, lut;
-  uint32_t l87;
+  uint32_t l86, l87; /* how many biases, PReLU slopes */
   /* CPU */
   uint32_t prm[16];
   int n_prm;
@@ -96,7 +122,8 @@ struct nn_seg {
 };
 
 struct xmv200_nn {
-  struct xmv200_buf fw, pool;
+  int v3; /* an XMV3 file */
+  struct xmv200_buf fw, pool, nv12;
   struct xmv200_buf outbuf[XMV200_NN_OUTPUTS];
   struct xmv200_nn_tensor out[XMV200_NN_OUTPUTS];
   int n_out;
@@ -196,6 +223,29 @@ static int r_quant_any(struct rd *r, int *fl, uint32_t *dtype_out) {
 
 static int r_quant(struct rd *r, int *fl) { return r_quant_any(r, fl, NULL); }
 
+/* A tensor's, in either format: int8 at a fixed point, or XMV3's uint8 with
+ * a zero point and a scale */
+static void r_tensor_q(struct rd *r, int v3, int *fl, int *zp, float *scale) {
+  uint32_t z;
+
+  *zp = 0;
+  *scale = 0;
+  if (!v3) {
+    if (!r_quant(r, fl))
+      *scale = ldexpf(1.0f, -*fl);
+    return;
+  }
+  *fl = 0;
+  if (r_u32(r) != 0 || r_u32(r) != 1)
+    r->bad = 1;
+  z = r_u32(r);
+  *scale = r_f32(r);
+  if (z > 255 || !isfinite(*scale) || *scale <= 0)
+    r->bad = 1;
+  else
+    *zp = (int)z;
+}
+
 /* a tensor's shape: ndim, dims (NCHW) */
 static void r_dims(struct rd *r, uint32_t *c, uint32_t *h, uint32_t *w,
                    uint32_t *all) {
@@ -289,7 +339,10 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
     uint32_t a, b, wlen, dlen;
   } hdr[MAX_NODES];
 
-  if (len < 0x110 || memcmp(p, "XMV1", 4))
+  if (len < 0x118)
+    return -1;
+  nn->v3 = !memcmp(p, "XMV3", 4);
+  if (!nn->v3 && memcmp(p, "XMV1", 4))
     return -1;
   r.at = 0x20;
   n_in = r_u32(&r);
@@ -300,15 +353,23 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
   nn->in_scale = r_f32(&r);
   for (int i = 0; i < 3; i++)
     nn->in_mean[i] = r_f32(&r);
+  /* XMV3: the accelerator reads the picture itself (1), as NV12 (3); the
+   * vendor's library knows other ways, no such file met */
+  if (nn->v3 && (r_u32(&r) != 1 || r_u32(&r) != 3))
+    return -1;
   /* the input */
   if (r_u32(&r), r_u32(&r) != 0)
     return -1;
   {
     char name[64];
+    int zp;
+    float scale;
 
     r_name(&r, name, sizeof(name));
     r_dims(&r, &nn->in_c, &nn->in_h, &nn->in_w, NULL);
-    r_quant(&r, &nn->in_fl);
+    r_tensor_q(&r, nn->v3, &nn->in_fl, &zp, &scale);
+    if (nn->v3 && (zp != 0 || scale != 1.0f))
+      return -1;
     r_u32(&r);
   }
   /* a picture's one or three planes; any tensor, for a single layer's
@@ -325,7 +386,8 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
       continue;
     r_name(&r, out_name[nn->n_out], sizeof(out_name[0]));
     r_dims(&r, &t->c, &t->h, &t->w, NULL);
-    r_quant(&r, &t->fl);
+    r_tensor_q(&r, nn->v3, &t->fl, &t->zp, &t->scale);
+    t->u8 = nn->v3;
     out_id[nn->n_out] = r_u32(&r);
     nn->n_out++;
   }
@@ -376,7 +438,7 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
           n->in[i].node = r_u32(&r);
         }
         r_u32(&r); /* the output's index */
-        r_u32(&r);
+        n->to = r_u32(&r);
         l86 = r_u32(&r);
         l87 = r_u32(&r);
         n->lut = r_u8(&r);
@@ -385,20 +447,22 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
         r_u32(&r); /* the tensor */
         n->internal = r_u32(&r) != 0;
         r_dims(&r, &n->c, &n->h, &n->w, NULL);
-        r_quant(&r, &n->fl);
+        r_tensor_q(&r, nn->v3, &n->fl, &n->zp, &n->scale);
         n->has_bias = l86 != ABSENT;
         n->has_l87 = l87 != ABSENT;
         if (n->has_bias) {
           uint32_t m = r_u32(&r);
 
-          if (m > 64)
+          if (m > 64 || (nn->v3 && m != 1))
             return -1;
-          r_skip(&r, 4 * (size_t)m);
+          n->l86 = m ? r_u32(&r) : 0;
+          if (m > 1)
+            r_skip(&r, 4 * (size_t)(m - 1));
         }
         if (n->has_l87) {
           uint32_t m = r_u32(&r);
 
-          if (m > 64)
+          if (m > 64 || (nn->v3 && m != 1))
             return -1;
           n->l87 = m ? r_u32(&r) : 0;
           if (m > 1)
@@ -436,7 +500,7 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
         r_u32(&r); /* the tensor */
         n->internal = r_u32(&r) != 0;
         r_dims(&r, &n->c, &n->h, &n->w, NULL);
-        r_quant(&r, &n->fl);
+        r_tensor_q(&r, nn->v3, &n->fl, &n->zp, &n->scale);
         if (f182 != ABSENT)
           r_const(&r, &n->bias.off, &n->bias.len, n->bias.dims, &n->bias.fl);
         if (f181 != ABSENT)
@@ -457,7 +521,7 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
     if (nn->node[i].dpu) {
       nn->node[i].desc_off = (uint32_t)r.at;
       r_skip(&r, nn->node[i].desc_len);
-      if (nn->node[i].desc_len < 176)
+      if (nn->node[i].desc_len < (nn->v3 ? D3_SIZE : D_SIZE))
         return -1;
     }
   for (int i = 0; i < nn->n_node; i++)
@@ -478,10 +542,14 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
         n->output = o;
         memcpy(nn->out[o].name, out_name[o], sizeof(nn->out[o].name));
       }
-    for (int k = 0; k < n->n_in; k++)
+    for (int k = 0; k < n->n_in; k++) {
+      if (nn->v3 && !i && n->in[k].seg == NO_LAYER &&
+          n->in[k].node == NO_LAYER)
+        continue; /* the picture */
       if (n->in[k].seg >= (uint32_t)nn->n_seg ||
           n->in[k].node >= (uint32_t)nn->seg[n->in[k].seg].n)
         return -1;
+    }
   }
   for (int o = 0; o < nn->n_out; o++)
     if (!nn->out[o].name[0])
@@ -489,8 +557,11 @@ static int parse(struct xmv200_nn *nn, const uint8_t *p, size_t len) {
   return 0;
 }
 
+/* the layer an input comes from, NULL for the picture (XMV3's first layer) */
 static struct nn_node *src_of(struct xmv200_nn *nn, const struct nn_node *n,
                               int k) {
+  if (n->in[k].seg == NO_LAYER)
+    return NULL;
   return &nn->node[nn->seg[n->in[k].seg].first + (int)n->in[k].node];
 }
 
@@ -503,6 +574,44 @@ static uint64_t bytes_of(uint32_t c, uint32_t h, uint32_t w) {
   return (uint64_t)c * h * pitch_of(w);
 }
 
+/* What follows a layer's register image, in 16-byte blocks: its biases, then
+ * its PReLU slopes or its table */
+static uint32_t v3_bias(const struct nn_node *n) {
+  return n->has_bias ? (4 * n->l86 + 15) / 16 : 0;
+}
+
+static uint32_t v3_more(const struct nn_node *n) {
+  if (n->lut)
+    return 0x2000 / 16;
+  return n->has_l87 ? (2 * n->l87 + 15) / 16 : 0;
+}
+
+/* An XMV3 accelerator layer: its inputs the ones patch3() has a place for,
+ * and its image as long as the command will say it is */
+static int validate3(struct xmv200_nn *nn, const struct nn_node *n,
+                     const uint8_t *d) {
+  const int add = !!(d[0] & D_IS_ADD);
+
+  if (n->l86 > 4096 || n->l87 > 4096 ||
+      n->desc_len != D3_SIZE + 16 * (v3_bias(n) + v3_more(n)))
+    return -1;
+  if (!add)
+    return n->n_in == 1 && n->op != OP_ADD && n->op != OP_CONV_ADD &&
+                   n->op != OP_CONV_ADD2
+               ? 0
+               : -1;
+  if (n->n_in != 2 || !src_of(nn, n, 0) || !src_of(nn, n, 1))
+    return -1;
+  if (n->op == OP_ADD)
+    return 0;
+  if (n->op != OP_CONV_ADD && n->op != OP_CONV_ADD2)
+    return -1;
+  /* one is convolved, the other added */
+  return (src_of(nn, n, 0)->to == TO_CONV) != (src_of(nn, n, 1)->to == TO_CONV)
+             ? 0
+             : -1;
+}
+
 /* What the file says is taken only where this library can run it as said:
  * every tensor inside the work area (or matching its output buffer), every
  * layer with the inputs its operation reads, the CPU layers' parameters
@@ -511,6 +620,15 @@ static uint64_t bytes_of(uint32_t c, uint32_t h, uint32_t w) {
 static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
   int e;
 
+  if (nn->v3) {
+    /* the picture as it is: whole 16-byte rows, whole chroma pairs */
+    if (nn->in_scale != 1.0f || nn->in_mean[0] != 0 || nn->in_mean[1] != 0 ||
+        nn->in_mean[2] != 0 || nn->in_c != 3 || !nn->in_w ||
+        (nn->in_w & 15) || (nn->in_h & 1) || nn->in_h > 2048 ||
+        !nn->node[0].dpu || nn->node[0].n_in != 1 || src_of(nn, nn->node, 0))
+      return -1;
+    goto layers;
+  }
   if (!isfinite(nn->in_scale) || nn->in_scale <= 0 ||
       frexpf(nn->in_scale, &e) != 0.5f || e - 1 < -8 || e - 1 > 8)
     return -1;
@@ -527,6 +645,7 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
       return -1;
     nn->in_mean_i[c] = (int)m;
   }
+layers:
   for (int i = 0; i < nn->n_node; i++) {
     struct nn_node *n = &nn->node[i];
 
@@ -535,15 +654,24 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
     if (n->output >= 0) {
       const struct xmv200_nn_tensor *t = &nn->out[n->output];
 
-      if (t->c != n->c || t->h != n->h || t->w != n->w || t->fl != n->fl)
+      if (t->c != n->c || t->h != n->h || t->w != n->w || t->fl != n->fl ||
+          t->zp != n->zp || t->scale != n->scale)
         return -1;
     } else if (!n->internal ||
                n->out_off + bytes_of(n->c, n->h, n->w) > pool) {
       return -1;
     }
     for (int k = 0; k < n->n_in; k++)
-      if (!shape_ok(src_of(nn, n, k)))
+      if (src_of(nn, n, k) && !shape_ok(src_of(nn, n, k)))
         return -1;
+    if (nn->v3 && n->dpu) {
+      if (validate3(nn, n, file + n->desc_off))
+        return -1;
+      continue;
+    }
+    /* the CPU's other operations are for int8 at a fixed point */
+    if (nn->v3 && n->op != OP_CONCAT)
+      return -1;
     if (n->dpu) {
       if (n->n_in != (file[n->desc_off] & D_IS_ADD ? 2 : 1))
         return -1;
@@ -568,6 +696,27 @@ static int validate(struct xmv200_nn *nn, const uint8_t *file, uint32_t pool) {
           n->prm[5] != 1 || n->c != s->c || sh < 1 || sh > 15 ||
           n->wts.len < 16 * n->c || n->bias.len < 2 * n->c ||
           n->h > 2 * s->h || n->w > 2 * s->w)
+        return -1;
+      break;
+    }
+    case OP_CONCAT: {
+      /* the compiler laid the inputs out one after another where the
+       * output is, at its quantisation: nothing to do when it runs */
+      uint32_t at = n->out_off, c = 0;
+
+      if (n->n_in < 1 || n->output >= 0)
+        return -1;
+      for (int k = 0; k < n->n_in; k++) {
+        const struct nn_node *s = src_of(nn, n, k);
+
+        if (!s || s->output >= 0 || s->h != n->h || s->w != n->w ||
+            s->fl != n->fl || s->zp != n->zp || s->scale != n->scale ||
+            s->out_off != at)
+          return -1;
+        at += (uint32_t)bytes_of(s->c, s->h, s->w);
+        c += s->c;
+      }
+      if (c != n->c)
         return -1;
       break;
     }
@@ -691,6 +840,31 @@ static void copy_out(uint8_t *dst, const uint8_t *src, size_t n) {
     dst[i] = src[i];
 }
 
+static void patch3(struct xmv200_nn *nn, struct nn_node *n, uint8_t *d) {
+  if (!src_of(nn, n, 0)) {
+    put32(d + D3_Y, nn->nv12.phys);
+    put32(d + D3_UV, nn->nv12.phys + nn->in_w * nn->in_h);
+    put32(d + D_OUT, out_phys(nn, n));
+  } else if (!(d[0] & D_IS_ADD)) {
+    put32(d + D_IN, out_phys(nn, src_of(nn, n, 0)));
+    put32(d + D_OUT, out_phys(nn, n));
+  } else if (n->op == OP_ADD) {
+    put32(d + D3_ADD_IN0, out_phys(nn, src_of(nn, n, 0)));
+    put32(d + D3_ADD_IN1, out_phys(nn, src_of(nn, n, 1)));
+    put32(d + D3_ADD_OUT, out_phys(nn, n));
+  } else {
+    /* one input convolved, and the other added to that */
+    const int conv = src_of(nn, n, 1)->to == TO_CONV;
+
+    put32(d + D_IN, out_phys(nn, src_of(nn, n, conv)));
+    put32(d + D3_ADD_IN0, out_phys(nn, src_of(nn, n, !conv)));
+    put32(d + D3_ADD_IN1, out_phys(nn, src_of(nn, n, !conv)));
+    put32(d + D_OUT, out_phys(nn, n));
+    put32(d + D3_ADD_OUT, out_phys(nn, n));
+  }
+  put32(d + D_WEIGHTS, nn->fw.phys + n->wt_off);
+}
+
 /* the addresses into each accelerator layer's register image, in the
  * file's copy (before the first pass the buffers are not there: phys 0) */
 static void patch(struct xmv200_nn *nn, uint8_t *file) {
@@ -700,6 +874,10 @@ static void patch(struct xmv200_nn *nn, uint8_t *file) {
 
     if (!n->dpu)
       continue;
+    if (nn->v3) {
+      patch3(nn, n, d);
+      continue;
+    }
     if (d[0] & D_IS_ADD) {
       put32(d + D_ADD_IN0, out_phys(nn, src_of(nn, n, 0)));
       put32(d + D_ADD_IN1, out_phys(nn, src_of(nn, n, 1)));
@@ -713,6 +891,16 @@ static void patch(struct xmv200_nn *nn, uint8_t *file) {
 }
 
 static uint8_t *keep_consts(struct xmv200_nn *nn, const uint8_t *file);
+
+/* Whether this chip's accelerator is the one the file is for. The driver
+ * answers a command of the other length with success and runs nothing. */
+static int chip_ok(const struct xmv200_nn *nn) {
+  const char *chip = xmv200_chip_name();
+
+  if (!chip)
+    return 0;
+  return nn->v3 ? !strncmp(chip, "xm535", 5) : !strcmp(chip, "xm530v200");
+}
 
 int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
   struct xmv200_nn *nn = calloc(1, sizeof(*nn));
@@ -743,6 +931,11 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
    * access, and the file's fields are not aligned */
   if (parse(nn, file, (size_t)st.st_size))
     goto fail;
+  if (!chip_ok(nn)) {
+    fprintf(stderr, "nn: %s is a model for %s, not for this chip\n", path,
+            nn->v3 ? "the XM535" : "the XM530V200");
+    goto fail;
+  }
   memcpy(&pool, file + 4, 4);
   if (!pool || pool > 64 << 20 || validate(nn, file, pool))
     goto fail;
@@ -763,6 +956,9 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
                              nn->cached);
       t->data = (const int8_t *)nn->outbuf[o].virt;
     }
+    ok = ok && (!nn->v3 ||
+                !xmv200_mmz_alloc(&nn->nv12, "nn_in",
+                                  nn->in_w * nn->in_h * 3 / 2, nn->cached));
     if (ok && (!nn->cached || !xmv200_mmz_flush(&nn->pool, 0, pool)))
       break;
     for (int o = 0; o < XMV200_NN_OUTPUTS; o++)
@@ -770,6 +966,8 @@ int xmv200_nn_open(struct xmv200_nn **out, const char *path) {
         xmv200_mmz_free(&nn->outbuf[o]);
     if (nn->pool.phys)
       xmv200_mmz_free(&nn->pool);
+    if (nn->nv12.phys)
+      xmv200_mmz_free(&nn->nv12);
   }
   if (nn->cached < 0)
     goto fail;
@@ -831,6 +1029,8 @@ void xmv200_nn_close(struct xmv200_nn *nn) {
       xmv200_mmz_free(&nn->outbuf[o]);
   if (nn->pool.phys)
     xmv200_mmz_free(&nn->pool);
+  if (nn->nv12.phys)
+    xmv200_mmz_free(&nn->nv12);
   if (nn->fw.phys)
     xmv200_mmz_free(&nn->fw);
   free(nn->file);
@@ -842,6 +1042,10 @@ void xmv200_nn_input_shape(const struct xmv200_nn *nn, uint32_t *c,
   *c = nn->in_c;
   *h = nn->in_h;
   *w = nn->in_w;
+}
+
+uint8_t *xmv200_nn_input_nv12(struct xmv200_nn *nn) {
+  return nn->v3 ? nn->nv12.virt : NULL;
 }
 
 int xmv200_nn_outputs(const struct xmv200_nn *nn) { return nn->n_out; }
@@ -923,9 +1127,29 @@ static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n);
 
 /* ---- running ---- */
 
+static int wait_for(struct xmv200_nn *nn, uint32_t handle);
+
+/* The XM535's command. Words 6 and 7 are registers 0x24 and 0x28, which the
+ * vendor's library leaves as the stack has them, and zero in its own test. */
+static int run_segment3(struct xmv200_nn *nn, struct nn_seg *g) {
+  const struct nn_node *f = &nn->node[g->first];
+  uint32_t cmd[9] = {0};
+
+  cmd[0] = 0x101034;
+  cmd[1] = 5;
+  cmd[2] = f->desc_len / 16 << 8;
+  cmd[3] = (uint32_t)g->n;
+  cmd[4] = v3_more(f) << 8 | v3_bias(f);
+  cmd[5] = nn->fw.phys + f->desc_off;
+  cmd[8] = ++nn->handle;
+  if (ioctl(nn->fd, NN_SUBMIT9, cmd) < 0)
+    return -1;
+  return wait_for(nn, cmd[8]);
+}
+
 static int run_segment(struct xmv200_nn *nn, struct nn_seg *g) {
   struct nn_node *f = &nn->node[g->first];
-  uint32_t cmd[6], q[3];
+  uint32_t cmd[6];
   uint32_t r4 = f->has_bias ? 2 * f->c : 0, r2 = f->has_l87 ? f->l87 : 0;
   uint32_t r7 = f->lut ? 0x2000 : 0;
 
@@ -942,13 +1166,19 @@ static int run_segment(struct xmv200_nn *nn, struct nn_seg *g) {
   cmd[5] = ++nn->handle;
   if (ioctl(nn->fd, NN_SUBMIT, cmd) < 0)
     return -1;
+  return wait_for(nn, cmd[5]);
+}
+
+static int wait_for(struct xmv200_nn *nn, uint32_t handle) {
+  uint32_t q[3];
+
   /* A wait the driver reports done is checked without waiting: the
    * XM530V200's driver also says done when a signal ends the wait early,
    * with the command still running. A timeout is not done (and the driver
    * resets the accelerator). */
   for (int tries = 0; tries < 8; tries++) {
     q[0] = 1;
-    q[1] = cmd[5];
+    q[1] = handle;
     q[2] = 0;
     if (ioctl(nn->fd, NN_QUERY, q) < 0 || q[2] != 1)
       return -1;
@@ -964,12 +1194,15 @@ static int run_segment(struct xmv200_nn *nn, struct nn_seg *g) {
 
 int xmv200_nn_run_until(struct xmv200_nn *nn, const uint8_t *const *planes,
                         uint32_t stride, int last_seg) {
-  put_input(nn, planes, stride);
+  if (nn->v3) /* the caller has filled xmv200_nn_input_nv12() */
+    sync_range(nn, &nn->nv12, 0, nn->nv12.size);
+  else
+    put_input(nn, planes, stride);
   for (int s = 0; s < nn->n_seg && s <= last_seg; s++) {
     struct nn_seg *g = &nn->seg[s];
 
     if (g->dpu) {
-      if (run_segment(nn, g))
+      if (nn->v3 ? run_segment3(nn, g) : run_segment(nn, g))
         return -1;
     } else {
       for (int k = 0; k < g->n; k++)
@@ -1301,6 +1534,8 @@ static int cpu_layer(struct xmv200_nn *nn, struct nn_node *n) {
   switch (n->op) {
   case OP_INPUT:
     return 0; /* put_input */
+  case OP_CONCAT:
+    return 0; /* in place already */
   case OP_DECONV:
     return deconv(nn, n);
   case OP_CROP:
