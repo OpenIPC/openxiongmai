@@ -469,14 +469,20 @@ int xmv200_bd_set(int sensor, int enable, int level);
 int xmv200_bd_get(int sensor);
 
 /* The CNN accelerator (/dev/nn) running a compiled network, a .dpu file
- * (XMV1): see nn.c. Its input is u8 planes (one or three) of the network's
- * size; the outputs are int8 tensors, planar, each row pitch bytes, a value
- * q * 2^-fl. A run waits for the accelerator. */
+ * (XMV1 on the XM530V200, XMV3 on the XM535; one for the other chip does not
+ * open): see nn.c. An XMV1's input is u8 planes (one or three) of the
+ * network's size; an XMV3's is an NV12 picture of that size, written to
+ * xmv200_nn_input_nv12() before each run. The outputs are planar, each row
+ * pitch bytes, a value (q - zp) * scale: int8 with zp 0 and scale 2^-fl of
+ * an XMV1, uint8 (u8 set, fl 0) of an XMV3. A run waits for the
+ * accelerator. */
 #define XMV200_NN_OUTPUTS 8
 struct xmv200_nn_tensor {
   char name[64];
   uint32_t c, h, w, pitch;
   int fl;
+  int u8, zp;
+  float scale;
   const int8_t *data;
 };
 struct xmv200_nn;
@@ -484,6 +490,9 @@ int xmv200_nn_open(struct xmv200_nn **nn, const char *path);
 void xmv200_nn_close(struct xmv200_nn *nn);
 void xmv200_nn_input_shape(const struct xmv200_nn *nn, uint32_t *c,
                            uint32_t *h, uint32_t *w);
+/* An XMV3's input, w * h * 3 / 2 bytes, rows w apart, NULL for an XMV1;
+ * planes and stride are not read when it runs. */
+uint8_t *xmv200_nn_input_nv12(struct xmv200_nn *nn);
 int xmv200_nn_run(struct xmv200_nn *nn, const uint8_t *const *planes,
                   uint32_t stride);
 int xmv200_nn_outputs(const struct xmv200_nn *nn);
