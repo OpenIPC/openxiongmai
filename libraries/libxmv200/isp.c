@@ -782,6 +782,54 @@ static uint32_t frame_ms(void) {
   return 1000 * xmv200_ae_slow() / fps + 1;
 }
 
+/*
+ * The pictures taken while a sensor turns. A MIS2009 takes a new mirror with
+ * its next frame and a new flip up to a frame later, so the window cannot be
+ * moved with both and a frame comes out magenta; the fixed lens of an
+ * IPG-X6-WEQ2 also gives one with its upper half black, wherever in the frame
+ * the flip is written (OpenIPC/majestic#496). None that began from a frame
+ * before the change to two after it is handed out. Frame times are the start
+ * of the capture, on CLOCK_MONOTONIC.
+ */
+static pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t turn_from, turn_to; /* us; turn_to 0: no change yet */
+
+static uint64_t now_us(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+void xmv200_isp_turn_begin(void) {
+  const uint64_t from = now_us() - 1000ull * frame_ms();
+
+  pthread_mutex_lock(&turn_lock);
+  if (turn_to < from) /* else the last change's pictures are still coming */
+    turn_from = from;
+  turn_to = UINT64_MAX; /* until its end, however long the writes take */
+  pthread_mutex_unlock(&turn_lock);
+}
+
+void xmv200_isp_turn_end(void) {
+  pthread_mutex_lock(&turn_lock);
+  turn_to = now_us() + 2000ull * frame_ms();
+  pthread_mutex_unlock(&turn_lock);
+}
+
+/* By the picture's own time, however late it is asked for. A splice has one
+ * of its sensors' time, and the others' parts began up to a frame before or
+ * after it. */
+int xmv200_isp_turning(uint64_t pts, int splice) {
+  const uint64_t off = splice ? 1000ull * frame_ms() : 0;
+
+  pthread_mutex_lock(&turn_lock);
+  const int r = turn_to && pts + off >= turn_from &&
+                (pts <= off || pts - off <= turn_to);
+  pthread_mutex_unlock(&turn_lock);
+  return r;
+}
+
 /* isp.ko's frame signal comes as the capture takes the picture's second
  * line, so the gap begins a picture's lines later. */
 int xmv200_isp_wait_gap(uint32_t c) {

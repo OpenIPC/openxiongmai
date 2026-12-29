@@ -217,8 +217,10 @@ int xmv200_image_set(const struct xmv200_image *im) {
   /* a lens being changed takes the orientation in force (cur) */
   const int turn = im->mirror != cur.mirror || im->flip != cur.flip;
 
-  if (turn)
+  if (turn) {
     xmv200_lens_lock();
+    xmv200_isp_turn_begin();
+  }
   for (int c = 0; c < cfg->n_chn; c++) {
     if (im->brightness != cur.brightness || im->saturation != cur.saturation ||
         im->mono != cur.mono)
@@ -232,6 +234,8 @@ int xmv200_image_set(const struct xmv200_image *im) {
     if (turn)
       flip_r |= set_flip(cfg, c, im);
   }
+  if (turn)
+    xmv200_isp_turn_end();
   if (im->anti_flicker != cur.anti_flicker)
     xmv200_ae_set_flicker(im->anti_flicker);
   /* an orientation not taken is tried again on the next call */

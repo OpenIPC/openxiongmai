@@ -1402,7 +1402,7 @@ int xmv200_venc_jpeg232(struct xmv200_venc *v, const struct xmv200_frame *f,
   return len < 0 || !v->jlen || v->jlen > room ? -1 : (int)v->jlen;
 }
 
-int xmv200_frame_get(struct xmv200_frame *f) {
+static int frame_get(struct xmv200_frame *f) {
   struct venc_rec r;
 
   if (venc_fd < 0)
@@ -1441,6 +1441,23 @@ void xmv200_frame_release(struct xmv200_frame *f) {
   ioctl(venc_fd,
         engine()->map == MAP_XM232 ? VENC_RELEASE_FRAME48 : VENC_RELEASE_FRAME,
         f->priv);
+}
+
+int xmv200_frame_get(struct xmv200_frame *f) {
+  struct xmv200_geom g;
+  int r;
+
+  while (!(r = frame_get(f))) {
+    /* more than one sensor's bit */
+    const uint32_t m = !xmv200_layout_geom(&g) && f->chn < (uint32_t)g.n_streams
+                           ? g.stream[f->chn].sensors
+                           : 0;
+
+    if (!xmv200_isp_turning(f->pts, (m & (m - 1)) != 0))
+      break;
+    xmv200_frame_release(f);
+  }
+  return r;
 }
 
 int xmv200_venc_encode(struct xmv200_venc *v, const struct xmv200_frame *f,
