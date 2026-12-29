@@ -40,7 +40,7 @@
 #define NN_SUBMIT 0x80186300 /* 6 words: XM530V200's nn.ko */
 #define NN_SUBMIT9 0x80246300 /* 9 words: the XM535's */
 #define NN_QUERY 0xc0046301  /* {wait, handle, done} */
-#define NN_DROP 0xc0046302
+#define NN_DROP 0xc0046302   /* every queued command */
 
 /* lpr-world-v2-rec.dpu (OpenIPC/xmdpu-models v2) has 215 layers in 38
  * segments; a layer is about 300 bytes here */
@@ -592,7 +592,8 @@ static int validate3(struct xmv200_nn *nn, const struct nn_node *n,
                      const uint8_t *d) {
   const int add = !!(d[0] & D_IS_ADD);
 
-  if (n->l86 > 4096 || n->l87 > 4096 ||
+  /* the command counts its first layer's bias blocks in 8 bits */
+  if (n->l86 > 4096 || n->l87 > 4096 || v3_bias(n) > 255 ||
       n->desc_len != D3_SIZE + 16 * (v3_bias(n) + v3_more(n)))
     return -1;
   if (!add)
@@ -1174,14 +1175,19 @@ static int wait_for(struct xmv200_nn *nn, uint32_t handle) {
 
   /* A wait the driver reports done is checked without waiting: the
    * XM530V200's driver also says done when a signal ends the wait early,
-   * with the command still running. A timeout is not done (and the driver
-   * resets the accelerator). */
+   * with the command still running. A timeout is not done: the driver
+   * resets the accelerator but keeps the command, which later ones would
+   * wait behind for ever, and its buffers are about to be freed. */
   for (int tries = 0; tries < 8; tries++) {
     q[0] = 1;
     q[1] = handle;
     q[2] = 0;
-    if (ioctl(nn->fd, NN_QUERY, q) < 0 || q[2] != 1)
+    if (ioctl(nn->fd, NN_QUERY, q) < 0)
       return -1;
+    if (q[2] != 1) {
+      ioctl(nn->fd, NN_DROP, 0);
+      return -1;
+    }
     q[0] = 0;
     q[2] = 0;
     if (ioctl(nn->fd, NN_QUERY, q) < 0)
