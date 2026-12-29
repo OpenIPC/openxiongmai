@@ -1444,10 +1444,19 @@ void xmv200_frame_release(struct xmv200_frame *f) {
 }
 
 int xmv200_frame_get(struct xmv200_frame *f) {
+  struct xmv200_geom g;
   int r;
 
-  while (!(r = frame_get(f)) && xmv200_isp_turning(f->pts))
+  while (!(r = frame_get(f))) {
+    /* more than one sensor's bit */
+    const uint32_t m = !xmv200_layout_geom(&g) && f->chn < (uint32_t)g.n_streams
+                           ? g.stream[f->chn].sensors
+                           : 0;
+
+    if (!xmv200_isp_turning(f->pts, (m & (m - 1)) != 0))
+      break;
     xmv200_frame_release(f);
+  }
   return r;
 }
 

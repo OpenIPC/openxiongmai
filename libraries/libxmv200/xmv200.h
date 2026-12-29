@@ -256,8 +256,9 @@ struct xmv200_frame {
   uint64_t pts;
   uint32_t priv[12];
 };
-/* waits up to 2 s; the pictures a change of mirror or flip spoils are left
- * out, three or four of each stream */
+/* waits up to 2 s for a picture. Those a change of mirror or flip spoils are
+ * left out, three or four of each stream and up to six of a splice, and the
+ * wait begins anew after each */
 int xmv200_frame_get(struct xmv200_frame *f);
 void xmv200_frame_release(struct xmv200_frame *f);
 

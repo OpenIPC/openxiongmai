@@ -791,34 +791,43 @@ static uint32_t frame_ms(void) {
  * before the change to two after it is handed out. Frame times are the start
  * of the capture, on CLOCK_MONOTONIC.
  */
-static uint32_t turn_from, turn_to; /* ms */
-static int turning;
+static pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t turn_from, turn_to; /* us; turn_to 0: no change yet */
+
+static uint64_t now_us(void) {
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
 
 void xmv200_isp_turn_begin(void) {
-  const uint32_t t = now_ms();
+  const uint64_t from = now_us() - 1000ull * frame_ms();
 
-  __atomic_store_n(&turn_from, t - frame_ms(), __ATOMIC_RELAXED);
-  __atomic_store_n(&turn_to, t + 1000, __ATOMIC_RELAXED); /* until its end */
-  __atomic_store_n(&turning, 1, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&turn_lock);
+  if (turn_to < from) /* else the last change's pictures are still coming */
+    turn_from = from;
+  turn_to = UINT64_MAX; /* until its end, however long the writes take */
+  pthread_mutex_unlock(&turn_lock);
 }
 
 void xmv200_isp_turn_end(void) {
-  __atomic_store_n(&turn_to, now_ms() + 2 * frame_ms(), __ATOMIC_RELEASE);
+  pthread_mutex_lock(&turn_lock);
+  turn_to = now_us() + 2000ull * frame_ms();
+  pthread_mutex_unlock(&turn_lock);
 }
 
-int xmv200_isp_turning(uint64_t pts) {
-  const uint32_t t = (uint32_t)(pts / 1000);
+/* By the picture's own time, however late it is asked for. A splice has one
+ * of its sensors' time, and the others' parts began up to a frame before or
+ * after it. */
+int xmv200_isp_turning(uint64_t pts, int splice) {
+  const uint64_t off = splice ? 1000ull * frame_ms() : 0;
 
-  if (!__atomic_load_n(&turning, __ATOMIC_ACQUIRE))
-    return 0;
-  const uint32_t to = __atomic_load_n(&turn_to, __ATOMIC_ACQUIRE);
-
-  if ((int32_t)(now_ms() - to) > 1000) { /* long over */
-    __atomic_store_n(&turning, 0, __ATOMIC_RELAXED);
-    return 0;
-  }
-  return (int32_t)(t - __atomic_load_n(&turn_from, __ATOMIC_RELAXED)) >= 0 &&
-         (int32_t)(to - t) >= 0;
+  pthread_mutex_lock(&turn_lock);
+  const int r = turn_to && pts + off >= turn_from &&
+                (pts <= off || pts - off <= turn_to);
+  pthread_mutex_unlock(&turn_lock);
+  return r;
 }
 
 /* isp.ko's frame signal comes as the capture takes the picture's second
