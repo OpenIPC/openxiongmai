@@ -474,7 +474,7 @@ struct xmv200_venc {
   struct xmv200_buf stream;
   uint8_t *stream_map;
   uint32_t frame, recon, poc;
-  /* v3: QP added over rate control's after a picture overran its output,
+  /* v3, v1: QP added over rate control's after a picture overran its output,
    * one less every GOP without one */
   uint32_t lift;
   uint32_t regs[MAX_REGS][2];
@@ -1140,17 +1140,28 @@ static const uint8_t jpeg_zigzag[64] = {
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
 
-/* v3: a picture overran its output (the job failed, or filled the room and
- * stopped there). The engine is reset, still locked, as at create; the
- * pictures that follow are coarser, from an IDR, as the reference is gone.
- * Measured on an XM530V200 (OpenIPC/majestic#466): a 1080p stream held at
- * QP 16 on a dark scene overran every picture and, without this, stopped. */
-static void overran(struct xmv200_venc *v) {
-  uint32_t key = 0x10002;
+/* The engine stopped or the reference is gone: reset it, still locked, and go
+ * on from an IDR. The XM535's hevc.ko resets on its own version key only: on
+ * 0x10002 it logs a version mismatch and does nothing, and every job after a
+ * failed one (hevc: irq error) fails too, on all streams. */
+static void restart(struct xmv200_venc *v) {
+  uint32_t key = v->e->map == MAP_V1 ? 0x04000000 : 0x10002;
 
   ioctl(v->fd_hevc, HEVC_RESET, &key);
-  v->lift = v->lift + 6 > 51 ? 51 : v->lift + 6;
+  if (v->e->map == MAP_V1)
+    for (int i = 0; i < N(v1_rd); i++)
+      xmv200_reg_write(0x21000000 + v1_rd[i].off, v1_rd[i].val);
   xmv200_venc_request_idr(v);
+}
+
+/* v3, v1: a picture overran its output (v3: the job failed, or filled the room
+ * and stopped there; v1: only the latter). The pictures that follow are
+ * coarser. Measured on an XM530V200 (OpenIPC/majestic#466): a 1080p stream
+ * held at QP 16 on a dark scene overran every picture and, without this,
+ * stopped. */
+static void overran(struct xmv200_venc *v) {
+  v->lift = v->lift + 6 > 51 ? 51 : v->lift + 6;
+  restart(v);
 }
 
 static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
@@ -1295,8 +1306,19 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     reg(v, 0x1f0, v->luma.phys + rec);
     reg(v, 0x1f4, v->chroma.phys + rec / 2);
   } else {
+    const uint32_t q = clampu((idr ? v->qp_i : v->qp) + v->lift, 1, 51);
+
+    if (idr && v->lift)
+      v->lift--;
     reg(v, 0x054, !idr);
     reg(v, 0x05c, idr ? v->qp_i : v->qp);
+    /* As v3's +0x2A8 and +0x2AC: the limits of each CU's QP, which the slice
+     * QP at +0x05c does not move. With the presets' 40..46 in an IDR and
+     * 35..43 in a P picture, rate control's 28 did nothing: a 1080p IDR was
+     * 27 KB, in flat blocks; both limits at 28, 85 KB (an XM535D1 with an
+     * SC2331). */
+    reg(v, 0x324, q);
+    reg(v, 0x328, q);
     reg(v, 0x0a0, f->y);
     reg(v, 0x0a4, f->c);
     reg(v, 0x0d8, f->stride);
@@ -1344,18 +1366,24 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
   }
   if (ioctl(v->fd_hevc, e->job_cmd, job) < 0 ||
       ioctl(v->fd_hevc, e->wait_cmd, job) < 0) {
-    /* v3: a picture that overran its output leaves the engine stopped;
-     * reset it (as at create), still locked, and come back coarser, from
-     * an IDR (the reference is gone) */
+    /* v3: a picture that overran its output leaves the engine stopped; come
+     * back coarser. v1 reports an overrun as a success (below): this is some
+     * other error, and the QP is not to blame */
     if (e->map == MAP_V3)
       overran(v);
+    else if (e->map == MAP_V1)
+      restart(v);
     ioctl(v->fd_hevc, HEVC_UNLOCK, 0);
     return -1;
   }
   len = e->map == MAP_XM232 ? job[18] : job[11];
-  /* v3: a picture that filled its room stopped there, cut short */
-  if (e->map == MAP_V3 && len > 0 &&
-      (uint32_t)len >= ((v->stream.size - HDR_ROOM) & ~0x3fu)) {
+  /* v3, v1: a picture that filled its room stopped there, cut short. v1 says
+   * so in no other way: measured on an XM535D1 with +0x088 at 64 KB, every
+   * job succeeds, 65536 to 65540 bytes long */
+  if (((e->map == MAP_V3 &&
+        (uint32_t)len >= ((v->stream.size - HDR_ROOM) & ~0x3fu)) ||
+       (e->map == MAP_V1 && (uint32_t)len >= lsz / 4)) &&
+      len > 0) {
     overran(v);
     ioctl(v->fd_hevc, HEVC_UNLOCK, 0);
     return -1;

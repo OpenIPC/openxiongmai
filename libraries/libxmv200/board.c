@@ -26,6 +26,7 @@
 
 #define SYS 0x20000000
 #define VI 0x30000000
+#define MIPI_DELAY 0x30004010 /* the first receiver's lane delays */
 /* the tallest picture the BPU runs offline in little RAM */
 #define OFFLINE_MAX_HEIGHT 1088
 /* a VB buffer this big (an 8 MP picture, 12 MB; 5 MP is 7 MB) is one of two:
@@ -154,6 +155,26 @@ static const struct {
          .n_sensors = 2,
          .sensor = {{"SC2336P", 0, 0x30, 0x00, 1, 0, 1920, 1080},
                     {"SC2336P", 0, 0x32, 0x66, 1, 0, 1920, 1080, .vi_idx = 1,
+                     .mipi = 1, .dvp = 1}},
+         .n_streams = 4,
+         .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
+                    {640, 360, 2}},
+         .fps = 12},
+    },
+    {
+        /* The same with two SC2331 (OpenIPC/openxiongmai#177): the X6C-WEQ's
+         * firmware starts the DVP lens' window 12 lines down, for this
+         * sensor and not for the SC2336s. The lane delay is what that
+         * camera's own firmware sets (the X6C-WEQ's leaves 0): without it
+         * the receiver's status changed in 37 to 55 of 100 frames there,
+         * and the MIPI lens' picture had coloured speckle. What "auto"
+         * gives for that pair. */
+        "x6c-weq-dvp-sc2331",
+        {.chip = "xm530v200",
+         .n_sensors = 2,
+         .sensor = {{"SC2331", 0, 0x30, 0x00, 1, 0, 1920, 1080,
+                     .mipi_delay = 0x32},
+                    {"SC2331", 0, 0x32, 0x66, 1, 12, 1920, 1080, .vi_idx = 1,
                      .mipi = 1, .dvp = 1}},
          .n_streams = 4,
          .stream = {{1920, 1080, 1}, {640, 360, 1}, {1920, 1080, 2},
@@ -788,8 +809,13 @@ static int dvp_wired(const struct xmv200_chip *cp, const struct xmv200_sns *sn,
   for (int on = 0; on < 2 && !failed; on++) {
     int changes[16] = {0};
 
-    if (!on && drv->dvp_out)
-      failed = drv->dvp_out(&d, 0) != 0;
+    /* standby first: whatever ran before may have been killed, and its
+     * sensor still sends. A picture under way is sent to its end */
+    if (!on) {
+      failed = drv->dvp_out ? drv->dvp_out(&d, 0) != 0
+                            : xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1) != 0;
+      usleep(100000);
+    }
     if (on) {
       for (int i = 0; i < m->n && !failed; i++)
         failed = xmv200_i2c_write(bus, addr, m->regs[i].reg, 2,
@@ -930,8 +956,7 @@ static int auto_layout(struct xmv200_layout *l) {
    * pass for the asked one's standby */
   const struct xmv200_sns_drv *drv = xmv200_sns_driver(s[0]->name, family);
 
-  if (drv && drv->dvp_out && drv->probe && cp->n_dvp_pads &&
-      dvp_pair(s[0]->name, family)) {
+  if (drv && drv->dvp_out && drv->probe && cp->n_dvp_pads) {
     const uint8_t a = on_bus1(drv);
 
     if (a) {
@@ -946,8 +971,10 @@ static int auto_layout(struct xmv200_layout *l) {
     }
   }
   /* two of a kind on a chip with a DVP input: the second on DVP (the
-   * X2-WQ2's zoom lens) is a pair of cameras, each its own streams */
-  const int dvp = n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family)
+   * X2-WQ2's zoom lens) is a pair of cameras, each its own streams. Asked
+   * whether or not there is a tuning for the pair: it may be missing from
+   * an older tunings file, and the lens is on DVP all the same */
+  const int dvp = n == 2 && cp->n_dvp_pads
                       ? dvp_wired(cp, s[1], family, l->sensor[1].bus,
                                   l->sensor[1].addr)
                       : -1;
@@ -960,12 +987,21 @@ static int auto_layout(struct xmv200_layout *l) {
             chip ? chip : "?", s[0]->name);
     return -1;
   }
+  if (dvp == 1 && !dvp_pair(s[0]->name, family)) {
+    sensor_clocks_off();
+    fprintf(stderr, "libxmv200: %s: the second %s is on DVP, and %s.bin has "
+            "no tuning for such a pair: not started, as taking it for MIPI "
+            "hangs the board. A newer firmware may have one\n",
+            chip ? chip : "?", s[0]->name, family);
+    return -1;
+  }
   if (dvp == 1) {
     const char *model = s[0]->name;
     const struct xmv200_layout_sensor found = l->sensor[1];
-    /* the IPG-X6C-WEQ's SC2336P pair, its DVP lens mounted turned; the
-     * IPG-X6-WEQ2's MIS2009s; else the X2-WQ2's */
+    /* the IPG-X6C-WEQ's SC2336P or SC2331 pair, its DVP lens mounted turned;
+     * the IPG-X6-WEQ2's MIS2009s; else the X2-WQ2's */
     const char *board = !strcasecmp(model, "SC2336P")   ? "x6c-weq-dvp"
+                        : !strcasecmp(model, "SC2331")  ? "x6c-weq-dvp-sc2331"
                         : !strcasecmp(model, "MIS2009") ? "x6-weq2"
                                                         : "x2-wq2-pair";
 
@@ -1154,6 +1190,7 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
         .out_height = ls->height ? ls->height : t->height & ~0x7u,
         .ldc = ls->ldc,
         .phy = ls->phy,
+        .mipi_delay = ls->mipi_delay,
         .vi_dev = ls->vi_dev,
         .vi_idx = ls->vi_idx};
   }
@@ -1759,10 +1796,14 @@ static int layout_start(const struct xmv200_layout *l,
         return -1;
       }
     }
-    for (int i = 0; first && i < b->isp.tuning->n_mipi; i++)
-      xmv200_reg_write(b->isp.tuning->mipi[i].addr +
-                           (chip->vi_mu ? 0 : ch->phy * 0x1000),
-                       b->isp.tuning->mipi[i].val);
+    for (int i = 0; first && i < b->isp.tuning->n_mipi; i++) {
+      const uint32_t addr = b->isp.tuning->mipi[i].addr;
+      uint32_t val = b->isp.tuning->mipi[i].val;
+
+      if (addr == MIPI_DELAY && ch->mipi_delay && !chip->vi_mu)
+        val = (ch->mipi_delay & 0xff) * 0x01010101u; /* a byte per lane */
+      xmv200_reg_write(addr + (chip->vi_mu ? 0 : ch->phy * 0x1000), val);
+    }
     if (chip->vi_mu)
       continue;
     /* VI's input: on the XM535 the channel's VI device and its place; on

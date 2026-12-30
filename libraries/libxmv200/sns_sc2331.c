@@ -204,7 +204,9 @@ static void run(const struct xmv200_sns_dev *d, int n,
 static const struct xmv200_sns_mode modes[] = {
     MODE("1080p mipi 1 lane", 0, 1, sc2331_mipi_1lane),
     MODE("1080p mipi", 0, 0, sc2331_mipi),
-    MODE("1080p dvp", 1, 0, sc2331_dvp),
+    /* its vertical flip moves the Bayer row: the vendor's firmware starts the
+     * DVP lens' window 3 lines lower for it, the MIPI one's 2 */
+    {"1080p dvp", {.dvp = 1, .flip_row = 1}, sc2331_dvp, N(sc2331_dvp)},
 };
 
 const struct xmv200_sns_drv xmv200_sns_sc2331 = {
