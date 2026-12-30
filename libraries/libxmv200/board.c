@@ -80,6 +80,7 @@ struct board {
     uint32_t groups; /* mask */
   } stream[XMV200_MAX_STREAMS];
   uint32_t fps;
+  const char *sensor; /* the MIPI sensors' model, as probed or named */
   uint32_t no_alt; /* the channels whose other lens (alt_addr) is not there */
 };
 
@@ -1161,6 +1162,7 @@ static int layout_board(const struct xmv200_layout *l, struct board *b) {
     return -1;
   }
   b->name = "layout";
+  b->sensor = model;
   b->isp.tuning = t;
   b->isp.n_chn = l->n_sensors;
   b->n_streams = l->n_streams;
@@ -1858,6 +1860,7 @@ static int layout_start(const struct xmv200_layout *l,
     memset(info, 0, sizeof(*info));
     info->n_streams = b->n_streams;
     info->fps = b->fps;
+    info->sensor = b->sensor;
     for (int s = 0; s < b->n_streams; s++) {
       info->stream[s].width = b->stream[s].width;
       info->stream[s].height =

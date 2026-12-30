@@ -123,6 +123,8 @@ struct xmv200_layout {
 struct xmv200_board_info {
   int n_streams;
   uint32_t fps;
+  const char *sensor; /* the sensors' model, "SC2336", as probed or as the
+                       * layout names it (beside a DVP one, the MIPI's) */
   struct {
     uint32_t width, height; /* what VENC channel n gets */
   } stream[XMV200_MAX_STREAMS];
