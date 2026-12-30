@@ -483,6 +483,7 @@ How `auto` tells the X2-WQ2's DVP lens from a second MIPI one (`dvp_wired()` in 
 - The DVP data and clock pads become GPIO inputs, and the second sensor streams in its DVP mode.
 - Wired, the pixel clock's pad changes on about half of 200 reads (95-116 measured), and on none in standby. A MIPI-wired sensor in the same mode gives 0 and 0.
 - The pads go back as they were found.
+- It asks for every sensor that has a DVP mode. If the lens is on DVP and the tunings file has nothing for that pair (an older file, or a sensor nobody has captured beside DVP), it says so and starts nothing.
 
 A board runs its sensors at the frame rate their tuning's ISP program was captured at (`xmv200_sns_capture_fps()`): a layout's `fps` is the fallback where no rate fits, and `xmv200_board_info.fps` is the rate they run at. The SC2336 tunings are of its 12 fps mode (12.5 fps).
 
