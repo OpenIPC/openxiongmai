@@ -64,6 +64,7 @@ struct xmv200_jpeg {
   volatile uint32_t *hw; /* its registers */
   size_t hw_size;
   struct xmv200_buf buf;
+  uint32_t max_pixels; /* the largest picture taken */
   struct jreg t[N_REG];
   int n; /* writes queued, from entry 1 */
   /* XM232: no JPEG engine of its own; the scan rides on a picture of its
@@ -102,6 +103,7 @@ static const uint8_t zigzag[64] = {
 int xmv200_jpeg_create(struct xmv200_jpeg **pj, uint32_t max_width,
                        uint32_t max_height) {
   struct xmv200_jpeg *j = calloc(1, sizeof(*j));
+  uint32_t room = max_width * max_height + 0x10000;
 
   if (!j)
     return -1;
@@ -128,9 +130,13 @@ int xmv200_jpeg_create(struct xmv200_jpeg **pj, uint32_t max_width,
       return -1;
     }
   }
-  if (
-      xmv200_mmz_alloc(&j->buf, "jpeg_stream",
-                       SCAN_ROOM + max_width * max_height + 0x10000, 0)) {
+  j->max_pixels = max_width * max_height + 0x10000;
+  /* the H1 stops at the room it is given, "buffer full", so it needs no more
+   * than the longest file; a byte a pixel was 4 MB of MMZ for a 1920x2160
+   * splice (#178) */
+  if (j->h1 && room > XMV200_JPEG_MAX)
+    room = XMV200_JPEG_MAX;
+  if (xmv200_mmz_alloc(&j->buf, "jpeg_stream", SCAN_ROOM + room, 0)) {
     xmv200_jpeg_destroy(j);
     return -1;
   }
@@ -279,7 +285,7 @@ int xmv200_jpeg_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
 
       q[t][i] = v < 1 ? 1 : v > 255 ? 255 : v;
     }
-  if (f->width * f->height + SCAN_ROOM > j->buf.size ||
+  if (f->width * f->height > j->max_pixels ||
       (n = header(out, cap, q, f->width, f->height, j->xm232)) < 0)
     return -1;
   if (j->h1)

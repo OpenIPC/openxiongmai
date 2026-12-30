@@ -238,8 +238,10 @@ void xmv200_venc_get_stats(const struct xmv200_venc *v,
  * frame stays the caller's to release), on the XM530V200's JPEG encoder
  * (jpeg.ko) or the XM533's and XM535s' Hantro H1 (hx280enc). Made after xmv200_layout_start, for pictures up to max_width
  * x max_height. quality 1..100 (the IJG scale of Annex K's tables).
- * Returns the JFIF file's length in out, or -1.
+ * Returns the JFIF file's length in out, or -1. On the H1 a file longer than
+ * XMV200_JPEG_MAX fails, whatever cap is.
  */
+#define XMV200_JPEG_MAX (1u << 20)
 struct xmv200_jpeg;
 int xmv200_jpeg_create(struct xmv200_jpeg **j, uint32_t max_width,
                        uint32_t max_height);

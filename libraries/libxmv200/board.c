@@ -1598,6 +1598,18 @@ static int layout_start(const struct xmv200_layout *l,
      * two in all, one filled while the other is read */
     uint32_t count = chip->vb_count + (size < 0x100000 ? 2 : 0);
 
+    /* a splice of its own size shares with none where vb.ko gives only that
+     * size (vb_mode): two, as the vendor's X6E-WEQ has for its 640x720. Four
+     * left no room for its encoder beside a 1920x2160 one (#178) */
+    if (chip->vb_mode && popcount(b->stream[s].groups) > 1) {
+      int same = 0;
+
+      for (int k = 0; k < b->n_streams; k++)
+        same += b->stream[k].width * b->stream[k].height *
+                    popcount(b->stream[k].groups) * 3 / 2 == size;
+      if (same == 1)
+        count = chip->vb_count;
+    }
     if (online)
       count = size <= ONLINE_THIRD ? 3 : 2;
     else if (size >= VB_BIG)
