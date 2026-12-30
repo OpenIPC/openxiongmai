@@ -14,7 +14,7 @@
  *   the middle; above, steeper, clipped at 0 and 255.
  * - 0x49e4: the hue word at +0x160, -256..255 (9 bits) for 0..100, after a
  *   65-entry table (+0x5c) whose neutral is 0x80.
- * - 0x49f0: the sharpening strength, byte 8.
+ * - 0x49f0: the sharpening strength, byte 8; its curve is nr.c's by gain.
  * Mirror and flip go to the sensor (its driver's flip, or SmartSens 0x3221),
  * XORed with the layout's own flip. Anti-flicker is AE's (ae.c).
  */
@@ -177,8 +177,11 @@ static int set_sharpen(uint32_t chn, const struct xmv200_image *im) {
   memcpy(p, &chn, 4);
   v = b[8] * clamp100(im->sharpness) / 50;
   p[8] = v > 0xff ? 0xff : v;
+  xmv200_nr_ease_sharpen(chn, p, size);
   return send(ISP_SHARPEN, p);
 }
+
+int xmv200_image_sharpen(uint32_t chn) { return set_sharpen(chn, &cur); }
 
 static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,
                     const struct xmv200_image *im) {
