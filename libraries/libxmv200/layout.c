@@ -11,10 +11,11 @@
  *   stream 640x360 sensors=0,1
  *
  * A sensor's model "auto" probes its chip ID. Its keys: bus, addr, flip,
- * x0, y0, width, height, phy, vi_dev, vi_idx, mipi, ldc, and its mode: hdr,
- * sync (0/1), lanes, sync_master (0/1), efsync (0/1), and the other lens on
- * its DVP input: alt_bus, alt_addr, alt_flip (struct
- * xmv200_layout_sensor). Streams are VENC channels 0, 1, ... in order.
+ * x0, y0, width, height, phy, vi_dev, vi_idx, mipi, mipi_delay (0..0xff,
+ * every lane), ldc, and its mode: hdr, sync (0/1), lanes, sync_master (0/1),
+ * efsync (0/1), and the other lens on its DVP input: alt_bus, alt_addr,
+ * alt_flip (struct xmv200_layout_sensor). Streams are VENC channels 0, 1,
+ * ... in order.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -53,6 +54,7 @@ static int sensor_key(struct xmv200_layout_sensor *s, const char *k,
       {"vi_dev", offsetof(struct xmv200_layout_sensor, vi_dev)},
       {"vi_idx", offsetof(struct xmv200_layout_sensor, vi_idx)},
       {"mipi", offsetof(struct xmv200_layout_sensor, mipi)},
+      {"mipi_delay", offsetof(struct xmv200_layout_sensor, mipi_delay)},
   };
 
   if (!strcmp(k, "bus"))
@@ -197,6 +199,8 @@ int xmv200_layout_format(const struct xmv200_layout *l, char *out, int cap) {
       PUT(" vi_idx=%u", s->vi_idx);
     if (s->mipi)
       PUT(" mipi=%u", s->mipi);
+    if (s->mipi_delay)
+      PUT(" mipi_delay=0x%02x", s->mipi_delay);
     if (s->ldc)
       PUT(" ldc=1");
     if (s->hdr)
