@@ -1465,8 +1465,9 @@ static int sensor_switch(int c, int alt) {
   xmv200_isp_wait_gap(c); /* none if the channel has stalled: go on */
   if (!r)
     r = lens_off(drv, &off); /* never the two at once */
+  /* whatever failed, as AE's: a retry takes the lens for moved already */
+  xmv200_awb_move(c, was.bus, was.addr, to->bus, to->addr);
   if (!r) {
-    xmv200_awb_move(c, was.bus, was.addr, to->bus, to->addr);
     r = lens_on(drv, &on, c, &none);
     while (none) {
       if (++tries > 3) {

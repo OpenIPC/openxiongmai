@@ -823,14 +823,17 @@ void xmv200_isp_turn_end(void) {
  * it is is known only once it has begun, so all from the start are held back
  * until then.
  */
-static uint64_t start_from[3], start_to[3]; /* us; start_to 0: none */
+static struct {
+  uint64_t from, first; /* us: its stream started, its first frame began */
+  int state;            /* 0: none, 1: started, 2: begun */
+} start[3];
 
 void xmv200_isp_starting(uint32_t c) {
   if (c >= 3)
     return;
   pthread_mutex_lock(&turn_lock);
-  start_from[c] = now_us();
-  start_to[c] = UINT64_MAX;
+  start[c].from = now_us();
+  start[c].state = 1;
   pthread_mutex_unlock(&turn_lock);
 }
 
@@ -838,21 +841,34 @@ void xmv200_isp_started(uint32_t c) {
   if (c >= 3)
     return;
   pthread_mutex_lock(&turn_lock);
-  if (start_to[c] == UINT64_MAX)
-    start_to[c] = now_us() + 500ull * frame_ms();
+  if (start[c].state == 1) {
+    /* when it began, not when that was seen */
+    start[c].first = now_us() - 1000ull * (uint32_t)(now_ms() - begun_ms[c]);
+    start[c].state = 2;
+  }
   pthread_mutex_unlock(&turn_lock);
 }
 
-/* sensors: a mask. A splice's time is one of its sensors', half a frame at
- * most from the others'. */
+/* sensors: a mask. A splice has one of its sensors' time, and the others'
+ * parts began up to a frame before or after it: all that can hold the black
+ * one are left out, which may take a good one with it. */
 int xmv200_isp_first(uint64_t pts, uint32_t sensors) {
-  const uint64_t off = sensors & (sensors - 1) ? 500ull * frame_ms() : 0;
+  const uint64_t frame = 1000ull * (frame_ms() - 1); /* it rounds up */
+  const int splice = (sensors & (sensors - 1)) != 0;
   int r = 0;
 
   pthread_mutex_lock(&turn_lock);
-  for (int c = 0; c < 3; c++)
-    r |= sensors >> c & 1 && start_to[c] && pts + off >= start_from[c] &&
-         (pts <= off || pts - off <= start_to[c]);
+  for (int c = 0; c < 3; c++) {
+    if (!(sensors >> c & 1) || !start[c].state)
+      continue;
+    /* from: until it has begun, any may be it */
+    const uint64_t from =
+        splice && start[c].state == 2 ? start[c].first : start[c].from;
+
+    r |= pts + (splice ? frame : 0) >= from &&
+         (start[c].state == 1 ||
+          pts <= start[c].first + (splice ? frame : frame / 2));
+  }
   pthread_mutex_unlock(&turn_lock);
   return r;
 }

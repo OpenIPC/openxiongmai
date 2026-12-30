@@ -987,10 +987,30 @@ int xmv200_awb_gains(uint32_t chn, uint32_t g[3]) {
   return 0;
 }
 
+/* the gains and the matrix of the state (or the context's own, set by hand) */
+static void send_state(uint32_t chn, struct awb *a) {
+  uint32_t r, g, b;
+
+  if (S32(a->ctx, 4) == 1) { /* manual */
+    r = U16(a->ctx, 8);
+    g = U16(a->ctx, 10);
+    b = U16(a->ctx, 12);
+  } else {
+    r = (a->out[0] + 1) >> 2;
+    g = (a->out[1] + 1) >> 2;
+    b = (a->out[2] + 1) >> 2;
+    bias(a, &r, &b);
+    r = with_floor(a, r);
+    b = with_floor(a, b);
+  }
+  send_gains(chn, a, r, g, b);
+  send_ccm(chn, a);
+}
+
 static int awb_frame(uint32_t chn) {
   struct awb *a = chn < MAX_CHN ? &awb[chn] : NULL;
   uint16_t st[STAT_BYTES / 2];
-  uint32_t r, g, b, op;
+  uint32_t op;
   int ok = -1;
 
   if (!a || !a->on || stat_fd < 0)
@@ -1006,20 +1026,7 @@ static int awb_frame(uint32_t chn) {
       ok = core(chn, a, st);
     }
   }
-  if (op == 1) { /* manual */
-    r = U16(a->ctx, 8);
-    g = U16(a->ctx, 10);
-    b = U16(a->ctx, 12);
-  } else {
-    r = (a->out[0] + 1) >> 2;
-    g = (a->out[1] + 1) >> 2;
-    b = (a->out[2] + 1) >> 2;
-    bias(a, &r, &b);
-    r = with_floor(a, r);
-    b = with_floor(a, b);
-  }
-  send_gains(chn, a, r, g, b);
-  send_ccm(chn, a);
+  send_state(chn, a);
   return ok;
 }
 
@@ -1110,11 +1117,8 @@ void xmv200_awb_move(uint32_t chn, int from_bus, uint8_t from, int bus,
     a->cycle = was.cycle;
     a->floor = was.floor;
     a->green = was.green;
-    if (was.sent[1])
-      send_gains(chn, a, follow(was.sent[0], ratio, 0, 0xffff),
-                 follow(was.sent[1], ratio, 1, 0xffff),
-                 follow(was.sent[2], ratio, 2, 0xffff));
-    send_ccm(chn, a);
+    if (was.sent[1] && S32(a->ctx, 0) != 1) /* not in bypass */
+      send_state(chn, a);
   }
   pthread_mutex_unlock(&lock);
 }
