@@ -623,8 +623,6 @@ static const uint8_t grain35[16] = EASED(70);
 static const uint8_t outline35[16] = EASED(40);
 static const uint8_t before35[16] = EASED(25);
 
-static uint8_t curve35[CHN]; /* grain35's percent in force, 0 none */
-
 /* Is it the tuning those were measured with? Its third curve starts at 144;
  * the frame-synced one's (sync2) is flat, 256, its outlines lower. */
 static int measured35(uint32_t chn, const char *sensor) {
@@ -647,23 +645,10 @@ static void ease35(uint32_t cmd, struct step s, uint32_t *w) {
       w[i] = w[i] * percent35(before35, s) / 100;
 }
 
-/* the third curve is sent with the sharpness setting's strength */
-static void grain_by_gain35(uint32_t chn, struct step s) {
-  uint8_t was = curve35[chn], p = percent35(grain35, s);
-
-  if (p == was)
-    return;
-  curve35[chn] = p;
-  if (xmv200_image_sharpen(chn) < 0)
-    curve35[chn] = was;
-}
-
-/* the sharpening block to send (0x49f0, size bytes), its curve eased */
-void xmv200_nr_ease_sharpen(uint32_t chn, uint8_t *b, uint32_t size) {
-  if (chn >= CHN || !curve35[chn] || size < 81 * 4)
-    return;
-  for (int i = 65; i <= 80; i++) {
-    uint32_t v = u32at(b, i * 4) * curve35[chn] / 100;
+/* the third curve of a sharpening block (0x49f0, size bytes) */
+void xmv200_nr_ease_sharpen(uint8_t *b, uint32_t size, uint32_t percent) {
+  for (int i = 65; i <= 80 && size >= 81 * 4; i++) {
+    uint32_t v = u32at(b, i * 4) * percent / 100;
 
     memcpy(b + i * 4, &v, 4);
   }
@@ -724,7 +709,7 @@ void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
   const int ease = measured35(chn, sensor);
 
   if (ease)
-    grain_by_gain35(chn, s);
+    xmv200_image_grain(chn, percent35(grain35, s));
   by_gain35(chn, isp, first, s, 0, NR_BAYER, 7, 0, make_bayer35);
   by_gain35(chn, isp, first, s, 1, NR_YC, 14, 0, make_yc35);
   by_gain35(chn, isp, first, s, 2, NR_3D, 94, ease, make_temporal35);
@@ -769,7 +754,7 @@ void xmv200_nr_levels(uint32_t chn) {
 
 void xmv200_nr_reset(void) {
   memset(sent, 0, sizeof(sent));
-  memset(curve35, 0, sizeof(curve35));
+  xmv200_image_grain_reset();
   memset(strength35, 0, sizeof(strength35));
   memset(saturation35, 0, sizeof(saturation35));
 }

@@ -206,8 +206,8 @@ void xmv200_nr_reset(void);
 void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
                               const uint8_t *first, const char *sensor,
                               uint32_t gain);
-/* the SC2331's part of the sharpening block (0x49f0) image.c is to send */
-void xmv200_nr_ease_sharpen(uint32_t chn, uint8_t *b, uint32_t size);
+/* a sharpening block's (0x49f0) grain curve to a percentage of its own */
+void xmv200_nr_ease_sharpen(uint8_t *b, uint32_t size, uint32_t percent);
 /* a new frame on the XM535: the tone mapping's level from its histograms */
 void xmv200_nr_levels(uint32_t chn);
 /* a 16-step table of the daemon's (1x, 2x, 4x ..) at a gain, 100 = 1x */
@@ -245,8 +245,10 @@ void xmv200_bd_reset(void);
 void xmv200_mask_reset(void);
 /* image.c: the 0x49de U/V gains again, AWB's chroma for the gain changed */
 void xmv200_image_chroma(uint32_t chn);
-/* the sharpening again, as nr.c's part of it changed; -1 if not sent */
-int xmv200_image_sharpen(uint32_t chn);
+/* the sharpening's grain curve to a percentage of the tuning's, sent with the
+ * sharpness in force if it changed; reset: the program sends its own again */
+void xmv200_image_grain(uint32_t chn, uint32_t percent);
+void xmv200_image_grain_reset(void);
 /* image.c: the controls back at the tuning's (a layout started) */
 void xmv200_image_reset(void);
 void xmv200_ae_init(const struct xmv200_isp_cfg *cfg,
