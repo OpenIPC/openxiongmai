@@ -956,8 +956,7 @@ static int auto_layout(struct xmv200_layout *l) {
    * pass for the asked one's standby */
   const struct xmv200_sns_drv *drv = xmv200_sns_driver(s[0]->name, family);
 
-  if (drv && drv->dvp_out && drv->probe && cp->n_dvp_pads &&
-      dvp_pair(s[0]->name, family)) {
+  if (drv && drv->dvp_out && drv->probe && cp->n_dvp_pads) {
     const uint8_t a = on_bus1(drv);
 
     if (a) {
@@ -972,8 +971,10 @@ static int auto_layout(struct xmv200_layout *l) {
     }
   }
   /* two of a kind on a chip with a DVP input: the second on DVP (the
-   * X2-WQ2's zoom lens) is a pair of cameras, each its own streams */
-  const int dvp = n == 2 && cp->n_dvp_pads && dvp_pair(s[0]->name, family)
+   * X2-WQ2's zoom lens) is a pair of cameras, each its own streams. Asked
+   * whether or not there is a tuning for the pair: it may be missing from
+   * an older tunings file, and the lens is on DVP all the same */
+  const int dvp = n == 2 && cp->n_dvp_pads
                       ? dvp_wired(cp, s[1], family, l->sensor[1].bus,
                                   l->sensor[1].addr)
                       : -1;
@@ -984,6 +985,14 @@ static int auto_layout(struct xmv200_layout *l) {
     fprintf(stderr, "libxmv200: %s: whether the second %s is on DVP or "
             "MIPI could not be told; name the board's layout\n",
             chip ? chip : "?", s[0]->name);
+    return -1;
+  }
+  if (dvp == 1 && !dvp_pair(s[0]->name, family)) {
+    sensor_clocks_off();
+    fprintf(stderr, "libxmv200: %s: the second %s is on DVP, and %s.bin has "
+            "no tuning for such a pair: not started, as taking it for MIPI "
+            "hangs the board. A newer firmware may have one\n",
+            chip ? chip : "?", s[0]->name, family);
     return -1;
   }
   if (dvp == 1) {
