@@ -86,6 +86,9 @@ struct xmv200_layout_sensor {
    * device its channel is on with its index there; on the XM530V200 the
    * receiver input a second sensor takes (mipi) */
   uint32_t phy, vi_dev, vi_idx, mipi;
+  /* the MIPI receiver's delay on this board, 0..0xff on every lane (0: the
+   * tuning's), XM530V200 and XM535 */
+  uint32_t mipi_delay;
   int ldc; /* lens distortion correction, where the tuning has it */
   /* the sensor's mode, as the streamer chooses it (xmv200_sensor_modes
    * lists them): HDR and frame sync 1 on, -1 off, 0 the first tuning's;

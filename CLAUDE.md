@@ -174,7 +174,7 @@ An open `libisp_XM530.so`, the vendor ISP library majestic loads (63 KB, libc on
 
 `libraries/libxmv200` (MIT, static) runs the XM530V200, XM533 and XM535D1/D2/W1 pipeline (and the XM232's) on the vendor kernel modules, which load with `load_xiongmai`. It replaces the vendor userspace, `Sofia` and the `isp` daemon. Don't run them alongside it, and don't ship the vendor `isp` binary.
 - **Boards are layouts** (`struct xmv200_layout` in `xmv200.h`; `layout.c` reads and writes them as text):
-  - sensors with their I2C, crop, size and wiring: `phy` (MIPI receiver), and on the XM535D1/D2 `vi_dev`/`vi_idx`;
+  - sensors with their I2C, crop, size and wiring: `phy` (MIPI receiver), `mipi_delay` (its lane delay, where the board needs one), and on the XM535D1/D2 `vi_dev`/`vi_idx`;
   - streams with the sensors they take.
   The sensor's tuning is looked up for the running chip's family (`/proc/cpuinfo` Hardware; xm535d1/d2 share `xm535`). Don't add board-specific code or recorded start-ups; describe the board.
 - **`chip.c`:** the per-family differences for the same steps. Add a field there rather than an `if` on a chip name.

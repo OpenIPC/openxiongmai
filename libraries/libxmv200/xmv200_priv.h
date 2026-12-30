@@ -29,6 +29,7 @@ struct xmv200_isp_chn {
    * channel is on with its index there (the X6E-WEQ's two sensors: phy 0
    * and 1, both on device 0) */
   uint32_t phy, vi_dev, vi_idx;
+  uint32_t mipi_delay; /* the receiver's lane delay (0: the tuning's) */
   /* the channel's own sensor driver and mode, where they are not the
    * tuning's (a DVP sensor beside a MIPI one) */
   const struct xmv200_sns_mode *mode;
