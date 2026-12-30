@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "awb.h"
 #include "sns_tuning.h"
 #include "xmv200.h"
 #include "xmv200_priv.h"
@@ -1395,6 +1396,18 @@ int xmv200_sensor_active(int c) {
   return run.on_alt[c];
 }
 
+/* a lens's outputs on, its first picture not handed out; -1: no frames */
+static int lens_on(const struct xmv200_sns_drv *drv,
+                   const struct xmv200_sns_dev *d, int c, int *frames) {
+  xmv200_isp_starting(c);
+  int r = drv->dvp_out(d, 1);
+
+  *frames = xmv200_isp_wait_frames(c, 1);
+  xmv200_isp_started(c);
+  *frames |= xmv200_isp_wait_frames(c, 1);
+  return r;
+}
+
 /* a lens's outputs off, asked again where it does not take it: I2C is short
  * next to the gap between two frames this has to fit in */
 static int lens_off(const struct xmv200_sns_drv *drv,
@@ -1417,7 +1430,7 @@ static int lens_off(const struct xmv200_sns_drv *drv,
 static int sensor_switch(int c, int alt) {
   const struct xmv200_isp_sensor *to, *from;
   const struct xmv200_sns_drv *drv;
-  int r, tries = 0;
+  int r, none, tries = 0;
 
   alt = !!alt;
   if (xmv200_sensor_active(c) < 0)
@@ -1430,11 +1443,15 @@ static int sensor_switch(int c, int alt) {
   const struct xmv200_sns_dev on = {to->bus, to->addr, c};
   const struct xmv200_sns_dev off = {from->bus, from->addr, c};
 
+  const struct xmv200_isp_sensor was = run.sensor[c];
+
   xmv200_ae_hold(c);
+  xmv200_awb_hold(c);
   /* silent already, so this only asks whether it answers. On a retry it is
    * the lens in use, half set up, and is set up again below. */
   if (lens_off(drv, &on) && !run.half[c]) {
     xmv200_ae_resume(c);
+    xmv200_awb_resume(c);
     fprintf(stderr, "libxmv200: sensor %d: no %s answers at %d-%02x\n", c,
             drv->name, to->bus, to->addr);
     return -1;
@@ -1448,9 +1465,11 @@ static int sensor_switch(int c, int alt) {
   xmv200_isp_wait_gap(c); /* none if the channel has stalled: go on */
   if (!r)
     r = lens_off(drv, &off); /* never the two at once */
+  /* whatever failed, as AE's: a retry takes the lens for moved already */
+  xmv200_awb_move(c, was.bus, was.addr, to->bus, to->addr);
   if (!r) {
-    r = drv->dvp_out(&on, 1);
-    while (xmv200_isp_wait_frames(c, 2)) {
+    r = lens_on(drv, &on, c, &none);
+    while (none) {
       if (++tries > 3) {
         r = -1;
         break;
@@ -1459,12 +1478,13 @@ static int sensor_switch(int c, int alt) {
               "stream started again\n", c, to->bus, to->addr);
       r = lens_off(drv, &on);
       usleep(100000); /* as the vendor waits for its standby */
-      r |= drv->dvp_out(&on, 1);
+      r |= lens_on(drv, &on, c, &none);
     }
   }
   run.half[c] = !!r;
   xmv200_md_forget(c);
   xmv200_ae_resume(c);
+  xmv200_awb_resume(c);
   if (r)
     fprintf(stderr, "libxmv200: sensor %d: the change to %d-%02x failed\n",
             c, to->bus, to->addr);

@@ -107,6 +107,21 @@ static struct ae_state st[MAX_SNS];
  * steps long, so the frames go on while a sensor is set up. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t on_hold;
+/* a channel's other lens (xmv200_sensor_switch): the exposure it was left
+ * at, and what the one in use now first settled at. The two see the same
+ * light, so the one coming back starts from its own exposure times what the
+ * other's has changed by since: a lens left in daylight is not blind at
+ * night. */
+static struct parked {
+  int bus;
+  uint8_t addr; /* 0: none */
+  uint64_t total, settled;
+  uint32_t r, b;
+} parked[MAX_SNS];
+/* pictures AE leaves alone after a change: their statistics are of a frame
+ * the sensor began before it had exposed one */
+#define FRESH 2
+static uint8_t fresh[MAX_SNS];
 static int stats_seen; /* the statistics have been non-zero */
 static struct ae_param par;
 static const struct xmv200_sns_drv *drv; /* NULL: SmartSens registers */
@@ -170,6 +185,8 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
   const struct xmv200_sns_tuning *t = c->tuning;
 
   on_hold = 0;
+  memset(parked, 0, sizeof(parked));
+  memset(fresh, 0, sizeof(fresh));
   n_sns = c->n_chn < MAX_SNS ? c->n_chn : MAX_SNS;
   handoff = give;
   drv = c->drv;
@@ -616,6 +633,26 @@ void xmv200_ae_move(int c, int bus, uint8_t addr) {
   if (c >= n_sns)
     return;
   pthread_mutex_lock(&lock);
+  if (a->where.bus != bus || a->where.addr != addr) {
+    struct parked *p = &parked[c];
+    const struct parked was = *p;
+
+    *p = (struct parked){.bus = a->where.bus,
+                         .addr = a->where.addr,
+                         .total = a->total,
+                         .r = a->r,
+                         .b = a->b};
+    if (was.addr == addr && was.bus == bus) {
+      a->total = was.settled ? was.total * a->total / was.settled : was.total;
+      a->r = was.r;
+      a->b = was.b;
+    }
+    if (a->total > total_max(a))
+      a->total = total_max(a);
+    if (a->total < 0x100)
+      a->total = 0x100;
+    split(a, a->total);
+  }
   a->where.bus = bus;
   a->where.addr = addr;
   pthread_mutex_unlock(&lock);
@@ -635,6 +672,8 @@ void xmv200_ae_move(int c, int bus, uint8_t addr) {
 void xmv200_ae_resume(int c) {
   pthread_mutex_lock(&lock);
   on_hold &= ~(1u << c);
+  if (c < MAX_SNS)
+    fresh[c] = FRESH;
   pthread_mutex_unlock(&lock);
 }
 
@@ -655,18 +694,28 @@ static void ae_frame(const struct xmv200_frame *f) {
   if (!n_sns || mem_fd < 0 || f->chn >= XMV200_MAX_STREAMS)
     return;
   k = count[f->chn]++;
+  uint32_t held = on_hold;
+
+  for (int c = 0; c < n_sns; c++)
+    if (st[c].where.stream == f->chn && !(on_hold & 1u << c) && fresh[c]) {
+      fresh[c]--;
+      held |= 1u << c;
+    }
   /* statistics: an AE step every other frame of the sensor's stream. Without
    * any, the frames until some come: a start in the dark reads all zero */
   for (int c = 0; isp_fd >= 0 && !(k % 2) && c < n_sns; c++) {
     int l;
 
-    if (st[c].where.stream != f->chn || on_hold & 1u << c)
+    if (st[c].where.stream != f->chn || held & 1u << c)
       continue;
     l = meter(&st[c]);
     st[c].stats_ok = l >= 0;
     if (l < 0)
       continue;
     ae_stats_step(&st[c], l);
+    if (parked[c].addr && !parked[c].settled &&
+        abs(l - (int)par.target) <= par.tolerance)
+      parked[c].settled = st[c].total;
     changed |= 1 << c;
   }
   /* the frames, every third: gray world, motion, and AE without them */
@@ -678,7 +727,7 @@ static void ae_frame(const struct xmv200_frame *f) {
       uint32_t band = f->height / a->where.n_bands, sy = 0, su = 0, sv = 0,
                n = 0;
 
-      if (a->where.stream != f->chn || on_hold & 1u << c)
+      if (a->where.stream != f->chn || held & 1u << c)
         continue;
       if (!m) {
         m = mmap(NULL, len, PROT_READ, MAP_SHARED, mem_fd, f->y);

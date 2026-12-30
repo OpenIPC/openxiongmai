@@ -166,6 +166,12 @@ int xmv200_isp_flip_window(uint32_t c);
 void xmv200_isp_turn_begin(void);
 void xmv200_isp_turn_end(void);
 int xmv200_isp_turning(uint64_t pts, int splice);
+/* a running channel's sensor starts to send, and has begun its first frame:
+ * the picture of that one, by its pts, is xmv200_isp_first() (sensors: the
+ * picture's, a mask) */
+void xmv200_isp_starting(uint32_t c);
+void xmv200_isp_started(uint32_t c);
+int xmv200_isp_first(uint64_t pts, uint32_t sensors);
 /* channel c's sensor from now on, set up as at the start (its driver's
  * runs) but with its DVP outputs off; its AE held (xmv200_ae_hold) */
 void xmv200_isp_set_sensor(uint32_t c, const struct xmv200_isp_sensor *s);
@@ -174,7 +180,8 @@ int xmv200_isp_wait_gap(uint32_t c);
 /* n more frames of channel c begun; -1: they did not come in time */
 int xmv200_isp_wait_frames(uint32_t c, uint32_t n);
 /* AE leaves sensor c alone, once this returns; its sensor is at bus/addr
- * from now on, and gets the exposure the other had; AE goes on */
+ * from now on, and gets the exposure it was left at, or the other's the
+ * first time; AE goes on */
 void xmv200_ae_hold(int c);
 void xmv200_ae_move(int c, int bus, uint8_t addr);
 void xmv200_ae_resume(int c);

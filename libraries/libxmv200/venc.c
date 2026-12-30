@@ -1453,7 +1453,8 @@ int xmv200_frame_get(struct xmv200_frame *f) {
                            ? g.stream[f->chn].sensors
                            : 0;
 
-    if (!xmv200_isp_turning(f->pts, (m & (m - 1)) != 0))
+    if (!xmv200_isp_turning(f->pts, (m & (m - 1)) != 0) &&
+        !xmv200_isp_first(f->pts, m))
       break;
     xmv200_frame_release(f);
   }

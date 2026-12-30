@@ -817,6 +817,62 @@ void xmv200_isp_turn_end(void) {
   pthread_mutex_unlock(&turn_lock);
 }
 
+/*
+ * A sensor's first picture after its stream starts is black (the MIS2009s of
+ * an IPG-X6-WEQ2, at every change of lens): it is not handed out. Which one
+ * it is is known only once it has begun, so all from the start are held back
+ * until then.
+ */
+static struct {
+  uint64_t from, first; /* us: its stream started, its first frame began */
+  int state;            /* 0: none, 1: started, 2: begun */
+} start[3];
+
+void xmv200_isp_starting(uint32_t c) {
+  if (c >= 3)
+    return;
+  pthread_mutex_lock(&turn_lock);
+  start[c].from = now_us();
+  start[c].state = 1;
+  pthread_mutex_unlock(&turn_lock);
+}
+
+void xmv200_isp_started(uint32_t c) {
+  if (c >= 3)
+    return;
+  pthread_mutex_lock(&turn_lock);
+  if (start[c].state == 1) {
+    /* when it began, not when that was seen */
+    start[c].first = now_us() - 1000ull * (uint32_t)(now_ms() - begun_ms[c]);
+    start[c].state = 2;
+  }
+  pthread_mutex_unlock(&turn_lock);
+}
+
+/* sensors: a mask. A splice has one of its sensors' time, and the others'
+ * parts began up to a frame before or after it: all that can hold the black
+ * one are left out, which may take a good one with it. */
+int xmv200_isp_first(uint64_t pts, uint32_t sensors) {
+  const uint64_t frame = 1000ull * (frame_ms() - 1); /* it rounds up */
+  const int splice = (sensors & (sensors - 1)) != 0;
+  int r = 0;
+
+  pthread_mutex_lock(&turn_lock);
+  for (int c = 0; c < 3; c++) {
+    if (!(sensors >> c & 1) || !start[c].state)
+      continue;
+    /* from: until it has begun, any may be it */
+    const uint64_t from =
+        splice && start[c].state == 2 ? start[c].first : start[c].from;
+
+    r |= pts + (splice ? frame : 0) >= from &&
+         (start[c].state == 1 ||
+          pts <= start[c].first + (splice ? frame : frame / 2));
+  }
+  pthread_mutex_unlock(&turn_lock);
+  return r;
+}
+
 /* By the picture's own time, however late it is asked for. A splice has one
  * of its sensors' time, and the others' parts began up to a frame before or
  * after it. */
