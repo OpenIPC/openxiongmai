@@ -20,6 +20,13 @@ int xmv200_awb_init(const struct xmv200_isp_cfg *c);
  * stay as they were: at first the sensor's calibrated white) */
 int xmv200_awb_frame(uint32_t chn);
 void xmv200_awb_stop(void);
+/* a change of the channel's lens (xmv200_sensor_switch): held, AWB takes no
+ * statistics; moved, it goes on from the white balance the lens at bus/addr
+ * was left with, sent at once, and keeps the other's */
+void xmv200_awb_hold(uint32_t chn);
+void xmv200_awb_move(uint32_t chn, int from_bus, uint8_t from, int bus,
+                     uint8_t addr);
+void xmv200_awb_resume(uint32_t chn);
 /* the sensor's total gain (100 = 1x), for the saturation by gain
  * (XM530V200's tunings: the chroma gain and the matrix's blend) */
 void xmv200_awb_set_gain(uint32_t chn, uint32_t gain);

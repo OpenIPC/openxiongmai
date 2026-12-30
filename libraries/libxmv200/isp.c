@@ -817,6 +817,46 @@ void xmv200_isp_turn_end(void) {
   pthread_mutex_unlock(&turn_lock);
 }
 
+/*
+ * A sensor's first picture after its stream starts is black (the MIS2009s of
+ * an IPG-X6-WEQ2, at every change of lens): it is not handed out. Which one
+ * it is is known only once it has begun, so all from the start are held back
+ * until then.
+ */
+static uint64_t start_from[3], start_to[3]; /* us; start_to 0: none */
+
+void xmv200_isp_starting(uint32_t c) {
+  if (c >= 3)
+    return;
+  pthread_mutex_lock(&turn_lock);
+  start_from[c] = now_us();
+  start_to[c] = UINT64_MAX;
+  pthread_mutex_unlock(&turn_lock);
+}
+
+void xmv200_isp_started(uint32_t c) {
+  if (c >= 3)
+    return;
+  pthread_mutex_lock(&turn_lock);
+  if (start_to[c] == UINT64_MAX)
+    start_to[c] = now_us() + 500ull * frame_ms();
+  pthread_mutex_unlock(&turn_lock);
+}
+
+/* sensors: a mask. A splice's time is one of its sensors', half a frame at
+ * most from the others'. */
+int xmv200_isp_first(uint64_t pts, uint32_t sensors) {
+  const uint64_t off = sensors & (sensors - 1) ? 500ull * frame_ms() : 0;
+  int r = 0;
+
+  pthread_mutex_lock(&turn_lock);
+  for (int c = 0; c < 3; c++)
+    r |= sensors >> c & 1 && start_to[c] && pts + off >= start_from[c] &&
+         (pts <= off || pts - off <= start_to[c]);
+  pthread_mutex_unlock(&turn_lock);
+  return r;
+}
+
 /* By the picture's own time, however late it is asked for. A splice has one
  * of its sensors' time, and the others' parts began up to a frame before or
  * after it. */

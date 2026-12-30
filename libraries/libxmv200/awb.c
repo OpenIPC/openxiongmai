@@ -44,6 +44,7 @@
  * interpolated between the three calibrated ones by it.
  */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -173,6 +174,22 @@ struct awb {
 
 static struct awb awb[MAX_CHN];
 static int stat_fd = -1;
+/* a channel's other lens (xmv200_sensor_switch): its white balance as it was
+ * left, and what the one in use now first settled at. As with the exposure
+ * (ae.c), the one coming back starts from its own times what the other's has
+ * changed by since: the head may have turned to another light meanwhile.
+ * The state is the frame thread's; a change of lens is any thread's. */
+static struct parked {
+  int bus;
+  uint8_t addr; /* 0: none */
+  struct awb a;
+  uint16_t settled[3], last[3]; /* gains; settled[1] 0: not yet */
+  int calm;                     /* frames they have not moved */
+} parked[MAX_CHN];
+#define CALM 6
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t held[MAX_CHN], fresh[MAX_CHN];
+#define FRESH 2 /* frames whose statistics are of the change (ae.c) */
 
 static int16_t S16(const uint8_t *p, int o) {
   int16_t v;
@@ -836,6 +853,9 @@ int xmv200_awb_init(const struct xmv200_isp_cfg *c) {
   int n;
 
   memset(awb, 0, sizeof(awb));
+  memset(parked, 0, sizeof(parked));
+  memset(held, 0, sizeof(held));
+  memset(fresh, 0, sizeof(fresh));
   n = t->page ? find_ctx(t->page, t->page_size, at, MAX_CHN) : 0;
   if (!n)
     return -1;
@@ -967,7 +987,7 @@ int xmv200_awb_gains(uint32_t chn, uint32_t g[3]) {
   return 0;
 }
 
-int xmv200_awb_frame(uint32_t chn) {
+static int awb_frame(uint32_t chn) {
   struct awb *a = chn < MAX_CHN ? &awb[chn] : NULL;
   uint16_t st[STAT_BYTES / 2];
   uint32_t r, g, b, op;
@@ -1001,6 +1021,102 @@ int xmv200_awb_frame(uint32_t chn) {
   send_gains(chn, a, r, g, b);
   send_ccm(chn, a);
   return ok;
+}
+
+static void note_settled(struct parked *p, const struct awb *a) {
+  int moved = 0;
+
+  if (!p->addr || p->settled[1])
+    return;
+  for (int i = 0; i < 3; i++) {
+    moved |= abs(a->out[i] - p->last[i]) > a->out[i] / 256;
+    p->last[i] = a->out[i];
+  }
+  p->calm = moved ? 0 : p->calm + 1;
+  if (p->calm >= CALM)
+    memcpy(p->settled, a->out, sizeof(p->settled));
+}
+
+/* v times what gain i has changed by, out of its field's most */
+static uint32_t follow(uint32_t v, const uint32_t ratio[3], int i,
+                       uint32_t most) {
+  uint64_t x = (uint64_t)v * ratio[i] >> 12;
+
+  return x > most ? most : x;
+}
+
+int xmv200_awb_frame(uint32_t chn) {
+  int r = -1;
+
+  pthread_mutex_lock(&lock);
+  if (chn < MAX_CHN && fresh[chn] && !held[chn])
+    fresh[chn]--;
+  else if (chn < MAX_CHN && !held[chn])
+    r = awb_frame(chn);
+  if (r >= 0)
+    note_settled(&parked[chn], &awb[chn]);
+  pthread_mutex_unlock(&lock);
+  return r;
+}
+
+void xmv200_awb_hold(uint32_t chn) {
+  if (chn >= MAX_CHN)
+    return;
+  pthread_mutex_lock(&lock);
+  held[chn] = 1;
+  pthread_mutex_unlock(&lock);
+}
+
+void xmv200_awb_resume(uint32_t chn) {
+  if (chn >= MAX_CHN)
+    return;
+  pthread_mutex_lock(&lock);
+  held[chn] = 0;
+  fresh[chn] = FRESH;
+  pthread_mutex_unlock(&lock);
+}
+
+void xmv200_awb_move(uint32_t chn, int from_bus, uint8_t from, int bus,
+                     uint8_t addr) {
+  struct awb *a = chn < MAX_CHN ? &awb[chn] : NULL;
+  static struct awb was;
+
+  if (!a || !a->on || (from_bus == bus && from == addr))
+    return;
+  pthread_mutex_lock(&lock);
+  struct parked *p = &parked[chn];
+  const int back = p->addr == addr && p->bus == bus;
+  uint32_t ratio[3] = {0x1000, 0x1000, 0x1000};
+
+  if (back) {
+    was = p->a;
+    for (int i = 0; i < 3; i++)
+      if (p->settled[1] && p->settled[i])
+        ratio[i] = ((uint32_t)a->out[i] << 12) / p->settled[i];
+  }
+  *p = (struct parked){.bus = from_bus, .addr = from, .a = *a};
+  if (back) { /* a lens not used yet starts from the other's */
+    for (int i = 0; i < 3; i++) {
+      a->sm[i] = follow(was.sm[i], ratio, i, 0x3ffffff);
+      a->raw[i] = was.raw[i] >= 0xfffe ? was.raw[i]
+                                       : follow(was.raw[i], ratio, i, 0xfffd);
+      a->out[i] = follow(was.out[i], ratio, i, 0xffff);
+    }
+    a->eval_r = follow(was.eval_r, ratio, 0, 0xffff);
+    a->eval_b = follow(was.eval_b, ratio, 2, 0xffff);
+    a->ct = was.ct;
+    a->sat_idx = was.sat_idx;
+    a->first = was.first;
+    a->cycle = was.cycle;
+    a->floor = was.floor;
+    a->green = was.green;
+    if (was.sent[1])
+      send_gains(chn, a, follow(was.sent[0], ratio, 0, 0xffff),
+                 follow(was.sent[1], ratio, 1, 0xffff),
+                 follow(was.sent[2], ratio, 2, 0xffff));
+    send_ccm(chn, a);
+  }
+  pthread_mutex_unlock(&lock);
 }
 
 int xmv200_awb_state(uint32_t sensor, uint16_t gain[3], uint16_t *ct) {
