@@ -14,10 +14,11 @@
  *   the middle; above, steeper, clipped at 0 and 255.
  * - 0x49e4: the hue word at +0x160, -256..255 (9 bits) for 0..100, after a
  *   65-entry table (+0x5c) whose neutral is 0x80.
- * - 0x49f0: the sharpening strength, byte 8.
+ * - 0x49f0: the sharpening strength, byte 8; its curve is nr.c's by gain.
  * Mirror and flip go to the sensor (its driver's flip, or SmartSens 0x3221),
  * XORed with the layout's own flip. Anti-flicker is AE's (ae.c).
  */
+#include <pthread.h>
 #include <string.h>
 
 #include "awb.h"
@@ -36,12 +37,22 @@
 static const struct xmv200_image defaults = {50, 50, 50, 50, 50, 0, 0, 0, 0};
 static struct xmv200_image cur = {50, 50, 50, 50, 50, 0, 0, 0, 0};
 
+/* The sharpening block has two senders: the setting (xmv200_image_set) and
+ * AE's thread, by gain. What either last asked for is changed and sent under
+ * the lock, so neither sends the other's old value. */
+static pthread_mutex_t sharpen_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t strength = 50; /* the sharpness in force */
+static uint32_t grain[3];      /* a channel's grain curve, percent; 0 its own */
+
 void xmv200_image_defaults(struct xmv200_image *im) { *im = defaults; }
 
 void xmv200_image_get(struct xmv200_image *im) { *im = cur; }
 
 void xmv200_image_reset(void) {
   cur = defaults;
+  pthread_mutex_lock(&sharpen_lock);
+  strength = defaults.sharpness;
+  pthread_mutex_unlock(&sharpen_lock);
   xmv200_ae_set_flicker(0);
 }
 
@@ -165,7 +176,8 @@ static int set_hue(uint32_t chn, const struct xmv200_image *im) {
   return send(ISP_HUE, p);
 }
 
-static int set_sharpen(uint32_t chn, const struct xmv200_image *im) {
+/* with the lock held */
+static int send_sharpen(uint32_t chn) {
   uint32_t size;
   const uint8_t *b = xmv200_isp_image_block(chn, ISP_SHARPEN, &size);
   uint8_t p[XMV200_IMG_MAX];
@@ -175,9 +187,41 @@ static int set_sharpen(uint32_t chn, const struct xmv200_image *im) {
     return -1;
   memcpy(p, b, size);
   memcpy(p, &chn, 4);
-  v = b[8] * clamp100(im->sharpness) / 50;
+  v = b[8] * strength / 50;
   p[8] = v > 0xff ? 0xff : v;
+  if (grain[chn])
+    xmv200_nr_ease_sharpen(p, size, grain[chn]);
   return send(ISP_SHARPEN, p);
+}
+
+static int set_sharpen(uint32_t chn, const struct xmv200_image *im) {
+  int r;
+
+  pthread_mutex_lock(&sharpen_lock);
+  strength = clamp100(im->sharpness);
+  r = send_sharpen(chn);
+  pthread_mutex_unlock(&sharpen_lock);
+  return r;
+}
+
+void xmv200_image_grain(uint32_t chn, uint32_t percent) {
+  if (chn >= sizeof(grain) / sizeof(grain[0]))
+    return;
+  pthread_mutex_lock(&sharpen_lock);
+  if (grain[chn] != percent) {
+    const uint32_t was = grain[chn];
+
+    grain[chn] = percent;
+    if (send_sharpen(chn))
+      grain[chn] = was; /* tried again on the next frame */
+  }
+  pthread_mutex_unlock(&sharpen_lock);
+}
+
+void xmv200_image_grain_reset(void) {
+  pthread_mutex_lock(&sharpen_lock);
+  memset(grain, 0, sizeof(grain));
+  pthread_mutex_unlock(&sharpen_lock);
 }
 
 static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,

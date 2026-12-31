@@ -55,6 +55,7 @@
 #define TONE_VPSS_STAT 0x49d7
 #define TONE_STAT_MAX 3854
 #define ISP_SATURATION 0x49ea
+#define ISP_SHARPEN 0x49f0
 #define WORDS (XMV200_IMG_MAX / 4)
 
 static struct {
@@ -606,11 +607,58 @@ static uint32_t make_gamma35(const uint8_t *c, struct step s, uint32_t *w) {
   return 130;
 }
 
+/* The SC2331's vendor tables at 1x and 2x, in daylight on an XM535D1, sharpen
+ * the grain, draw bright outlines, and keep so much of the picture before
+ * that the background shows through whatever moves over it. In percent of
+ * the vendor's value by gain step:
+ * - grain: the sharpening's third curve, 0x49f0 words 65..80 (image.c's);
+ * - outline: 0x49e6 word 14;
+ * - before: the temporal NR's 0x49dc words 58..60, the weight of the picture
+ *   before (at 0 the whole picture turns soft).
+ * Measured at 1x to 1.2x; from 4x on the vendor's. */
+#define EASED(at_1x)                                                           \
+  {at_1x, at_1x, 100, 100, 100, 100, 100, 100,                                 \
+   100,   100,   100, 100, 100, 100, 100, 100}
+static const uint8_t grain35[16] = EASED(70);
+static const uint8_t outline35[16] = EASED(40);
+static const uint8_t before35[16] = EASED(25);
+
+/* Is it the tuning those were measured with? Its third curve starts at 144;
+ * the frame-synced one's (sync2) is flat, 256, its outlines lower. */
+static int measured35(uint32_t chn, const char *sensor) {
+  uint32_t size;
+  const uint8_t *b = xmv200_isp_image_block(chn, ISP_SHARPEN, &size);
+
+  return sensor && !strcmp(sensor, "SC2331") && b && size >= 81 * 4 &&
+         u32at(b, 65 * 4) == 144;
+}
+
+static uint32_t percent35(const uint8_t *t, struct step s) {
+  return lerp(t[s.i0], t[s.i1], s.f);
+}
+
+static void ease35(uint32_t cmd, struct step s, uint32_t *w) {
+  if (cmd == SHARPEN)
+    w[14] = w[14] * percent35(outline35, s) / 100;
+  else if (cmd == NR_3D)
+    for (int i = 58; i <= 60; i++)
+      w[i] = w[i] * percent35(before35, s) / 100;
+}
+
+/* the third curve of a sharpening block (0x49f0, size bytes) */
+void xmv200_nr_ease_sharpen(uint8_t *b, uint32_t size, uint32_t percent) {
+  for (int i = 65; i <= 80 && size >= 81 * 4; i++) {
+    uint32_t v = u32at(b, i * 4) * percent / 100;
+
+    memcpy(b + i * 4, &v, 4);
+  }
+}
+
 /* a block by its fields; off if at 1x they do not give the program's own */
-static void by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first,
-                      struct step s, int k, uint32_t cmd, uint32_t need,
-                      uint32_t (*make)(const uint8_t *, struct step,
-                                       uint32_t *)) {
+static void
+by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first, struct step s,
+          int k, uint32_t cmd, uint32_t need, int ease,
+          uint32_t (*make)(const uint8_t *, struct step, uint32_t *)) {
   uint32_t w[WORDS], n;
 
   if (sent[chn][k].off || start(chn, cmd, w, &n, need))
@@ -623,6 +671,8 @@ static void by_gain35(uint32_t chn, const uint8_t *c, const uint8_t *first,
     }
   }
   make(c, s, w);
+  if (ease)
+    ease35(cmd, s, w);
   if (cmd == NR_3D) {
     w[8] = 0; /* the buffers' reset: the program's first send only */
     /* the weights the daemon goes over to once it runs */
@@ -655,14 +705,19 @@ void xmv200_nr_set_gain_xm535(uint32_t chn, const uint8_t *isp,
 
   if (chn >= CHN || !isp)
     return;
-  by_gain35(chn, isp, first, s, 0, NR_BAYER, 7, make_bayer35);
-  by_gain35(chn, isp, first, s, 1, NR_YC, 14, make_yc35);
-  by_gain35(chn, isp, first, s, 2, NR_3D, 94, make_temporal35);
-  by_gain35(chn, isp, first, s, 3, SHARPEN, 23, make_sharpen35);
-  by_gain35(chn, isp, first, s, 4, LUMA_NR, 40, make_luma35);
+
+  const int ease = measured35(chn, sensor);
+
+  if (ease)
+    xmv200_image_grain(chn, percent35(grain35, s));
+  by_gain35(chn, isp, first, s, 0, NR_BAYER, 7, 0, make_bayer35);
+  by_gain35(chn, isp, first, s, 1, NR_YC, 14, 0, make_yc35);
+  by_gain35(chn, isp, first, s, 2, NR_3D, 94, ease, make_temporal35);
+  by_gain35(chn, isp, first, s, 3, SHARPEN, 23, ease, make_sharpen35);
+  by_gain35(chn, isp, first, s, 4, LUMA_NR, 40, 0, make_luma35);
   if (u32at(isp, GAMMA35) && u32at(isp, GAMMA35 + 4) != 2 &&
       !u8at(isp, GAMMA35 + 9))
-    by_gain35(chn, isp, first, s, 7, GAMMA, 130, make_gamma35);
+    by_gain35(chn, isp, first, s, 7, GAMMA, 130, 0, make_gamma35);
   if (sensor && !strcmp(sensor, "SC2331"))
     bpu35(chn, s);
   saturate35(chn, isp, s);
@@ -699,6 +754,7 @@ void xmv200_nr_levels(uint32_t chn) {
 
 void xmv200_nr_reset(void) {
   memset(sent, 0, sizeof(sent));
+  xmv200_image_grain_reset();
   memset(strength35, 0, sizeof(strength35));
   memset(saturation35, 0, sizeof(saturation35));
 }
