@@ -15,10 +15,16 @@
  * so the SPS is what it assumes: POC type 2, a 16-bit frame_num. As for
  * JPEG, what we write goes up to an 8-byte aligned output pointer and the
  * rest (up to 7 bytes) to +0x058/+0x05c, for the H1 to emit first. The
- * reconstruction of each picture is the next one's reference: two frame
- * buffers in turn.
+ * reconstruction of each picture is the next one's reference.
+ *
+ * The H1 codes one picture at a time, so encoders of one size share what only
+ * the picture being coded needs: the buffer it is reconstructed into, which
+ * then changes places with that encoder's reference, the output and the CABAC
+ * tables. Two 1920x1080 lenses take three frame buffers then, not four, which
+ * is what a 64 MB board has room for beside its snapshots.
  */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +46,8 @@ static const uint32_t ctrl4[2] = {0x2d000087, 0x33000087};
 static const uint32_t ext[6] = {0x00000003, 0x606a707a, 0x4148545a,
                                 0x10112131, 0x11111100, 0x11111100};
 static const uint32_t r1b8[2] = {0x000abcdd, 0x999acdee};
+/* the status register's: the output did not hold the picture */
+#define H1_BUFFER_FULL (1u << 5)
 #define MVC 0x80002000
 #define R1BC 0x64209bdf
 #define R1C0 0x1b6db6db
@@ -49,15 +57,26 @@ extern const signed char xmvenc__cabac_init_intra[460][2];
 extern const signed char xmvenc__cabac_init[3][460][2];
 #define CABAC_TBL_SIZE (52 * 2 * 464)
 
+/* what the encoders of one size share; under `lock` */
+struct shared {
+  struct shared *next;
+  uint32_t w, h;
+  int users;
+  struct xmv200_buf out, spare, cabac_tbl;
+};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static struct shared *all_shared;
+
 struct h264enc {
   int fd;
   volatile uint32_t *hw;
   size_t hw_size;
-  struct xmv200_buf out, rec[2], cabac_tbl;
+  struct shared *sh;
+  struct xmv200_buf ref; /* the last picture coded */
   int cabac, cabac_next; /* Main profile; from the next IDR */
   uint32_t w, h, mbw, mbh, fps;
   uint32_t frame_num, idr_id;
-  int cur; /* the reconstruction buffer this picture writes */
 };
 
 /* ---- the parameter sets ---- */
@@ -215,6 +234,47 @@ static int cabac_table(uint8_t *dst) {
 
 void xmv200_h264_set_cabac(struct h264enc *e, int on) { e->cabac_next = !!on; }
 
+static void shared_put(struct shared *sh) {
+  if (!sh || --sh->users)
+    return;
+  for (struct shared **p = &all_shared; *p; p = &(*p)->next)
+    if (*p == sh) {
+      *p = sh->next;
+      break;
+    }
+  xmv200_mmz_free(&sh->out);
+  xmv200_mmz_free(&sh->spare);
+  xmv200_mmz_free(&sh->cabac_tbl);
+  free(sh);
+}
+
+static struct shared *shared_get(uint32_t w, uint32_t h) {
+  const uint32_t frame = w * h;
+  struct shared *sh;
+
+  for (sh = all_shared; sh; sh = sh->next)
+    if (sh->w == w && sh->h == h) {
+      sh->users++;
+      return sh;
+    }
+  sh = calloc(1, sizeof(*sh));
+  if (!sh)
+    return NULL;
+  sh->w = w;
+  sh->h = h;
+  sh->users = 1;
+  sh->next = all_shared;
+  all_shared = sh;
+  /* a quarter of the luma, as the H.265 engines' output: venc.c raises the
+   * QP after a picture that did not fit */
+  if (xmv200_mmz_alloc(&sh->out, "h264_stream", frame / 4 + 0x1000, 0) ||
+      xmv200_mmz_alloc(&sh->spare, "h264_spare", frame * 3 / 2, 0)) {
+    shared_put(sh);
+    return NULL;
+  }
+  return sh;
+}
+
 void xmv200_h264_destroy(struct h264enc *e) {
   if (!e)
     return;
@@ -222,10 +282,10 @@ void xmv200_h264_destroy(struct h264enc *e) {
     munmap((void *)e->hw, e->hw_size);
   if (e->fd >= 0)
     close(e->fd);
-  xmv200_mmz_free(&e->out);
-  xmv200_mmz_free(&e->rec[0]);
-  xmv200_mmz_free(&e->rec[1]);
-  xmv200_mmz_free(&e->cabac_tbl);
+  pthread_mutex_lock(&lock);
+  shared_put(e->sh);
+  pthread_mutex_unlock(&lock);
+  xmv200_mmz_free(&e->ref);
   free(e);
 }
 
@@ -233,7 +293,6 @@ struct h264enc *xmv200_h264_create(uint32_t w, uint32_t h, uint32_t fps) {
   struct h264enc *e = calloc(1, sizeof(*e));
   unsigned long base = 0;
   unsigned int size = 0;
-  uint32_t frame;
   int mem;
 
   if (!e)
@@ -244,7 +303,6 @@ struct h264enc *xmv200_h264_create(uint32_t w, uint32_t h, uint32_t fps) {
   e->mbw = (w + 15) / 16;
   e->mbh = (h + 15) / 16;
   e->fps = fps ? fps : 25;
-  frame = e->mbw * 16 * e->mbh * 16;
   e->fd = open("/dev/h264", O_RDWR);
   if (e->fd < 0 || ioctl(e->fd, H1_IOCGHWOFFSET, &base) ||
       ioctl(e->fd, H1_IOCGHWIOSIZE, &size) || !base || !size ||
@@ -257,9 +315,11 @@ struct h264enc *xmv200_h264_create(uint32_t w, uint32_t h, uint32_t fps) {
     goto fail;
   }
   e->hw_size = size;
-  if (xmv200_mmz_alloc(&e->out, "h264_stream", frame + 0x1000, 0) ||
-      xmv200_mmz_alloc(&e->rec[0], "h264_rec0", frame * 3 / 2, 0) ||
-      xmv200_mmz_alloc(&e->rec[1], "h264_rec1", frame * 3 / 2, 0))
+  pthread_mutex_lock(&lock);
+  e->sh = shared_get(e->mbw * 16, e->mbh * 16);
+  pthread_mutex_unlock(&lock);
+  if (!e->sh || xmv200_mmz_alloc(&e->ref, "h264_ref",
+                                 e->mbw * 16 * e->mbh * 16 * 3 / 2, 0))
     goto fail;
   return e;
 fail:
@@ -272,8 +332,9 @@ void xmv200_h264_set_fps(struct h264enc *e, uint32_t fps) {
     e->fps = fps;
 }
 
-int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
-                       int idr, int qp, uint8_t *out, int cap) {
+static int encode(struct h264enc *e, const struct xmv200_frame *f, int idr,
+                  int qp, uint8_t *out, int cap) {
+  struct shared *sh = e->sh;
   volatile uint32_t *r = e->hw;
   uint32_t mbw = e->mbw, mbh = e->mbh, ysize = mbw * 16 * mbh * 16;
   uint32_t hdr = 0, aligned, nrem, len, st;
@@ -285,34 +346,34 @@ int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
   qp = qp < 0 ? 0 : qp > 51 ? 51 : qp;
   if (idr) {
     if (e->cabac_next != e->cabac) {
-      if (e->cabac_next && !e->cabac_tbl.phys &&
-          (xmv200_mmz_alloc(&e->cabac_tbl, "h264_cabac", CABAC_TBL_SIZE, 0) ||
-           cabac_table(e->cabac_tbl.virt)))
+      if (e->cabac_next && !sh->cabac_tbl.phys &&
+          (xmv200_mmz_alloc(&sh->cabac_tbl, "h264_cabac", CABAC_TBL_SIZE, 0) ||
+           cabac_table(sh->cabac_tbl.virt)))
         e->cabac_next = 0;
       e->cabac = e->cabac_next;
     }
     e->frame_num = 0;
     e->idr_id = (e->idr_id + 1) & 0xf;
-    if ((n = sps_pps(e, e->out.virt, 0x200)) < 0)
+    if ((n = sps_pps(e, sh->out.virt, 0x200)) < 0)
       return -1;
     hdr = n;
   }
   aligned = hdr & ~7u;
   nrem = hdr - aligned;
   for (uint32_t i = 0; i < nrem; i++)
-    rem |= (uint64_t)e->out.virt[aligned + i] << (56 - 8 * i);
+    rem |= (uint64_t)sh->out.virt[aligned + i] << (56 - 8 * i);
 
-  const struct xmv200_buf *rec = &e->rec[e->cur], *ref = &e->rec[!e->cur];
+  const struct xmv200_buf rec = sh->spare, ref = e->ref;
 
   r[0x038 / 4] = 0;
   r[0x004 / 4] = 0;
   r[0x008 / 4] = 0xd01f; /* burst 16, clock gating, all swaps (vendor) */
-  r[0x014 / 4] = e->out.phys + aligned;
+  r[0x014 / 4] = sh->out.phys + aligned;
   r[0x018 / 4] = 0; /* no NAL size table */
-  r[0x01c / 4] = ref->phys;
-  r[0x020 / 4] = ref->phys + ysize;
-  r[0x024 / 4] = rec->phys;
-  r[0x028 / 4] = rec->phys + ysize;
+  r[0x01c / 4] = ref.phys;
+  r[0x020 / 4] = ref.phys + ysize;
+  r[0x024 / 4] = rec.phys;
+  r[0x028 / 4] = rec.phys + ysize;
   r[0x02c / 4] = f->y;
   r[0x030 / 4] = f->c;
   r[0x034 / 4] = f->c + 1;
@@ -329,7 +390,7 @@ int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
   r[0x054 / 4] = ctrl4[!idr];
   r[0x058 / 4] = rem >> 32;
   r[0x05c / 4] = (uint32_t)rem;
-  r[0x060 / 4] = (e->out.size - aligned) >> 3 & ~7u;
+  r[0x060 / 4] = (sh->out.size - aligned) >> 3 & ~7u;
   r[0x064 / 4] = 0; /* no MAD QP adjustment */
   /* the picture's QP as init, min and max; the H1 codes slice_qp_delta
    * against 0x040's */
@@ -338,7 +399,7 @@ int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
     r[0x070 / 4 + i] = 0; /* no checkpoints */
   r[0x094 / 4] = nrem * 8 << 23;
   r[0x098 / 4] = 0;
-  r[0x0cc / 4] = e->cabac ? e->cabac_tbl.phys : 0;
+  r[0x0cc / 4] = e->cabac ? sh->cabac_tbl.phys : 0;
   r[0x0d0 / 4] = 0;
   r[0x0d4 / 4] = 0x962b4c85;
   r[0x0d8 / 4] = 0x90901d50;
@@ -360,13 +421,29 @@ int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
   st = r[0x004 / 4];
   len = r[0x060 / 4] / 8;
   r[0x004 / 4] = 0;
-  if (!(st & 1 << 2) || !len || aligned + len > e->out.size ||
+  if (st & H1_BUFFER_FULL) {
+    r[0x038 / 4] = 0; /* stopped before the next encoder takes the buffers */
+    return H264_OVERRAN;
+  }
+  if (!(st & 1 << 2) || !len || aligned + len > sh->out.size ||
       (int)(aligned + len) > cap) {
+    r[0x038 / 4] = 0;
     fprintf(stderr, "libxmv200: h264 status %#x\n", st);
     return -1;
   }
-  memcpy(out, e->out.virt, aligned + len);
+  memcpy(out, sh->out.virt, aligned + len);
   e->frame_num = (e->frame_num + 1) & 0xffff;
-  e->cur = !e->cur;
+  e->ref = rec;
+  sh->spare = ref;
   return aligned + len;
+}
+
+int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
+                       int idr, int qp, uint8_t *out, int cap) {
+  int len;
+
+  pthread_mutex_lock(&lock);
+  len = encode(e, f, idr, qp, out, cap);
+  pthread_mutex_unlock(&lock);
+  return len;
 }

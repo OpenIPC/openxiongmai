@@ -262,6 +262,8 @@ void xmv200_h264_destroy(struct h264enc *e);
 void xmv200_h264_set_fps(struct h264enc *e, uint32_t fps);
 /* Main profile (CABAC) from the next IDR, or back to Baseline */
 void xmv200_h264_set_cabac(struct h264enc *e, int on);
+/* its length, -1, or H264_OVERRAN: the output did not hold it */
+#define H264_OVERRAN (-2)
 int xmv200_h264_encode(struct h264enc *e, const struct xmv200_frame *f,
                        int idr, int qp, uint8_t *out, int cap);
 /* venc.c: the XM232's encoder (jpeg.c's snapshots ride on its pictures) */
