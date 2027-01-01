@@ -631,11 +631,14 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
 
     xmv200_i2c_write(bus, addr, 0x0100, 2, 1, 1);
     usleep(3000);
-    if (!chip_id(bus, addr, &sid) && sid == 0x9b3a &&
-        !xmv200_i2c_read(bus, addr, 0x801e, 2, &ext, 1))
+    if (!chip_id(bus, addr, &sid) && sid == 0x9b3a) {
+      /* unread, it is still a P part: never the SC2336's table */
+      if (xmv200_i2c_read(bus, addr, 0x801e, 2, &ext, 1))
+        ext = 0;
       name = ext & 0xf ? "SC2337P" : "SC2336P";
-    else
+    } else {
       sid = id;
+    }
     xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
     if (sensor_named(name, family))
       return sensor_named(name, family);
