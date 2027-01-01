@@ -631,16 +631,25 @@ static const struct xmv200_sns *probe(int bus, uint8_t addr,
 
     xmv200_i2c_write(bus, addr, 0x0100, 2, 1, 1);
     usleep(3000);
-    if (!chip_id(bus, addr, &sid) && sid == 0x9b3a &&
-        !xmv200_i2c_read(bus, addr, 0x801e, 2, &ext, 1))
+    if (!chip_id(bus, addr, &sid) && sid == 0x9b3a) {
+      /* unread, it is still a P part: never the SC2336's table */
+      if (xmv200_i2c_read(bus, addr, 0x801e, 2, &ext, 1))
+        ext = 0;
       name = ext & 0xf ? "SC2337P" : "SC2336P";
+    } else {
+      sid = id;
+    }
     xmv200_i2c_write(bus, addr, 0x0100, 2, 0, 1);
     if (sensor_named(name, family))
       return sensor_named(name, family);
-    /* else what this family's vendor ISP took that chip ID for (the
-     * XM533's: SC2337P) */
     fprintf(stderr, "libxmv200: %s at %d-%02x: no %s tuning", name, bus, addr,
             family);
+    /* else what this family's vendor ISP takes that chip ID for: the ID read
+     * while streaming, as in standby a P part gives the SC2336's, whose table
+     * leaves the MIPI lanes at the part's two. An X6E-WEQ's two SC2337P (an
+     * SC2336P to the XM535's vendor ISP) sent no frames after a power cut
+     * (OpenIPC/firmware#3376). The XM232 has the SC2336 for all of them. */
+    id = registered(sid, family) ? sid : 0xcb3a;
   }
   /* SC223A and SC223AP both read 0xcb3e: 0x801b is 0 on the SC223A (the
    * vendor ISP's test); a family with one of them takes it for both */
