@@ -474,8 +474,8 @@ struct xmv200_venc {
   struct xmv200_buf stream;
   uint8_t *stream_map;
   uint32_t frame, recon, poc;
-  /* v3, v1: QP added over rate control's after a picture overran its output,
-   * one less every GOP without one */
+  /* v3, v1, h1: QP added over rate control's after a picture overran its
+   * output, one less every GOP without one */
   uint32_t lift;
   uint32_t regs[MAX_REGS][2];
   /* rate control */
@@ -1069,8 +1069,8 @@ void xmv200_venc_get_stats(const struct xmv200_venc *v,
 
   for (uint32_t i = 0; i < n; i++)
     sum += v->win_bytes[i];
-  st->qp = v->qp;
-  st->qp_i = v->qp_i;
+  st->qp = clampu(v->qp + v->lift, 1, 51);
+  st->qp_i = clampu(v->qp_i + v->lift, 1, 51);
   st->kbps = (uint32_t)(sum * 8 / 1000);
   st->frames = v->frames;
   st->bytes = v->bytes;
@@ -1492,12 +1492,18 @@ int xmv200_frame_get(struct xmv200_frame *f) {
 int xmv200_venc_encode(struct xmv200_venc *v, const struct xmv200_frame *f,
                        uint8_t *out, int cap) {
   if (v->h264) {
-    int idr = v->frame % v->gop == 0,
-        len = xmv200_h264_encode(v->h264, f, idr, idr ? v->qp_i : v->qp, out,
-                                 cap);
+    const int idr = v->frame % v->gop == 0;
+    const uint32_t q = clampu((idr ? v->qp_i : v->qp) + v->lift, 1, 51);
+    const int len = xmv200_h264_encode(v->h264, f, idr, q, out, cap);
 
+    /* the picture is lost and the next one coarser, as overran() has it; the
+     * reference is still the last one coded */
+    if (len == H264_OVERRAN)
+      v->lift = v->lift + 6 > 51 ? 51 : v->lift + 6;
     if (len < 0)
       return -1;
+    if (idr && v->lift)
+      v->lift--;
     v->frame++;
     rate_control(v, idr, len);
     return len;

@@ -259,7 +259,11 @@ int xmv200_mmz_alloc(struct xmv200_buf *b, const char *name, uint32_t size,
   if (mmz48 || ioctl(mmz_fd, cached ? MMZ_ALLOC_CACHED : MMZ_ALLOC, &r) < 0) {
     struct mmz_rec48 r48 = {r, 0};
 
-    if (ioctl(mmz_fd, cached ? MMZ_ALLOC48_CACHED : MMZ_ALLOC48, &r48) < 0)
+    /* the other chips' answer 0 to a command they don't know: a block that
+     * did not fit must not leave every later one to the XM232's commands,
+     * which free nothing there */
+    if (ioctl(mmz_fd, cached ? MMZ_ALLOC48_CACHED : MMZ_ALLOC48, &r48) < 0 ||
+        !r48.r.phys)
       return -1;
     mmz48 = 1;
     r = r48.r;
