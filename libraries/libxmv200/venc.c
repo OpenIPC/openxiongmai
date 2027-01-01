@@ -1069,8 +1069,8 @@ void xmv200_venc_get_stats(const struct xmv200_venc *v,
 
   for (uint32_t i = 0; i < n; i++)
     sum += v->win_bytes[i];
-  st->qp = v->qp;
-  st->qp_i = v->qp_i;
+  st->qp = clampu(v->qp + v->lift, 1, 51);
+  st->qp_i = clampu(v->qp_i + v->lift, 1, 51);
   st->kbps = (uint32_t)(sum * 8 / 1000);
   st->frames = v->frames;
   st->bytes = v->bytes;

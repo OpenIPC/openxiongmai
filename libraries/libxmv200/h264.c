@@ -23,6 +23,7 @@
  * tables. Two 1920x1080 lenses take three frame buffers then, not four, which
  * is what a 64 MB board has room for beside its snapshots.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -348,8 +349,10 @@ static int encode(struct h264enc *e, const struct xmv200_frame *f, int idr,
     if (e->cabac_next != e->cabac) {
       if (e->cabac_next && !sh->cabac_tbl.phys &&
           (xmv200_mmz_alloc(&sh->cabac_tbl, "h264_cabac", CABAC_TBL_SIZE, 0) ||
-           cabac_table(sh->cabac_tbl.virt)))
+           cabac_table(sh->cabac_tbl.virt))) {
+        xmv200_mmz_free(&sh->cabac_tbl); /* not left there unfilled */
         e->cabac_next = 0;
+      }
       e->cabac = e->cabac_next;
     }
     e->frame_num = 0;
@@ -416,8 +419,13 @@ static int encode(struct h264enc *e, const struct xmv200_frame *f, int idr,
   r[0x1c0 / 4] = R1C0;
   r[0x038 / 4] = 1u << 31 | mbw << 19 | mbh << 10 | (idr ? 1 : 0) << 3 |
                  3 << 1 | 1; /* H.264, start */
-  if (ioctl(e->fd, H1_IOCWAITDONE, 0) < 0)
-    return -1;
+  /* a signal ends the wait (EPERM from h264.ko), not the job: the next encoder
+   * would take its completion for its own */
+  while (ioctl(e->fd, H1_IOCWAITDONE, 0) < 0)
+    if (errno != EPERM && errno != EINTR) {
+      r[0x038 / 4] = 0;
+      return -1;
+    }
   st = r[0x004 / 4];
   len = r[0x060 / 4] / 8;
   r[0x004 / 4] = 0;
