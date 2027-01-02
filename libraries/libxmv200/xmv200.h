@@ -319,6 +319,13 @@ int xmv200_ae_set_slow_shutter(uint32_t min_fps);
  * line rate is not known (no driver), or there is no such sensor.
  */
 int xmv200_ae_set_max_exposure(int c, uint32_t us);
+/*
+ * The most gain AE may give sensor c, the sensor's and the ISP's together,
+ * 0x100 = 1x, 0 (and after a layout start) for all there is: less noise, for
+ * a darker picture where the exposure is at its longest too. at_max and
+ * gain_max go by it. -1 where there is no such sensor.
+ */
+int xmv200_ae_set_max_gain(int c, uint32_t gain);
 /* AWB's last result for a sensor: R, G, B gains (0x100 = 1x) and the
  * colour temperature (K); -1 without its calibration */
 int xmv200_awb_state(uint32_t sensor, uint16_t gain[3], uint16_t *ct);

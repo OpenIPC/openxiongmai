@@ -132,6 +132,9 @@ static volatile int flicker_hz[MAX_SNS];
 /* the longest exposure asked for, in lines (xmv200_ae_set_max_exposure), 0
  * for the frame's own */
 static volatile uint32_t longest[MAX_SNS];
+/* the most gain asked for (xmv200_ae_set_max_gain), 0x100 = 1x, 0 for all
+ * there is */
+static volatile uint32_t most_gain[MAX_SNS];
 /* the slow shutter: the most frame lengths a frame may take (1: off), as
  * asked for, and how many it takes now */
 static volatile uint32_t slow_max = 1;
@@ -224,7 +227,7 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
   for (int i = 0; i < n_sns; i++)
     st[i].total = (uint64_t)(st[i].lines ? st[i].lines : 1) << 8;
   for (int i = 0; i < n_sns; i++) {
-    longest[i] = 0;
+    longest[i] = most_gain[i] = 0;
     xmv200_ae_set_flicker(i, flicker_hz[i]);
   }
   open_devs();
@@ -254,6 +257,13 @@ int xmv200_ae_set_max_exposure(int c, uint32_t us) {
     return -1;
   lines = (uint64_t)us * line_rate(c) / 1000000;
   longest[c] = !lines ? 1 : lines > UINT32_MAX ? UINT32_MAX : (uint32_t)lines;
+  return 0;
+}
+
+int xmv200_ae_set_max_gain(int c, uint32_t gain) {
+  if (c < 0 || c >= n_sns || !xmv200_isp_running())
+    return -1;
+  most_gain[c] = gain && gain < 0x100 ? 0x100 : gain;
   return 0;
 }
 
@@ -312,13 +322,19 @@ static void apply(struct ae_state *a) {
   }
 }
 
+/* lines, or anti-flicker's whole half periods in them where one fits */
+static uint32_t whole_periods(const struct ae_state *a, uint32_t lines) {
+  uint32_t f = flicker[a - st];
+
+  return f && f <= lines ? lines - lines % f : lines;
+}
+
 /* the longest exposure in lines, and lines for want of them: anti-flicker's
  * whole half periods where one fits */
 static uint32_t lines_for(const struct ae_state *a, uint64_t want) {
-  uint32_t f = flicker[a - st], max_lines = most_lines(a, a->max_lines);
+  uint32_t f = flicker[a - st];
+  uint32_t max_lines = whole_periods(a, most_lines(a, a->max_lines));
 
-  if (f && f <= max_lines)
-    max_lines -= max_lines % f;
   if (want > max_lines)
     return max_lines;
   if (f && want >= f)
@@ -335,7 +351,10 @@ static void split(struct ae_state *a, uint64_t total) {
   uint32_t lines = lines_for(a, total >> 8);
   uint64_t gain = total / lines; /* 0x100 = 1x */
   uint32_t idx = 0, real = 0x20, reg = 0, dreal = 0x20;
+  const uint32_t most = most_gain[a - st];
 
+  if (most && gain > most)
+    gain = most;
   if (gain < 0x100)
     gain = 0x100;
   a->lines = lines;
@@ -344,7 +363,7 @@ static void split(struct ae_state *a, uint64_t total) {
     uint32_t dmax = lim && lim->dgain_max ? lim->dgain_max : 0x20;
     uint64_t g32 = gain >> 3; /* 1/32 */
 
-    a->again_top = g32 >= amax;
+    a->again_top = g32 >= amax || (most && gain >= most);
     drv->again_calc(g32 < amax ? (uint32_t)g32 : amax, &idx, &real);
     if (!real)
       real = 0x20;
@@ -361,7 +380,7 @@ static void split(struct ae_state *a, uint64_t total) {
     a->again = 0;
     while (a->again < 4 && gain >= (0x200u << a->again))
       a->again++;
-    a->again_top = a->again >= 4;
+    a->again_top = a->again >= 4 || (most && gain >= most);
     gain >>= a->again;
   }
   a->dgain = gain > ISP_DGAIN_MAX ? ISP_DGAIN_MAX : gain < 0x100 ? 0x100 : gain;
@@ -377,7 +396,12 @@ static uint64_t total_max(const struct ae_state *a) {
         (lim && lim->dgain_max ? lim->dgain_max : 0x20) / 0x20;
   else
     m <<= 4;
-  return m * ISP_DGAIN_MAX / 0x100;
+  m = m * ISP_DGAIN_MAX / 0x100;
+  /* by the lines split() can use, as it goes no further in gain */
+  const uint32_t most = most_gain[a - st];
+  const uint64_t capped = (uint64_t)whole_periods(a, slowest_lines(a)) * most;
+
+  return most && capped < m ? capped : m;
 }
 
 /* ---- with statistics ---- */
@@ -564,8 +588,13 @@ static int analog_spent(const struct ae_state *a) {
 static uint32_t slow_for(const struct ae_state *a, uint32_t now, uint32_t max) {
   const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
   uint64_t top = lim && lim->again_max ? lim->again_max : 0x200; /* 1/32 */
-  uint64_t one = (uint64_t)a->full_max * top << 3; /* a frame length's */
+  const uint32_t most = most_gain[a - st];
+  uint64_t one; /* a frame length's */
   uint32_t f;
+
+  if (most && most >> 3 < top)
+    top = most >> 3;
+  one = (uint64_t)a->full_max * top << 3;
 
   /* no longer frames than its longest exposure fills */
   while (max > 1 && most_lines(a, a->full_max * max) <= a->full_max * (max - 1))
@@ -652,6 +681,10 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
       (uint32_t)(a->total / (a->lines ? a->lines : 1) >> a->again_held);
   out->gain_max =
       (uint32_t)(max / (slowest_lines(a) ? slowest_lines(a) : 1));
+  /* not by the lines anti-flicker leaves out */
+  if (most_gain[c] && max == (uint64_t)whole_periods(a, slowest_lines(a)) *
+                                 most_gain[c])
+    out->gain_max = most_gain[c];
   out->again = drv ? a->again_real << 3 >> a->again_held : 0x100u << a->again;
   out->at_max = a->total >= max;
   out->analog_spent = analog_spent(a);
