@@ -222,7 +222,7 @@ const uint8_t *xmv200_isp_image_block(uint32_t chn, uint32_t cmd,
 /* how many frame lengths a frame takes now (the slow shutter): 1.. */
 uint32_t xmv200_ae_slow(void);
 /* AE's anti-flicker: mains hz (50, 60), 0 off */
-void xmv200_ae_set_flicker(int hz);
+void xmv200_ae_set_flicker(int c, int hz);
 /* the running layout's streams, for the covers: each stream's picture per
  * sensor (spliced top to bottom) and which sensors it has; vi: VI channel
  * n makes stream n (no VPSS) */

@@ -310,6 +310,15 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out);
  */
 #define XMV200_SLOW_FPS_MIN 3
 int xmv200_ae_set_slow_shutter(uint32_t min_fps);
+/*
+ * The longest exposure AE may give sensor c, in microseconds, 0 (and after a
+ * layout start) for as long as the frame allows: less blur where things move,
+ * for more gain. Anti-flicker holds only where a half period of the mains fits
+ * in it, and the slow shutter makes no frame longer for the sensor's sake than
+ * it. at_max and gain_max (xmv200_ae_info) go by it. -1 where the sensor's
+ * line rate is not known (no driver), or there is no such sensor.
+ */
+int xmv200_ae_set_max_exposure(int c, uint32_t us);
 /* AWB's last result for a sensor: R, G, B gains (0x100 = 1x) and the
  * colour temperature (K); -1 without its calibration */
 int xmv200_awb_state(uint32_t sensor, uint16_t gain[3], uint16_t *ct);
@@ -404,7 +413,7 @@ void xmv200_g711_decode(const uint8_t *in, int n, int16_t *pcm, int ulaw);
  * mirror and flip turn the picture against the layout's own (its sensor's
  * flip=), through the sensor's driver. anti_flicker (50 or 60 Hz mains, 0
  * off) keeps AE's exposure a whole number of the light's half periods
- * wherever it is that long.
+ * wherever it is that long. xmv200_image_set_sensor sets one sensor's.
  */
 struct xmv200_image {
   uint8_t brightness, contrast, saturation, hue, sharpness;
@@ -416,7 +425,10 @@ struct xmv200_image {
 void xmv200_image_defaults(struct xmv200_image *im);
 /* applies im (the layout running); -1 if a control could not be set */
 int xmv200_image_set(const struct xmv200_image *im);
-/* the controls last set (the defaults after a layout start) */
+/* the same for the layout's sensor c alone */
+int xmv200_image_set_sensor(int c, const struct xmv200_image *im);
+/* the first sensor's controls as last set (the defaults after a layout
+ * start) */
 void xmv200_image_get(struct xmv200_image *im);
 
 /*

@@ -127,9 +127,11 @@ static struct ae_param par;
 static const struct xmv200_sns_drv *drv; /* NULL: SmartSens registers */
 static int hdr;                          /* the short frame's exposure too */
 static int n_sns, handoff;
-static uint32_t line_rate;          /* the sensors' lines a second, or 0 */
-static volatile uint32_t flicker; /* the half period in lines, or 0 */
-static volatile int flicker_hz;
+static volatile uint32_t flicker[MAX_SNS]; /* the half period in lines, or 0 */
+static volatile int flicker_hz[MAX_SNS];
+/* the longest exposure asked for, in lines (xmv200_ae_set_max_exposure), 0
+ * for the frame's own */
+static volatile uint32_t longest[MAX_SNS];
 /* the slow shutter: the most frame lengths a frame may take (1: off), as
  * asked for, and how many it takes now */
 static volatile uint32_t slow_max = 1;
@@ -221,17 +223,51 @@ void xmv200_ae_init(const struct xmv200_isp_cfg *c,
   }
   for (int i = 0; i < n_sns; i++)
     st[i].total = (uint64_t)(st[i].lines ? st[i].lines : 1) << 8;
-  /* the frame length and rate the driver runs the sensors at */
-  line_rate = 0;
-  if (drv && xmv200_isp_full_lines(where[0].isp_chn))
-    line_rate = xmv200_isp_full_lines(where[0].isp_chn) * c->attr.fps;
-  xmv200_ae_set_flicker(flicker_hz);
+  for (int i = 0; i < n_sns; i++) {
+    longest[i] = 0;
+    xmv200_ae_set_flicker(i, flicker_hz[i]);
+  }
   open_devs();
 }
 
-void xmv200_ae_set_flicker(int hz) {
-  flicker_hz = hz == 50 || hz == 60 ? hz : 0;
-  flicker = flicker_hz && line_rate ? line_rate / (2 * flicker_hz) : 0;
+/* sensor c's lines a second, by the frame length and rate its driver runs it
+ * at; 0 without a driver */
+static uint32_t line_rate(int c) { return st[c].full * base_fps; }
+
+void xmv200_ae_set_flicker(int c, int hz) {
+  if (c < 0 || c >= MAX_SNS)
+    return;
+  flicker_hz[c] = hz == 50 || hz == 60 ? hz : 0;
+  flicker[c] = flicker_hz[c] ? line_rate(c) / (2 * flicker_hz[c]) : 0;
+}
+
+int xmv200_ae_set_max_exposure(int c, uint32_t us) {
+  uint64_t lines;
+
+  if (c < 0 || c >= n_sns || !xmv200_isp_running())
+    return -1;
+  if (!us) {
+    longest[c] = 0;
+    return 0;
+  }
+  if (!line_rate(c))
+    return -1;
+  lines = (uint64_t)us * line_rate(c) / 1000000;
+  longest[c] = !lines ? 1 : lines > UINT32_MAX ? UINT32_MAX : (uint32_t)lines;
+  return 0;
+}
+
+/* max_lines, or the longest exposure asked for where that is shorter */
+static uint32_t most_lines(const struct ae_state *a, uint32_t max_lines) {
+  const uint32_t l = longest[a - st];
+
+  return l && l < max_lines ? l : max_lines;
+}
+
+/* the longest exposure the slow shutter may still come to */
+static uint32_t slowest_lines(const struct ae_state *a) {
+  return most_lines(a, slow_max > slow ? a->full_max * slow_max
+                                       : a->max_lines);
 }
 
 static void apply(struct ae_state *a) {
@@ -278,8 +314,8 @@ static void apply(struct ae_state *a) {
 
 /* the longest exposure in lines, and lines for want of them: anti-flicker's
  * whole half periods where one fits */
-static uint32_t lines_for(uint64_t want, uint32_t max_lines) {
-  uint32_t f = flicker;
+static uint32_t lines_for(const struct ae_state *a, uint64_t want) {
+  uint32_t f = flicker[a - st], max_lines = most_lines(a, a->max_lines);
 
   if (f && f <= max_lines)
     max_lines -= max_lines % f;
@@ -296,7 +332,7 @@ static uint32_t lines_for(uint64_t want, uint32_t max_lines) {
  */
 static void split(struct ae_state *a, uint64_t total) {
   const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
-  uint32_t lines = lines_for(total >> 8, a->max_lines);
+  uint32_t lines = lines_for(a, total >> 8);
   uint64_t gain = total / lines; /* 0x100 = 1x */
   uint32_t idx = 0, real = 0x20, reg = 0, dreal = 0x20;
 
@@ -334,9 +370,7 @@ static void split(struct ae_state *a, uint64_t total) {
 /* the most total can be */
 static uint64_t total_max(const struct ae_state *a) {
   const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
-  uint64_t m = (uint64_t)(slow_max > slow ? a->full_max * slow_max
-                                          : a->max_lines)
-               << 8;
+  uint64_t m = (uint64_t)slowest_lines(a) << 8;
 
   if (drv)
     m = m * (lim && lim->again_max ? lim->again_max : 0x200) / 0x20 *
@@ -516,8 +550,8 @@ static void awb_step(struct ae_state *a, int u, int v) {
  * split's own record, not the driver's again_calc, which may keep state
  * (SC1345) and is the AE thread's to call. */
 static int analog_spent(const struct ae_state *a) {
-  return a->lines >= lines_for(UINT64_MAX, a->max_lines) && a->again_top &&
-         slow >= slow_max;
+  return a->lines >= lines_for(a, UINT64_MAX) && a->again_top &&
+         slowest_lines(a) <= a->max_lines;
 }
 
 /*
@@ -531,8 +565,12 @@ static uint32_t slow_for(const struct ae_state *a, uint32_t now, uint32_t max) {
   const struct xmv200_sns_ae *lim = xmv200_isp_sns_ae(a->where.isp_chn);
   uint64_t top = lim && lim->again_max ? lim->again_max : 0x200; /* 1/32 */
   uint64_t one = (uint64_t)a->full_max * top << 3; /* a frame length's */
-  uint32_t f = now < max ? now : max;
+  uint32_t f;
 
+  /* no longer frames than its longest exposure fills */
+  while (max > 1 && most_lines(a, a->full_max * max) <= a->full_max * (max - 1))
+    max--;
+  f = now < max ? now : max;
   while (f < max && a->total > one * f)
     f++;
   while (f > 1 && a->total * 4 < one * (f - 1) * 3)
@@ -606,14 +644,14 @@ int xmv200_ae_state(int c, struct xmv200_ae_info *out) {
   out->luma = a->luma;
   out->lines = a->lines;
   out->exposure_us =
-      line_rate ? (uint32_t)((uint64_t)a->lines * 1000000 / line_rate) : 0;
+      line_rate(c) ? (uint32_t)((uint64_t)a->lines * 1000000 / line_rate(c))
+                   : 0;
   /* the gains as the sensor took them: a driver may hold the analog back
    * (SC2336's temperature cap), by whole doublings as apply() counts them */
   out->gain =
       (uint32_t)(a->total / (a->lines ? a->lines : 1) >> a->again_held);
-  out->gain_max = (uint32_t)(max / (slow_max > slow ? a->full_max * slow_max
-                                    : a->max_lines  ? a->max_lines
-                                                    : 1));
+  out->gain_max =
+      (uint32_t)(max / (slowest_lines(a) ? slowest_lines(a) : 1));
   out->again = drv ? a->again_real << 3 >> a->again_held : 0x100u << a->again;
   out->at_max = a->total >= max;
   out->analog_spent = analog_spent(a);

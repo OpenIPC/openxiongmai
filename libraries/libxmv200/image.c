@@ -35,25 +35,34 @@
 #define HUE_WORD 0x160
 
 static const struct xmv200_image defaults = {50, 50, 50, 50, 50, 0, 0, 0, 0};
-static struct xmv200_image cur = {50, 50, 50, 50, 50, 0, 0, 0, 0};
+/* as last set, a sensor's each */
+static struct xmv200_image cur[XMV200_MAX_SENSORS] = {
+    {50, 50, 50, 50, 50, 0, 0, 0, 0},
+    {50, 50, 50, 50, 50, 0, 0, 0, 0},
+    {50, 50, 50, 50, 50, 0, 0, 0, 0}};
+_Static_assert(XMV200_MAX_SENSORS == 3, "cur[] has every sensor's defaults");
 
 /* The sharpening block has two senders: the setting (xmv200_image_set) and
  * AE's thread, by gain. What either last asked for is changed and sent under
  * the lock, so neither sends the other's old value. */
 static pthread_mutex_t sharpen_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t strength = 50; /* the sharpness in force */
-static uint32_t grain[3];      /* a channel's grain curve, percent; 0 its own */
+/* the sharpness in force */
+static uint32_t strength[XMV200_MAX_SENSORS] = {50, 50, 50};
+/* a channel's grain curve, percent; 0 its own */
+static uint32_t grain[XMV200_MAX_SENSORS];
 
 void xmv200_image_defaults(struct xmv200_image *im) { *im = defaults; }
 
-void xmv200_image_get(struct xmv200_image *im) { *im = cur; }
+void xmv200_image_get(struct xmv200_image *im) { *im = cur[0]; }
 
 void xmv200_image_reset(void) {
-  cur = defaults;
   pthread_mutex_lock(&sharpen_lock);
-  strength = defaults.sharpness;
+  for (int c = 0; c < XMV200_MAX_SENSORS; c++) {
+    cur[c] = defaults;
+    strength[c] = defaults.sharpness;
+    xmv200_ae_set_flicker(c, 0);
+  }
   pthread_mutex_unlock(&sharpen_lock);
-  xmv200_ae_set_flicker(0);
 }
 
 static uint32_t clamp100(uint32_t v) { return v > 100 ? 100 : v; }
@@ -131,8 +140,8 @@ static int set_luma(uint32_t chn, const struct xmv200_image *im) {
 }
 
 void xmv200_image_chroma(uint32_t chn) {
-  if (xmv200_isp_running())
-    set_luma(chn, &cur);
+  if (xmv200_isp_running() && chn < XMV200_MAX_SENSORS)
+    set_luma(chn, &cur[chn]);
 }
 
 static int set_curve(uint32_t chn, const struct xmv200_image *im) {
@@ -187,7 +196,7 @@ static int send_sharpen(uint32_t chn) {
     return -1;
   memcpy(p, b, size);
   memcpy(p, &chn, 4);
-  v = b[8] * strength / 50;
+  v = b[8] * strength[chn] / 50;
   p[8] = v > 0xff ? 0xff : v;
   if (grain[chn])
     xmv200_nr_ease_sharpen(p, size, grain[chn]);
@@ -198,7 +207,7 @@ static int set_sharpen(uint32_t chn, const struct xmv200_image *im) {
   int r;
 
   pthread_mutex_lock(&sharpen_lock);
-  strength = clamp100(im->sharpness);
+  strength[chn] = clamp100(im->sharpness);
   r = send_sharpen(chn);
   pthread_mutex_unlock(&sharpen_lock);
   return r;
@@ -249,48 +258,61 @@ static int set_flip(const struct xmv200_isp_cfg *cfg, uint32_t c,
 int xmv200_image_reflip(uint32_t c) {
   const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
 
-  return cfg && c < (uint32_t)cfg->n_chn ? set_flip(cfg, c, &cur) : -1;
+  return cfg && c < (uint32_t)cfg->n_chn ? set_flip(cfg, c, &cur[c]) : -1;
 }
 
-int xmv200_image_set(const struct xmv200_image *im) {
-  const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
-  int r = 0, flip_r = 0;
+/* im for the sensors first .. end - 1 */
+static int set_sensors(const struct xmv200_isp_cfg *cfg, int first, int end,
+                       const struct xmv200_image *im) {
+  int r = 0, turn = 0;
 
-  if (!cfg)
-    return -1;
   /* a lens being changed takes the orientation in force (cur) */
-  const int turn = im->mirror != cur.mirror || im->flip != cur.flip;
-
+  for (int c = first; c < end; c++)
+    turn |= im->mirror != cur[c].mirror || im->flip != cur[c].flip;
   if (turn) {
     xmv200_lens_lock();
     xmv200_isp_turn_begin();
   }
-  for (int c = 0; c < cfg->n_chn; c++) {
-    if (im->brightness != cur.brightness || im->saturation != cur.saturation ||
-        im->mono != cur.mono)
-      r |= set_luma(c, im);
-    if (im->contrast != cur.contrast)
-      r |= set_curve(c, im);
-    if (im->hue != cur.hue)
-      r |= set_hue(c, im);
-    if (im->sharpness != cur.sharpness)
-      r |= set_sharpen(c, im);
-    if (turn)
-      flip_r |= set_flip(cfg, c, im);
-  }
-  if (turn)
-    xmv200_isp_turn_end();
-  if (im->anti_flicker != cur.anti_flicker)
-    xmv200_ae_set_flicker(im->anti_flicker);
-  /* an orientation not taken is tried again on the next call */
-  const struct xmv200_image was = cur;
+  for (int c = first; c < end; c++) {
+    const struct xmv200_image was = cur[c];
 
-  cur = *im;
-  if (flip_r) {
-    cur.mirror = was.mirror;
-    cur.flip = was.flip;
+    if (im->brightness != was.brightness || im->saturation != was.saturation ||
+        im->mono != was.mono)
+      r |= set_luma(c, im);
+    if (im->contrast != was.contrast)
+      r |= set_curve(c, im);
+    if (im->hue != was.hue)
+      r |= set_hue(c, im);
+    if (im->sharpness != was.sharpness)
+      r |= set_sharpen(c, im);
+    if (im->anti_flicker != was.anti_flicker)
+      xmv200_ae_set_flicker(c, im->anti_flicker);
+    const int turned = im->mirror != was.mirror || im->flip != was.flip;
+    const int flip_r = turned ? set_flip(cfg, c, im) : 0;
+
+    cur[c] = *im;
+    /* an orientation not taken is tried again on the next call */
+    if (flip_r) {
+      cur[c].mirror = was.mirror;
+      cur[c].flip = was.flip;
+      r |= flip_r;
+    }
   }
-  if (turn)
+  if (turn) {
+    xmv200_isp_turn_end();
     xmv200_lens_unlock();
-  return r | flip_r;
+  }
+  return r;
+}
+
+int xmv200_image_set(const struct xmv200_image *im) {
+  const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
+
+  return cfg ? set_sensors(cfg, 0, cfg->n_chn, im) : -1;
+}
+
+int xmv200_image_set_sensor(int c, const struct xmv200_image *im) {
+  const struct xmv200_isp_cfg *cfg = xmv200_isp_running();
+
+  return cfg && c >= 0 && c < cfg->n_chn ? set_sensors(cfg, c, c + 1, im) : -1;
 }
